@@ -183,6 +183,7 @@ function geoPlan(pads, opts) {
     var k;
     for (k = 0; k < obsPads.length; k++) {
       var op = obsPads[k];
+      if (op === p) { continue; }
       // 空网络不算"同网"：EDA 层会把缺失的 net 归一化成 ''，若仍按 === 判同网，
       // 所有 NC 焊盘之间会互相静默放过，间距冲突被吞掉。三处守卫刻意各写一遍，互不共享。
       var padSameNet = typeof op.net === 'string' && op.net !== '' && op.net === p.net;
