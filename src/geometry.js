@@ -65,20 +65,17 @@ function geoDetectArray(pads, opts) {
   };
 }
 
-var GEO_GROUND_RE = /^(A?GND|D?GND|P?GND|GNDA|GNDD|VSS|VSSA|VSSD|0V)$/i;
-var GEO_POWER_RE = [
-  /^(VCC|VDD|VBAT|VIN|VREF|AVDD|DVDD|PVDD|VDDIO|VCCIO|VDDA|VDDD)/i,
-  /^[+\-]?\d+V\d*$/i
-];
+var GEO_GROUND_RE = /(^|[_\-\/])(GND|AGND|DGND|PGND|GNDA|GNDD|VSS|VSSA|VSSD)([_\-\/]|$)/i;
+var GEO_ZERO_V_RE = /^0V([_\-\/]|$)/i;
+var GEO_POWER_PREFIX_RE = /^(VCC|VDD|VBAT|VIN|VBUS|VREF|AVDD|DVDD|PVDD|VDDIO|VCCIO|VDDA|VDDD|VTT|PVIN)/i;
+var GEO_VOLTAGE_RE = /^[+\-]?\d+(\.\d+)?V\d*([_\-\/]|$)/i;
 
 function geoClassifyNet(netName) {
   if (netName === null || netName === undefined) { return 'none'; }
   var n = String(netName).trim();
   if (!n) { return 'none'; }
-  if (GEO_GROUND_RE.test(n)) { return 'ground'; }
-  for (var i = 0; i < GEO_POWER_RE.length; i++) {
-    if (GEO_POWER_RE[i].test(n)) { return 'power'; }
-  }
+  if (GEO_GROUND_RE.test(n) || GEO_ZERO_V_RE.test(n)) { return 'ground'; }
+  if (GEO_POWER_PREFIX_RE.test(n) || GEO_VOLTAGE_RE.test(n)) { return 'power'; }
   return 'signal';
 }
 
