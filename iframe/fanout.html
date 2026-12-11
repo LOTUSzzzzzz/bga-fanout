@@ -57,10 +57,15 @@
   </div>
   <div id="main">
     <div id="side">
-      <label>过孔孔径 (mm)</label><input id="pDrill" type="number" step="0.01" min="0.05">
-      <label>过孔盘径 (mm)</label><input id="pVia" type="number" step="0.01" min="0.05">
-      <label>线宽 (mm)</label><input id="pWidth" type="number" step="0.01" min="0.01">
-      <label>安全间距 (mm)</label><input id="pClear" type="number" step="0.01" min="0">
+      <label>单位</label>
+      <select id="pUnit">
+        <option value="mm">mm</option>
+        <option value="mil">mil</option>
+      </select>
+      <label>过孔孔径 <span class="u">(mm)</span></label><input id="pDrill" type="number" step="0.01" min="0.05">
+      <label>过孔盘径 <span class="u">(mm)</span></label><input id="pVia" type="number" step="0.01" min="0.05">
+      <label>线宽 <span class="u">(mm)</span></label><input id="pWidth" type="number" step="0.01" min="0.01">
+      <label>安全间距 <span class="u">(mm)</span></label><input id="pClear" type="number" step="0.01" min="0">
       <label>出线方向</label>
       <select id="pDir">
         <option value="ne">右上</option><option value="nw">左上</option>
@@ -106,8 +111,35 @@
     'no-array': '还没有识别到规则方阵'
   };
 
+  /* ---------------- mm / mil 显示单位 ----------------
+   * 内部状态永远只用毫米：单位下拉只影响"显示什么数字"和"输入怎么解析"，
+   * 换单位不改物理值。换算按 1 mil = 0.0254 mm 的精确值，不许用近似常数。
+   */
+  /* UNIT-HELPERS-START */
+  function unitMmToMil(mm) { return mm / 0.0254; }
+  function unitMilToMm(mil) { return mil * 0.0254; }
+  function unitRound(v, digits) {
+    if (!isFinite(v)) { return v; }
+    var f = Math.pow(10, digits);
+    return Math.round(v * f) / f;
+  }
+  function unitToDisplay(mm, unit) { /* number -> rounded number in unit */
+    return unitRound(unit === 'mil' ? unitMmToMil(mm) : mm, unit === 'mil' ? 3 : 4);
+  }
+  function unitFromDisplay(value, unit) { /* number in unit -> mm */
+    return unit === 'mil' ? unitMilToMm(value) : value;
+  }
+  function unitFormat(mm, unit) { /* number -> string with suffix, e.g. "0.2 mm" / "7.874 mil" */
+    return unitToDisplay(mm, unit) + ' ' + (unit === 'mil' ? 'mil' : 'mm');
+  }
+  /* UNIT-HELPERS-END */
+
+  // 单位是会话级的：不落盘，重开弹窗回到 mm。
+  var unit = 'mm';
+  var UNIT_INPUT_MIN = { pDrill: 0.05, pVia: 0.05, pWidth: 0.01, pClear: 0 };
+
   var el = {};
-  ['sDev', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'hlBtn',
+  ['sDev', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'hlBtn', 'pUnit',
    'pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip',
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
@@ -244,17 +276,37 @@
   /* ---------------- 参数表单 ---------------- */
 
   function pushParams() {
+    // 输入框里是"显示单位"下的数字，进沙箱前必须换回毫米。
+    function toMm(raw) {
+      var n = parseFloat(raw);
+      if (unit !== 'mil' || !isFinite(n)) { return n; }
+      // 0.1 mil = 0.00254 mm，取到 1e-4 mm 不丢可见精度，还顺手去掉 0.1999996 这类浮点尾数
+      return unitRound(unitFromDisplay(n, 'mil'), 4);
+    }
     call('setParams', {
-      viaDrill: parseFloat(el.pDrill.value),
-      viaDiameter: parseFloat(el.pVia.value),
-      trackWidth: parseFloat(el.pWidth.value),
-      clearance: parseFloat(el.pClear.value),
+      viaDrill: toMm(el.pDrill.value),
+      viaDiameter: toMm(el.pVia.value),
+      trackWidth: toMm(el.pWidth.value),
+      clearance: toMm(el.pClear.value),
       direction: el.pDir.value,
       skipPower: el.pSkipPower.checked,
       skipNC: el.pSkipNC.checked,
       allowSkipConflict: el.pAllowSkip.checked
     });
     render();
+  }
+
+  // 换单位只重画，不 pushParams：物理值一个都没动，没必要回写沙箱。
+  el.pUnit.addEventListener('change', function () {
+    unit = el.pUnit.value === 'mil' ? 'mil' : 'mm';
+    renderUnitLabels();
+    lastRev = -1; // 单位变了但沙箱 revision 没变，得强制重画一次
+    render();
+  });
+
+  function renderUnitLabels() {
+    var spans = document.querySelectorAll('#side label .u');
+    Array.prototype.forEach.call(spans, function (s) { s.textContent = '(' + unit + ')'; });
   }
 
   ['pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip'].forEach(function (id) {
@@ -374,8 +426,8 @@
       return;
     }
     plan.conflicts.slice(0, 40).forEach(function (c) {
-      line('球 ' + c.number + ' · ' + c.kind + ' · 实测 ' + Number(c.gap).toFixed(3) +
-           ' / 要求 ' + Number(c.required).toFixed(3) + ' mm' +
+      line('球 ' + c.number + ' · ' + c.kind + ' · 实测 ' + unitFormat(c.gap, unit) +
+           ' / 要求 ' + unitFormat(c.required, unit) +
            (c.detail ? ' · ' + c.detail : ''));
     });
     if (plan.conflicts.length > 40) {
@@ -411,10 +463,15 @@
     el.empty.style.display = comp ? 'none' : 'flex';
     el.empty.textContent = EMPTY_TEXT;
 
-    el.pDrill.value = params.viaDrill;
-    el.pVia.value = params.viaDiameter;
-    el.pWidth.value = params.trackWidth;
-    el.pClear.value = params.clearance;
+    el.pUnit.value = unit;
+    ['pDrill', 'pVia', 'pWidth', 'pClear'].forEach(function (id) {
+      el[id].step = unit === 'mil' ? '0.1' : '0.01';
+      el[id].min = unitToDisplay(UNIT_INPUT_MIN[id], unit);
+    });
+    el.pDrill.value = unitToDisplay(params.viaDrill, unit);
+    el.pVia.value = unitToDisplay(params.viaDiameter, unit);
+    el.pWidth.value = unitToDisplay(params.trackWidth, unit);
+    el.pClear.value = unitToDisplay(params.clearance, unit);
     el.pDir.value = params.direction || 'ne';
     el.pSkipPower.checked = params.skipPower !== false;
     el.pSkipNC.checked = params.skipNC !== false;
@@ -442,6 +499,7 @@
     render();
   });
 
+  renderUnitLabels();
   render();
   setInterval(render, POLL_MS);
 })();
