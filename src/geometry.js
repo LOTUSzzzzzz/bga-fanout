@@ -84,12 +84,109 @@ function geoClassifyNet(netName) {
   return 'signal';
 }
 
+function geoDistancePointSegment(px, py, x1, y1, x2, y2) {
+  var vx = x2 - x1;
+  var vy = y2 - y1;
+  var len2 = vx * vx + vy * vy;
+  var t = len2 === 0 ? 0 : (((px - x1) * vx + (py - y1) * vy) / len2);
+  if (t < 0) { t = 0; } else if (t > 1) { t = 1; }
+  var cx = x1 + t * vx;
+  var cy = y1 + t * vy;
+  return Math.sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy));
+}
+
+function geoGapCircles(a, b) {
+  var dx = a.x - b.x;
+  var dy = a.y - b.y;
+  return Math.sqrt(dx * dx + dy * dy) - a.r - b.r;
+}
+
+function geoPlan(pads, opts) {
+  opts = opts || {};
+  var dir = GEO_DIRS[opts.direction || 'ne'] || GEO_DIRS.ne;
+  var half = (opts.pitch || 0.8) / 2;
+  var viaR = (opts.viaDiameter || 0.4) / 2;
+  var halfTrack = (opts.trackWidth || 0.15) / 2;
+  var clearance = opts.clearance || 0.15;
+  var skipPower = opts.skipPower !== false;
+  var skipNC = opts.skipNC !== false;
+  var obstacles = opts.obstacles || {};
+  // BGA 自身的焊盘也是障碍物：每个球都要和相邻球比间距
+  var obsPads = (obstacles.pads || []).concat(pads);
+  var obsVias = obstacles.vias || [];
+  var obsTracks = obstacles.tracks || [];
+
+  var items = [];
+  var conflicts = [];
+  var skipped = { power: 0, none: 0 };
+
+  function pushConflict(item, kind, gap, detail) {
+    conflicts.push({
+      number: item.number,
+      kind: kind,
+      gap: gap,
+      required: clearance,
+      detail: detail
+    });
+  }
+
+  for (var i = 0; i < pads.length; i++) {
+    var p = pads[i];
+    var cls = geoClassifyNet(p.net);
+    var take;
+    if (opts.allowedNets) {
+      take = !!opts.allowedNets[p.net];
+    } else if (cls === 'none') {
+      take = !skipNC;
+    } else if (cls === 'power' || cls === 'ground') {
+      take = !skipPower;
+    } else {
+      take = true;
+    }
+    if (!take) {
+      if (cls === 'none') { skipped.none++; } else { skipped.power++; }
+      continue;
+    }
+    var padR = p.r || 0.195;
+    var via = { x: p.x + dir.x * half, y: p.y + dir.y * half, r: viaR, net: p.net };
+    var trace = { x1: p.x, y1: p.y, x2: via.x, y2: via.y, width: opts.trackWidth || 0.15, net: p.net };
+    var item = { number: p.number, net: p.net, pad: { x: p.x, y: p.y }, via: via, trace: trace };
+    items.push(item);
+
+    var k;
+    for (k = 0; k < obsPads.length; k++) {
+      var op = obsPads[k];
+      if (op.net === p.net) { continue; }
+      var g1 = geoGapCircles(via, op);
+      if (g1 < clearance) { pushConflict(item, 'via-pad', g1, 'via vs pad ' + (op.number || '')); }
+      var g2 = geoDistancePointSegment(op.x, op.y, trace.x1, trace.y1, trace.x2, trace.y2) - op.r - halfTrack;
+      if (g2 < clearance) { pushConflict(item, 'trace-pad', g2, 'trace vs pad ' + (op.number || '')); }
+    }
+    for (k = 0; k < obsVias.length; k++) {
+      var ov = obsVias[k];
+      if (ov.net === p.net) { continue; }
+      var g3 = geoGapCircles(via, ov);
+      if (g3 < clearance) { pushConflict(item, 'via-via', g3, 'via vs via'); }
+    }
+    for (k = 0; k < obsTracks.length; k++) {
+      var ot = obsTracks[k];
+      if (ot.net === p.net) { continue; }
+      var g4 = geoDistancePointSegment(via.x, via.y, ot.x1, ot.y1, ot.x2, ot.y2) - viaR - (ot.width || 0.1) / 2;
+      if (g4 < clearance) { pushConflict(item, 'via-track', g4, 'via vs track'); }
+    }
+  }
+
+  return { items: items, conflicts: conflicts, skipped: skipped };
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     GEO_DIRS: GEO_DIRS,
     geoClusters: geoClusters,
     geoMedianStep: geoMedianStep,
     geoDetectArray: geoDetectArray,
-    geoClassifyNet: geoClassifyNet
+    geoClassifyNet: geoClassifyNet,
+    geoDistancePointSegment: geoDistancePointSegment,
+    geoPlan: geoPlan
   };
 }

@@ -111,4 +111,74 @@ test('空与空白网络', () => {
   assert.strictEqual(g.geoClassifyNet(undefined), 'none');
 });
 
+console.log('\ngeoPlan');
+
+function pad(x, y, net, number) {
+  return { x: x, y: y, net: net, number: number, r: 0.195 };
+}
+
+test('信号球每球一孔，孔在对角 +pitch/2', () => {
+  const pads = makeGrid(3, 3, 0.8).map((p, i) => pad(p.x, p.y, 'SIG' + i, 'A' + i));
+  const r = g.geoPlan(pads, { pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15 });
+  assert.strictEqual(r.items.length, 9);
+  const it = r.items[0];
+  assert.ok(Math.abs(it.via.x - (it.pad.x + 0.4)) < 1e-9);
+  assert.ok(Math.abs(it.via.y - (it.pad.y + 0.4)) < 1e-9);
+});
+
+test('电源/地和空网络默认跳过', () => {
+  const pads = [
+    pad(0, 0, 'GND', 'A1'),
+    pad(0.8, 0, '+3V3', 'A2'),
+    pad(1.6, 0, '', 'A3'),
+    pad(2.4, 0, 'SIG', 'A4')
+  ];
+  const r = g.geoPlan(pads, { pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15 });
+  assert.strictEqual(r.items.length, 1);
+  assert.strictEqual(r.skipped.power, 2);
+  assert.strictEqual(r.skipped.none, 1);
+});
+
+test('allowedNets 完全覆盖自动分类', () => {
+  const pads = [
+    pad(0, 0, 'GND', 'A1'),
+    pad(0.8, 0, 'SIG', 'A2'),
+    pad(1.6, 0, '+3V3', 'A3')
+  ];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15,
+    allowedNets: { GND: true, '+3V3': true }
+  });
+  assert.strictEqual(r.items.length, 2);
+  assert.ok(r.items.every((it) => it.net !== 'SIG'));
+});
+
+test('已有过孔压住计划孔 -> 报 via-via 冲突', () => {
+  const pads = [pad(0, 0, 'SIG', 'A1')];
+  const obstacles = { vias: [{ x: 0.4, y: 0.4, r: 0.2, net: 'OTHER' }] };
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, obstacles: obstacles
+  });
+  assert.strictEqual(r.conflicts.length, 1);
+  assert.strictEqual(r.conflicts[0].kind, 'via-via');
+});
+
+test('同网络障碍不算冲突', () => {
+  const pads = [pad(0, 0, 'SIG', 'A1')];
+  const obstacles = { vias: [{ x: 0.4, y: 0.4, r: 0.2, net: 'SIG' }] };
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, obstacles: obstacles
+  });
+  assert.strictEqual(r.conflicts.length, 0);
+});
+
+test('相邻焊盘压线 -> 报 trace-pad 冲突', () => {
+  const pads = [
+    { x: 0, y: 0, net: 'SIG', number: 'A1', r: 0.195 },
+    { x: 0.4, y: 0.4, net: 'OTHER', number: 'A2', r: 0.195 }
+  ];
+  const r = g.geoPlan(pads, { pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15 });
+  assert.ok(r.conflicts.some((c) => c.kind === 'via-pad' || c.kind === 'trace-pad'));
+});
+
 console.log('\n' + passed + ' passed');
