@@ -99,6 +99,18 @@ function bgaAsPromise(fn) {
   }
 }
 
+function bgaWait(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
+
+function bgaOpenFrameOnce() {
+  return bgaAsPromise(function () {
+    return eda.sys_IFrame.openIFrame(BGA.html, BGA.width, BGA.height, BGA.iframeId, {
+      title: 'BGA 自动扇出'
+    });
+  });
+}
+
 function bgaShowFrame() {
   return bgaAsPromise(function () {
     return eda.sys_IFrame.showIFrame(BGA.iframeId);
@@ -106,14 +118,21 @@ function bgaShowFrame() {
     return false;
   }).then(function (shown) {
     if (shown === true) { return true; }
+    /* 残留窗口先清掉：客户端 Dialog 卸载是异步的，立即用同名 id 重开会失败。
+       用户点 ✕ 关掉弹窗后再点菜单，窗口就再也开不出来（真机复现）。 */
     return bgaAsPromise(function () {
-      return eda.sys_IFrame.openIFrame(BGA.html, BGA.width, BGA.height, BGA.iframeId, {
-        title: 'BGA 自动扇出'
+      return eda.sys_IFrame.closeIFrame(BGA.iframeId);
+    }).catch(function () { return false; })
+      .then(function () { return bgaWait(300); })
+      .then(function () { return bgaOpenFrameOnce(); })
+      // 首次 open 被拒时平台也可能已经清理掉窗口，归一化成 false 走下面的一次重试；
+      // 重试再被拒则让 rejection 冒出（openFanoutDialog 的 error toast 才有个由头）。
+      .catch(function () { return false; })
+      .then(function (ok) {
+        if (ok !== false) { return true; }
+        return bgaWait(300).then(function () { return bgaOpenFrameOnce(); })
+          .then(function (retry) { return retry !== false; });
       });
-    });
-  }).then(function (opened) {
-    if (opened !== true) { throw new Error('openIFrame did not report success'); }
-    return true;
   });
 }
 

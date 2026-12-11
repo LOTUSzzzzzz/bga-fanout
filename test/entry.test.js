@@ -76,6 +76,10 @@ function makeGridPins(n, cfg) {
 
 // cfg.frame: 'show'（默认，showIFrame 命中）| 'open'（show 未命中，走 openIFrame）
 //            | 'show-reject' | 'open-reject' | 'show-throw' | 'none'（sys_IFrame 缺失）
+// cfg.openScript：按调用序号覆盖 openIFrame 的返回值（'reject' 表示拒绝）。
+//   用于复现"关闭后立即重开失败，延时后重试成功"（['reject', true]）
+//   以及"平台成功时 resolve undefined"（[undefined]）。
+// cfg.closeReturn / cfg.closeReject：closeIFrame 的返回值 / 拒绝（默认 resolve true）。
 // cfg.pins / cfg.component=null / cfg.prims（选中图元）
 // cfg.hideReturn：让 hideIFrame 直接返回裸值（不复现平台"返回裸 boolean"的形状）
 // cfg.pinsReject：让 getAllPinsByPrimitiveId 拒绝，模拟读焊盘失败
@@ -88,7 +92,9 @@ function makeGridPins(n, cfg) {
 function newEda(cfg) {
   cfg = cfg || {};
   const calls = {
-    toasts: [], iframe: [], added: [], removed: [], clearSelected: 0, highlighted: []
+    toasts: [], iframe: [], added: [], removed: [], clearSelected: 0, highlighted: [],
+    // 沙箱里的 setTimeout 被替换成"记账 + 立即执行"：测试既不真睡，又能证明走了延时分枝。
+    timers: []
   };
   const listeners = {};
   const frame = cfg.frame || 'show';
@@ -161,6 +167,7 @@ function newEda(cfg) {
   }
 
   if (frame !== 'none') {
+    let openCount = 0;
     eda.sys_IFrame = {
       showIFrame: function (id) {
         calls.iframe.push(['show', id]);
@@ -170,10 +177,23 @@ function newEda(cfg) {
       },
       openIFrame: function (html, w, h, id, opts) {
         calls.iframe.push(['open', html, w, h, id, opts]);
+        openCount++;
+        if (cfg.openScript) {
+          const step = cfg.openScript[Math.min(openCount - 1, cfg.openScript.length - 1)];
+          if (step === 'reject') { return Promise.reject(new Error('open failed')); }
+          return Promise.resolve(step);
+        }
         // show 失败后会回落到 open；show-reject 用例要覆盖"两条路都失败"，所以这里一起拒。
         if (frame === 'open-reject' || frame === 'show-reject') {
           return Promise.reject(new Error('open failed'));
         }
+        return Promise.resolve(true);
+      },
+      // 新增桩：Task 6 fix 起开窗前先 closeIFrame 清理残留窗口（关闭后重开失败的根因）。
+      closeIFrame: function (id) {
+        calls.iframe.push(['close', id]);
+        if (cfg.closeReject) { return Promise.reject(new Error('close failed')); }
+        if (Object.prototype.hasOwnProperty.call(cfg, 'closeReturn')) { return cfg.closeReturn; }
         return Promise.resolve(true);
       },
       hideIFrame: function (id) {
@@ -195,6 +215,13 @@ function newEda(cfg) {
 function load(cfg) {
   const fake = newEda(cfg);
   const sandbox = { eda: fake.eda, console: console, Promise: Promise };
+  // 沙箱里没有真 setTimeout：换成"记账 + 立即执行"。bgaWait 仍按 promise 链走，
+  // 次序不变，但测试不必真等 300ms；calls.timers 里留下每次请求的毫秒数。
+  sandbox.setTimeout = function (fn, ms) {
+    fake.calls.timers.push(ms);
+    fn();
+    return 0;
+  };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(bundle.text, sandbox, { filename: 'index.js' });
@@ -274,6 +301,38 @@ async function main() {
     await tick();
     assert.strictEqual(fake.calls.toasts.length, 1);
     assert.strictEqual(fake.calls.toasts[0].msg, '打开 BGA 扇出窗口失败');
+  });
+
+  // =============== Task 6 fix（真机）：✕ 关掉弹窗后再次点菜单，窗口再也开不出来 ===============
+  // 根因：客户端 Dialog 卸载是异步的，关闭后立即用同名 id openIFrame 会失败。
+  // 修法：先 closeIFrame 清残留 → 等 300ms → openIFrame；失败再等 300ms 重试一次。
+  await test('关闭后重开：先 closeIFrame 清残留 → 延时 → openIFrame，首次失败重试成功', async function () {
+    const { ctx, fake } = load({ frame: 'open', closeReturn: true, openScript: ['reject', true] });
+    ctx.openFanoutDialog();
+    await settle();
+
+    const kinds = fake.calls.iframe.map(function (c) { return c[0]; });
+    assert.deepStrictEqual(kinds, ['show', 'close', 'open', 'open'], JSON.stringify(kinds));
+    // 清理必须发生在（成功的）open 之前：没有 close，残留窗口会挡住重建。
+    const closeAt = kinds.indexOf('close');
+    assert.ok(closeAt >= 0, '未调用 closeIFrame 清理残留窗口');
+    // 延时路径：清理前 300ms + 首次 open 失败后重试前 300ms（记录在沙箱 setTimeout 里）
+    assert.deepStrictEqual(fake.calls.timers, [300, 300], JSON.stringify(fake.calls.timers));
+    // 最终成功：无错误 toast，且 revision 被 bump（openFanoutDialog 的成功分支走到）
+    assert.strictEqual(fake.calls.toasts.length, 0, JSON.stringify(fake.calls.toasts));
+    assert.strictEqual(fake.eda.__bgaFanout.revision, 1);
+  });
+
+  // 平台在成功时可能 resolve undefined：严格 === true 会把"已开出来的窗口"判成失败。
+  await test('openIFrame resolve undefined 视为成功：不再补一次重建，也不报错', async function () {
+    const { ctx, fake } = load({ frame: 'open', closeReturn: true, openScript: [undefined] });
+    ctx.openFanoutDialog();
+    await settle();
+
+    const opens = fake.calls.iframe.filter(function (c) { return c[0] === 'open'; });
+    assert.strictEqual(opens.length, 1, 'undefined 被当成失败，多做了一次重建');
+    assert.strictEqual(fake.calls.toasts.length, 0, JSON.stringify(fake.calls.toasts));
+    assert.strictEqual(fake.eda.__bgaFanout.revision, 1);
   });
 
   await test('bgaRequestPick()：隐藏弹窗 + 清选 + 注册 bgaPick 鼠标监听 + 提示', async function () {
