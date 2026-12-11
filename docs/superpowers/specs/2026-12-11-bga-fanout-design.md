@@ -114,7 +114,7 @@ iframe 弹窗 iframe/fanout.html
     { padNumber: 'A1', net: 'PCIE_TX0P', pad: {x,y}, via: {x,y}, trace: {...} }
   ],
   conflicts: [
-    { padNumber, kind: 'via-via'|'via-pad'|'trace-pad'|'via-edge'|'existing', object, overflow }
+    { number, kind: 'via-pad'|'trace-pad'|'via-via'|'via-track', gap, required, detail }
   ]
 }
 ```
