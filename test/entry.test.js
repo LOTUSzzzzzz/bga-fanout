@@ -95,6 +95,8 @@ function makeGridPins(n, cfg) {
 // cfg.ruleConfig：pcb_Drc.getCurrentRuleConfiguration() 的返回（默认是一份真实的 viaSize 配置）；
 //   cfg.noDrcApi = 不提供 pcb_Drc；cfg.ruleGetThrows = 读规则同步抛；
 //   cfg.ruleWriteThrows = 写规则同步抛；cfg.ruleWriteReturns = 写规则的返回值（默认 true）。
+// cfg.noModifyApi：不提供 sys_IFrame.modifyIFrame（旧客户端），用于验证折叠改高度不抛；
+//   cfg.modifyReject：modifyIFrame 拒绝，等价于平台拒绝改高度。
 function makeRuleConfig(overrides) {
   // 真机 0.8mm pitch 板上的 viaSize 规则：minRadius / minInner 是**半径（mil）**。
   const rc = Object.assign({
@@ -122,7 +124,10 @@ function newEda(cfg) {
     // Task 9 自建撤销：delete 收到的 id 数组原样记账（一次调用一条）。
     viaDeletes: [], lineDeletes: [],
     // Task 10 设计规则：overwriteCurrentRuleConfiguration 收到的配置对象原样记账。
-    ruleWrites: []
+    ruleWrites: [],
+    // Task 11 顶栏折叠：modifyIFrame 收到的 (id, opts) 原样记账；order 记调用先后，
+    // 用来证明"先把窗口改回 660，再 show"。
+    frameMods: [], order: []
   };
   const listeners = {};
   const frame = cfg.frame || 'show';
@@ -267,10 +272,19 @@ function newEda(cfg) {
     eda.sys_IFrame = {
       showIFrame: function (id) {
         calls.iframe.push(['show', id]);
+        calls.order.push('show');
         if (cfg.showPending) { return new Promise(function () { /* 永不 settle */ }); }
         if (frame === 'show-throw') { throw new Error('boom: showIFrame'); }
         if (frame === 'show-reject') { return Promise.reject(new Error('show failed')); }
         return Promise.resolve(frame === 'show');
+      },
+      // Task 11（0.2.5）：折叠/展开改窗口高度的唯一接口。cfg.noModifyApi 模拟旧客户端
+      // （没有这个函数），cfg.modifyReject 模拟平台拒绝。
+      modifyIFrame: cfg.noModifyApi ? undefined : function (id, opts) {
+        calls.frameMods.push({ id: id, opts: opts });
+        calls.order.push('modify');
+        if (cfg.modifyReject) { return Promise.reject(new Error('modify failed')); }
+        return Promise.resolve(true);
       },
       openIFrame: function (html, w, h, id, opts) {
         calls.iframe.push(['open', html, w, h, id, opts]);
@@ -1641,6 +1655,88 @@ async function main() {
     assert.strictEqual(st.viaRule.ok, true, '写失败后没有重读');
     assert.ok(Math.abs(st.viaRule.minDiaMm - 0.5) < 1e-5,
       '写失败后应显示平台里的旧值 0.5mm，实际 ' + st.viaRule.minDiaMm);
+  });
+
+  // ============ Task 11（0.2.5）：顶栏折叠 + 原生 minimize（collapsed 风格）============
+  // 折叠要动的是"窗口高度"，而 iframe 改不了自己的窗口：只能回调沙箱的 actions.resize，
+  // 由沙箱走 eda.sys_IFrame.modifyIFrame(id, { height })。这里锁四件事：
+  // 1) 原生最小化开关真的传给了 openIFrame；2) resize 入口装上了并指向 bgaResizeFrame；
+  // 3) 改高度真的传了期望值（含取整与 [40,1200] 夹取）；4) 旧客户端/平台拒绝都不抛。
+
+  await test('openIFrame props：原生最小化 minimizeButton=true / minimizeStyle=collapsed', async function () {
+    const { ctx, fake } = load({ frame: 'open' });
+    ctx.openFanoutDialog();
+    await settle();
+    const open = fake.calls.iframe.filter(function (c) { return c[0] === 'open'; })[0];
+    assert.ok(open, 'openIFrame 未被调用');
+    const props = open[5] || {};
+    assert.strictEqual(props.minimizeButton, true, 'props.minimizeButton 不是 true');
+    assert.strictEqual(props.minimizeStyle, 'collapsed', 'props.minimizeStyle=' + props.minimizeStyle);
+    // 原生的标题栏最小化按钮不能把标题弄丢（真机上标题是唯一的窗口标识）
+    assert.strictEqual(props.title, 'BGA 自动扇出', 'props.title 被弄丢了');
+  });
+
+  await test('bgaInstallActions：actions.resize 已安装且指向 bgaResizeFrame', function () {
+    const { ctx } = load({ frame: 'show' });
+    const actions = ctx.bgaInstallActions();
+    assert.strictEqual(typeof actions.resize, 'function', 'actions.resize 不是函数');
+    assert.strictEqual(actions.resize, ctx.bgaResizeFrame, 'actions.resize 没指向 bgaResizeFrame');
+  });
+
+  await test('actions.resize({height:56})：modifyIFrame 恰好一次，(id, {height:56})', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    const actions = ctx.bgaInstallActions();
+    await actions.resize({ height: 56 });
+    assert.strictEqual(fake.calls.frameMods.length, 1, JSON.stringify(fake.calls.frameMods));
+    assert.strictEqual(fake.calls.frameMods[0].id, 'bgaFanout', '改的不是我们自己的窗口');
+    // opts 是沙箱 realm 里造的对象，deepStrictEqual 会比原型：先过一遍 JSON。
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(fake.calls.frameMods[0].opts)), { height: 56 });
+  });
+
+  await test('bgaResizeFrame：modifyIFrame 缺失 / 拒绝 / 无高度都不抛，只记日志', async function () {
+    // 1) 连 sys_IFrame 都没有（平台整体缺失）：归一化成 false，不冒异常
+    const missing = load({ frame: 'none' });
+    let p1;
+    assert.doesNotThrow(function () { p1 = missing.ctx.bgaResizeFrame({ height: 660 }); });
+    assert.strictEqual(await p1, false);
+
+    // 2) 旧客户端没有 modifyIFrame：同样只落 false + 一条日志
+    const noApi = load({ frame: 'show', noModifyApi: true });
+    let p2;
+    assert.doesNotThrow(function () { p2 = noApi.ctx.bgaResizeFrame({ height: 660 }); });
+    assert.strictEqual(await p2, false);
+    assert.ok(noApi.fake.calls.logs.some(function (s) { return s.indexOf('调整窗口高度失败') >= 0; }),
+      JSON.stringify(noApi.fake.calls.logs));
+
+    // 3) 平台拒绝：不抛、不 unhandled rejection，返回 false
+    const rejected = load({ frame: 'show', modifyReject: true });
+    assert.strictEqual(await rejected.ctx.bgaResizeFrame({ height: 660 }), false);
+    // 4) 没给高度：不是"把窗口改成 0 高"，而是明确什么都不做（一次平台调用都不发）
+    assert.strictEqual(await rejected.ctx.bgaResizeFrame({}), false);
+    assert.strictEqual(rejected.fake.calls.frameMods.length, 1, JSON.stringify(rejected.fake.calls.frameMods));
+  });
+
+  await test('openFanoutDialog：show 之前先把窗口改回 660（折叠过的窗口回到全尺寸）', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    assert.strictEqual(ctx.BGA.height, 660, 'BGA.height 变了：iframe 的 OPEN_HEIGHT 要同步');
+    ctx.openFanoutDialog();
+    await settle();
+    const mod = fake.calls.frameMods[0];
+    assert.ok(mod, '开窗时没有改窗口高度，折叠过的窗口会一直只剩顶栏');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(mod.opts)), { height: 660 });
+    // 顺序：先 resize 再 show（反了就是"打开了却只有一个顶栏"）
+    assert.strictEqual(fake.calls.order[0], 'modify', JSON.stringify(fake.calls.order));
+    assert.strictEqual(fake.calls.order[1], 'show', JSON.stringify(fake.calls.order));
+    assert.strictEqual(fake.calls.toasts.length, 0, JSON.stringify(fake.calls.toasts));
+  });
+
+  await test('resize 高度取整并夹在 [40,1200]：5 -> 40，5000 -> 1200，123.6 -> 124', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    await ctx.bgaResizeFrame({ height: 5 });
+    await ctx.bgaResizeFrame({ height: 5000 });
+    await ctx.bgaResizeFrame({ height: 123.6 });
+    const got = fake.calls.frameMods.map(function (m) { return m.opts.height; });
+    assert.deepStrictEqual(got, [40, 1200, 124], JSON.stringify(got));
   });
 
   console.log('\n' + passed + ' passed');

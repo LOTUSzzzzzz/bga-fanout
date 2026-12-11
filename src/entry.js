@@ -8,7 +8,7 @@
 var BGA = {
   // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
   // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
-  version: '0.2.4',
+  version: '0.2.5',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
@@ -238,6 +238,9 @@ function openFanoutDialog() {
   // 读失败只落 ok:false（界面显示"—"），不弹 toast、不 bump —— 开窗成功与否另有判据。
   try { bgaReadViaRule(); } catch (e0) { /* 忽略 */ }
   st.error = null;
+  // 折叠后从菜单重新打开：窗口可能还停在"只有顶栏"的高度，show 之前先把高度改回
+  // 全尺寸。顺序不能反 —— 先 show 会让用户看到"打开了却只有一个顶栏"。
+  try { bgaResizeFrame({ height: BGA.height }); } catch (e1) { /* 改高度失败不影响开窗 */ }
   var pending;
   try {
     pending = bgaShowFrame();
@@ -363,8 +366,12 @@ function bgaOpenOnce(d) {
   var rec = { at: bgaNow(), r: null, err: null, timeout: false };
   d.open.push(rec);
   return bgaCall(bgaAsPromise(function () {
+    // 原生最小化（0.2.5）：overflow 菜单里给一个"最小化"入口，风格用 collapsed ——
+    // 收起后只剩标题栏，和我们自己的 collapseBtn（见 fanout.html）是同一套视觉预期。
     return eda.sys_IFrame.openIFrame(BGA.html, BGA.width, BGA.height, BGA.iframeId, {
-      title: 'BGA 自动扇出'
+      title: 'BGA 自动扇出',
+      minimizeButton: true,
+      minimizeStyle: 'collapsed'
     });
   }), BGA.frameTimeout).then(function (o) {
     rec.ms = bgaNow() - rec.at;
@@ -481,6 +488,31 @@ function bgaHideFrame() {
   }).then(function (r) {
     return r === true;
   }, function () {
+    return false;
+  });
+}
+
+/* 折叠/展开（0.2.5）：弹窗只改自己的 DOM，窗口高度必须由沙箱改 ——
+ * 平台唯一的运行期改窗口接口是 eda.sys_IFrame.modifyIFrame(id, { height })。
+ * 高度上下限是防御：iframe 传来的可能是 0 / NaN / 被截断的大数，按 1200 以上调
+ * 会把窗口顶出屏幕。失败只记日志（折叠后窗口没变矮而已，CSS 仍然只显示顶栏），
+ * 绝不让弹窗的按钮因为"改高度失败"而抛异常。 */
+var BGA_FRAME_MIN_H = 40;
+var BGA_FRAME_MAX_H = 1200;
+
+function bgaResizeFrame(size) {
+  var raw = (size && size.height !== undefined && size.height !== null) ? size.height : null;
+  var h = (raw === null) ? NaN : Number(raw);
+  if (!isFinite(h)) { return Promise.resolve(false); }
+  h = Math.round(h);
+  if (h < BGA_FRAME_MIN_H) { h = BGA_FRAME_MIN_H; }
+  if (h > BGA_FRAME_MAX_H) { h = BGA_FRAME_MAX_H; }
+  return bgaAsPromise(function () {
+    return eda.sys_IFrame.modifyIFrame(BGA.iframeId, { height: h });
+  }).then(function (r) {
+    return r;
+  }, function (e) {
+    bgaLogLine('[bga-fanout] 调整窗口高度失败(h=' + h + ')：' + bgaErrText(e));
     return false;
   });
 }
@@ -1203,7 +1235,8 @@ function bgaUndoLastApply() {
 /* iframe 只能通过 eda.__bgaFanout.actions 调用沙箱函数（顶层函数不会暴露到
  * script space 上）。每次开窗重装一遍：状态挂在 eda 上，重入后引用换成新一份即可。
  * apply 自 0.2.0 起安装（Task 7 写入图元）；undoLast 自 0.2.3 起安装；
- * lowerRule 自 0.2.4 起安装（只由弹窗按钮显式调用，绝不自动改规则）。 */
+ * lowerRule 自 0.2.4 起安装（只由弹窗按钮显式调用，绝不自动改规则）；
+ * resize 自 0.2.5 起安装（顶栏折叠按钮改窗口高度，失败只记日志）。 */
 function bgaInstallActions() {
   var st = bgaState();
   st.actions = {
@@ -1214,7 +1247,8 @@ function bgaInstallActions() {
     cancelPick: bgaCancelPick,
     apply: bgaApply,
     undoLast: bgaUndoLastApply,
-    lowerRule: bgaLowerRuleToParams
+    lowerRule: bgaLowerRuleToParams,
+    resize: bgaResizeFrame
   };
   return st.actions;
 }
