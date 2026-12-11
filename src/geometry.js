@@ -154,7 +154,9 @@ function geoPlan(pads, opts) {
     var cls = geoClassifyNet(p.net);
     var take;
     if (opts.allowedNets) {
-      take = Object.prototype.hasOwnProperty.call(opts.allowedNets, p.net);
+      // UI 写的是 netSelection[net] = checkbox.checked，所以 map 里存在值为 false 的键。
+      // 只判 hasOwnProperty 会把"显式取消勾选"当成选中；必须连值一起判。
+      take = Object.prototype.hasOwnProperty.call(opts.allowedNets, p.net) && !!opts.allowedNets[p.net];
     } else if (cls === 'none') {
       take = !skipNC;
     } else if (cls === 'power' || cls === 'ground') {
@@ -181,7 +183,10 @@ function geoPlan(pads, opts) {
     var k;
     for (k = 0; k < obsPads.length; k++) {
       var op = obsPads[k];
-      if (op.net === p.net) { continue; }
+      // 空网络不算"同网"：EDA 层会把缺失的 net 归一化成 ''，若仍按 === 判同网，
+      // 所有 NC 焊盘之间会互相静默放过，间距冲突被吞掉。三处守卫刻意各写一遍，互不共享。
+      var padSameNet = typeof op.net === 'string' && op.net !== '' && op.net === p.net;
+      if (padSameNet) { continue; }
       var opR = geoRadiusOf(op, 0.195);
       var g1 = geoGapCircles(via, op, opR);
       if (g1 < clearance) { pushConflict(item, 'via-pad', g1, 'via vs pad ' + (op.number || '')); }
@@ -190,14 +195,16 @@ function geoPlan(pads, opts) {
     }
     for (k = 0; k < obsVias.length; k++) {
       var ov = obsVias[k];
-      if (ov.net === p.net) { continue; }
+      var ovSameNet = typeof ov.net === 'string' && ov.net !== '' && ov.net === p.net;
+      if (ovSameNet) { continue; }
       var ovR = geoRadiusOf(ov, viaR);
       var g3 = geoGapCircles(via, ov, ovR);
       if (g3 < clearance) { pushConflict(item, 'via-via', g3, 'via vs via'); }
     }
     for (k = 0; k < obsTracks.length; k++) {
       var ot = obsTracks[k];
-      if (ot.net === p.net) { continue; }
+      var otSameNet = typeof ot.net === 'string' && ot.net !== '' && ot.net === p.net;
+      if (otSameNet) { continue; }
       var g4 = geoDistancePointSegment(via.x, via.y, ot.x1, ot.y1, ot.x2, ot.y2) - viaR -
         (ot.width || opts.trackWidth || 0.15) / 2;
       if (g4 < clearance) { pushConflict(item, 'via-track', g4, 'via vs track'); }

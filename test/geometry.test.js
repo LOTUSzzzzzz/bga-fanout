@@ -226,6 +226,7 @@ test('调用方把 BGA 自己的焊盘也传进来时不重复计数', () => {
   const pads = [pad(0, 0, 'SIG', 'A1'), pad(0.4, 0.4, 'OTHER', 'A2')];
   const base = { pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15 };
   const a = g.geoPlan(pads, base);
+  assert.ok(a.conflicts.length > 0, 'fixture must produce conflicts');
   const b = g.geoPlan(pads, { pitch: base.pitch, viaDiameter: base.viaDiameter,
     trackWidth: base.trackWidth, clearance: base.clearance, obstacles: { pads: pads } });
   assert.strictEqual(b.conflicts.length, a.conflicts.length);
@@ -263,6 +264,42 @@ test('计划项字段形状完整', () => {
   assert.strictEqual(it.trace.width, 0.15);
   assert.strictEqual(it.trace.net, 'SIG');
   ['x1', 'y1', 'x2', 'y2'].forEach((k) => assert.strictEqual(typeof it.trace[k], 'number', k));
+});
+
+test('allowedNets 里显式 false 表示不扇出', () => {
+  const pads = [pad(0, 0, 'GND', 'A1'), pad(0.8, 0, 'SIG', 'A2')];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15,
+    allowedNets: { GND: true, SIG: false }
+  });
+  assert.strictEqual(r.items.length, 1);
+  assert.strictEqual(r.items[0].net, 'GND');
+  assert.strictEqual(r.skipped.deselected, 1);
+});
+
+test('名为 constructor 的网络不会被原型链放行', () => {
+  const pads = [pad(0, 0, 'constructor', 'A1')];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, allowedNets: {}
+  });
+  assert.strictEqual(r.items.length, 0);
+  assert.strictEqual(r.skipped.deselected, 1);
+});
+
+test('两个缺 r 的焊盘之间必须报冲突（焊盘侧归一化）', () => {
+  const pads = [{ x: 0, y: 0, net: 'SIG', number: 'A1' }, { x: 0.4, y: 0.4, net: 'OTHER', number: 'A2' }];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15
+  });
+  assert.ok(r.conflicts.length > 0, 'pad-side missing radius must not disable checks');
+});
+
+test('无网络球之间也要查冲突（空网络不算同网）', () => {
+  const pads = [{ x: 0, y: 0, net: '', number: 'A1' }, { x: 0.4, y: 0.4, net: '', number: 'A2' }];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, skipNC: false
+  });
+  assert.ok(r.conflicts.length > 0, 'NC pads must still be clearance-checked');
 });
 
 console.log('\n' + passed + ' passed');
