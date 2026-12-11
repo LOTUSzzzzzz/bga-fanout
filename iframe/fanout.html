@@ -54,6 +54,7 @@
     <button id="hlBtn" disabled>高亮将扇出的网络</button>
     <button id="pickBtn">选择器件</button>
     <button id="applyBtn" disabled>应用</button>
+    <button id="undoBtn" disabled>撤销本次扇出</button>
   </div>
   <div id="main">
     <div id="side">
@@ -139,7 +140,7 @@
   var UNIT_INPUT_MIN = { pDrill: 0.05, pVia: 0.05, pWidth: 0.01, pClear: 0 };
 
   var el = {};
-  ['sDev', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'hlBtn', 'pUnit',
+  ['sDev', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'undoBtn', 'hlBtn', 'pUnit',
    'pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip',
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
@@ -176,6 +177,16 @@
 
   function hasApply(st) {
     return !!(st && st.actions && typeof st.actions.apply === 'function');
+  }
+
+  /* 撤销按钮只在"真的有一次可撤的扇出"时可用：lastApply 里的 id 是唯一依据。
+   * 0.2.3 之前的客户端没有 undoLast，此时按钮永远灰着（不报错）。 */
+  function canUndo(st) {
+    if (!st || !st.actions || typeof st.actions.undoLast !== 'function') { return false; }
+    var last = st.lastApply;
+    if (!last) { return false; }
+    var n = ((last.vias && last.vias.length) || 0) + ((last.lines && last.lines.length) || 0);
+    return n > 0;
   }
 
   function esc(s) {
@@ -320,6 +331,10 @@
   });
   el.applyBtn.addEventListener('click', function () {
     call('apply'); // Task 7 才会安装 actions.apply；没装则是空操作
+    render();
+  });
+  el.undoBtn.addEventListener('click', function () {
+    call('undoLast'); // 0.2.3：自建撤销（平台无事务，只能批量删自己记住的图元）
     render();
   });
 
@@ -486,6 +501,9 @@
     el.applyBtn.disabled = !plan || !plan.items.length || blockedByConflict || !hasApply(st);
     el.applyBtn.title = !hasApply(st) ? '应用（写入图元）将在确认步骤中接入'
       : (blockedByConflict ? '存在间距冲突，需先勾选"允许跳过冲突球"' : '把预览的孔与线写入 PCB');
+    el.undoBtn.disabled = !canUndo(st);
+    el.undoBtn.title = canUndo(st) ? '批量删除最近一次「应用」写出的过孔与短线'
+      : '还没有可撤销的扇出（先点「应用」）';
     el.hlBtn.disabled = !plan || !plan.items.length;
 
     renderConflicts(st, plan);

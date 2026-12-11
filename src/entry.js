@@ -8,7 +8,7 @@
 var BGA = {
   // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
   // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
-  version: '0.2.1',
+  version: '0.2.3',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
@@ -44,6 +44,12 @@ var BGA_TOP_LAYER = 1;
 // 客户端。10 条一批是"够快 + 单条失败还能各自记账"的折中。
 var BGA_WRITE_BATCH = 10;
 
+/* 自建撤销（0.2.3）。平台没有事务/命令组 API，apply 写出去的每个图元都是独立的
+ * undo 步骤（实测 380 孔 + 380 线要按 760 次 Ctrl+Z）。因此由扩展记住"最近一次
+ * 扇出创建了哪些图元"，用批量 delete 一次撤掉。
+ * 只保留最近一次；上限防止反复 apply 后状态无限增长。 */
+var BGA_MAX_UNDO_IDS = 5000;
+
 function bgaState() {
   if (!eda[BGA.stateKey]) {
     eda[BGA.stateKey] = {
@@ -53,6 +59,8 @@ function bgaState() {
       array: null,
       // 计划是纯派生数据：参数 / 网络清单 / 器件任一变化都整份重算。
       plan: null,
+      // 最近一次 apply 写出的图元 id（自建撤销用）。null = 没有可撤销的扇出。
+      lastApply: null,
       params: JSON.parse(JSON.stringify(BGA_DEFAULTS)),
       // 网络清单：netClasses 是分类结果（signal|power|ground|none），
       // allowedNets 是弹窗里勾选框的真实来源（net -> boolean），
@@ -775,8 +783,32 @@ function bgaLogLine(msg) {
   } catch (e) { /* 忽略 */ }
 }
 
+/* 从 create() 的返回值里取图元 id。
+ * 文档说 create resolve 一个 primitive 对象，真机上可能是裸 id / { id } / { primitiveId }：
+ * 按"方法 > 字段"的顺序试，全都取不到就返回 null（这一条不记进撤销清单，宁少删不错删）。 */
+function bgaPrimitiveId(p) {
+  if (p === undefined || p === null) { return null; }
+  try {
+    if (typeof p.getState_PrimitiveId === 'function') {
+      var id = p.getState_PrimitiveId();
+      if (id !== undefined && id !== null && id !== '') { return id; }
+    }
+  } catch (e) { /* 回退到字段 */ }
+  if (p.primitiveId !== undefined && p.primitiveId !== null) { return p.primitiveId; }
+  if (p.id !== undefined && p.id !== null) { return p.id; }
+  return null;
+}
+
+// 过孔 id 与短线 id 共用一个上限：超出的不再记，避免几百次 apply 后状态无限增长。
+function bgaPushUndoId(acc, key, id) {
+  if (id === undefined || id === null || id === '') { return; }
+  if (acc.viaIds.length + acc.lineIds.length >= BGA_MAX_UNDO_IDS) { return; }
+  acc[key].push(id);
+}
+
 // 写一条计划项：先过孔，再短线。返回的 promise 永不 reject（Promise.all 才敢用）。
 // 过孔没写成就跳过短线：没有孔的短线是悬空的，还要多记一次失败，坏处更大。
+// 成功的图元 id 记进 acc.viaIds / acc.lineIds，供"撤销本次扇出"批量删除。
 function bgaWriteItem(st, it, toMil, acc) {
   var via;
   try {
@@ -791,6 +823,7 @@ function bgaWriteItem(st, it, toMil, acc) {
     // 平台成功时可能 resolve undefined / null，只有明确的 false 才算失败。
     if (v === false) { acc.viaFail++; return; }
     acc.viaOk++;
+    bgaPushUndoId(acc, 'viaIds', bgaPrimitiveId(v));
     var line;
     try {
       line = eda.pcb_PrimitiveLine.create(it.net, BGA_TOP_LAYER,
@@ -803,6 +836,7 @@ function bgaWriteItem(st, it, toMil, acc) {
     return Promise.resolve(line).then(function (w) {
       if (w === false) { acc.lineFail++; return; }
       acc.lineOk++;
+      bgaPushUndoId(acc, 'lineIds', bgaPrimitiveId(w));
     }, function () {
       acc.lineFail++;
     });
@@ -853,13 +887,18 @@ function bgaApply() {
   }
 
   var toMil = function (v) { return eda.sys_Unit.mmToMil(v); };
-  var acc = { viaOk: 0, lineOk: 0, viaFail: 0, lineFail: 0 };
+  var acc = { viaOk: 0, lineOk: 0, viaFail: 0, lineFail: 0, viaIds: [], lineIds: [] };
   return bgaWriteBatch(st, list, toMil, acc).then(function () {
     var failed = acc.viaFail + acc.lineFail;
     var msg = '已生成 ' + acc.viaOk + ' 个过孔、' + acc.lineOk + ' 段短线' + (failed ? '，失败 ' + failed : '');
     bgaToast(msg, failed ? 'warn' : 'success');
     bgaLogLine('[bga-fanout] 写入结果：' + msg +
       '（计划 ' + items.length + ' 项，跳过冲突 ' + (items.length - list.length) + ' 项）');
+    // 一条都没写出去就别覆盖上一次的撤销清单：旧扇出仍然可以撤。
+    var kept = acc.viaIds.length + acc.lineIds.length;
+    if (kept) {
+      st.lastApply = { vias: acc.viaIds, lines: acc.lineIds, at: bgaNow(), count: kept };
+    }
     bgaBump();
   }, function (e) {
     // 单条从不 reject，走到这里只能是批次机制自身出错：兜住它，调用方永远拿不到 rejection。
@@ -869,9 +908,72 @@ function bgaApply() {
   });
 }
 
+/* 撤销本次扇出（0.2.3）：平台没有事务，只能记住 apply 写出的图元 id 再批量删。
+ * 规则：
+ *  - 没有 lastApply（或 id 全空）→ 只提示，绝不调 delete；
+ *  - 过孔、短线各一次 delete（批量，不逐条）；
+ *  - 全部成功 → 清掉 lastApply；部分失败 → 只留失败那一类 id，用户可再点一次；
+ *  - 永不抛：同步异常（接口缺失/参数被拒）也要归一化成"失败了 N 个"。 */
+function bgaUndoLastApply() {
+  var st;
+  try {
+    st = bgaState();
+  } catch (e) {
+    return Promise.resolve();
+  }
+  var last = st.lastApply || null;
+  var vias = (last && last.vias) ? last.vias.slice() : [];
+  var lines = (last && last.lines) ? last.lines.slice() : [];
+  if (!vias.length && !lines.length) {
+    bgaToast('没有可撤销的扇出', 'info');
+    return Promise.resolve();
+  }
+
+  var res = { viaOk: 0, viaFail: 0, lineOk: 0, lineFail: 0 };
+  var jobs = [];
+  if (vias.length) {
+    jobs.push(bgaAsPromise(function () {
+      return eda.pcb_PrimitiveVia.delete(vias);
+    }).then(function () {
+      res.viaOk = vias.length;
+    }, function () {
+      res.viaFail = vias.length;
+    }));
+  }
+  if (lines.length) {
+    jobs.push(bgaAsPromise(function () {
+      return eda.pcb_PrimitiveLine.delete(lines);
+    }).then(function () {
+      res.lineOk = lines.length;
+    }, function () {
+      res.lineFail = lines.length;
+    }));
+  }
+
+  return Promise.all(jobs).then(function () {
+    var keepVias = res.viaFail ? vias : [];
+    var keepLines = res.lineFail ? lines : [];
+    var failed = res.viaFail + res.lineFail;
+    var msg = '已撤销 ' + res.viaOk + ' 个过孔、' + res.lineOk + ' 段短线' +
+      (failed ? '，失败 ' + failed + ' 个（可再点一次重试）' : '');
+    // 失败的那一类必须留着：否则"再点一次"就再也删不掉这些图元。
+    st.lastApply = (keepVias.length || keepLines.length)
+      ? { vias: keepVias, lines: keepLines, at: bgaNow(), count: keepVias.length + keepLines.length }
+      : null;
+    bgaToast(msg, failed ? 'warn' : 'success');
+    bgaLogLine('[bga-fanout] 撤销结果：' + msg);
+    bgaBump();
+  }).catch(function (e) {
+    // 两个 delete 各自都有失败分支，理论上到不了这里；兜住它，调用方永远拿不到 rejection。
+    var text = bgaErrText(e);
+    bgaLogLine('[bga-fanout] 撤销异常：' + text);
+    bgaToast('撤销失败：' + text, 'error');
+  });
+}
+
 /* iframe 只能通过 eda.__bgaFanout.actions 调用沙箱函数（顶层函数不会暴露到
  * script space 上）。每次开窗重装一遍：状态挂在 eda 上，重入后引用换成新一份即可。
- * apply 自 0.2.0 起安装（Task 7 写入图元）。 */
+ * apply 自 0.2.0 起安装（Task 7 写入图元）；undoLast 自 0.2.3 起安装。 */
 function bgaInstallActions() {
   var st = bgaState();
   st.actions = {
@@ -880,7 +982,8 @@ function bgaInstallActions() {
     setNets: bgaSetNets,
     highlight: bgaHighlightNets,
     cancelPick: bgaCancelPick,
-    apply: bgaApply
+    apply: bgaApply,
+    undoLast: bgaUndoLastApply
   };
   return st.actions;
 }

@@ -101,7 +101,9 @@ function newEda(cfg) {
     // 诊断/超时兜底对应物：sys_Log.add 的落点，以及被排队的 frameTimeout 定时器。
     logs: [], timeouts: [],
     // Task 7 写入图元：每次 create 的参数原样记账，供"写了什么/写了多少"断言。
-    vias: [], lines: []
+    vias: [], lines: [],
+    // Task 9 自建撤销：delete 收到的 id 数组原样记账（一次调用一条）。
+    viaDeletes: [], lineDeletes: []
   };
   const listeners = {};
   const frame = cfg.frame || 'show';
@@ -189,6 +191,12 @@ function newEda(cfg) {
         }
         return { id: 'via' + seq };
       });
+    },
+    // Task 9：批量删除。断言"一次调用传整份 id 数组"，cfg.viaDeleteReject 模拟接口失败。
+    delete: function (ids) {
+      calls.viaDeletes.push(ids);
+      if (cfg.viaDeleteReject) { return Promise.reject(new Error('via delete failed')); }
+      return Promise.resolve(true);
     }
   };
   eda.pcb_PrimitiveLine = {
@@ -198,6 +206,11 @@ function newEda(cfg) {
         return Promise.reject(new Error('line create failed: ' + net));
       }
       return Promise.resolve({ id: 'line' + calls.lines.length });
+    },
+    delete: function (ids) {
+      calls.lineDeletes.push(ids);
+      if (cfg.lineDeleteReject) { return Promise.reject(new Error('line delete failed')); }
+      return Promise.resolve(true);
     }
   };
 
@@ -1355,6 +1368,109 @@ async function main() {
     ctx.openFanoutDialog();
     await settle();
     assert.strictEqual(typeof fake.eda.__bgaFanout.actions.apply, 'function');
+  });
+
+  // ============ Task 9：自建撤销（平台无事务，380 个图元 = 380 次 Ctrl+Z） ============
+  // 平台没有命令组 API：apply 写出的每个图元都是独立 undo 步骤。扩展只能记住
+  // "这一次写了哪些图元"，再各用一次批量 delete 撤掉。
+
+  await test('bgaApply 记录本次写出的图元 id：3x3 -> 9 个过孔 id + 9 个短线 id', async function () {
+    const { ctx, fake, st } = await loadPlanned();
+    await ctx.bgaApply();
+
+    assert.ok(st.lastApply, '写入成功后没有记录撤销清单');
+    assert.strictEqual(st.lastApply.vias.length, 9, '过孔 id 数 ' + st.lastApply.vias.length);
+    assert.strictEqual(st.lastApply.lines.length, 9, '短线 id 数 ' + st.lastApply.lines.length);
+    assert.strictEqual(st.lastApply.count, 18, 'count 应为过孔 + 短线总数');
+    assert.strictEqual(typeof st.lastApply.at, 'number', 'at 不是时间戳');
+    assert.strictEqual(ctx.BGA_MAX_UNDO_IDS, 5000, '撤销 id 上限常量不是 5000');
+
+    // 假 create 返回 { id }：走的是字段回退分支。
+    assert.deepStrictEqual([...st.lastApply.vias],
+      ['via1', 'via2', 'via3', 'via4', 'via5', 'via6', 'via7', 'via8', 'via9']);
+    assert.deepStrictEqual([...st.lastApply.lines],
+      ['line1', 'line2', 'line3', 'line4', 'line5', 'line6', 'line7', 'line8', 'line9']);
+
+    // 真机 create resolve 的是 primitive 对象：getState_PrimitiveId() 优先于字段。
+    assert.strictEqual(ctx.bgaPrimitiveId({ getState_PrimitiveId: function () { return 'P1'; }, id: 'x' }), 'P1');
+    assert.strictEqual(ctx.bgaPrimitiveId({ primitiveId: 'P2', id: 'x' }), 'P2');
+    assert.strictEqual(ctx.bgaPrimitiveId({ id: 'P3' }), 'P3');
+    assert.strictEqual(ctx.bgaPrimitiveId(null), null);
+    assert.strictEqual(ctx.bgaPrimitiveId({}), null);
+    assert.strictEqual(fake.calls.toasts[fake.calls.toasts.length - 1].type, 'success');
+  });
+
+  await test('bgaUndoLastApply：过孔/短线各一次批量 delete，随后清空 lastApply', async function () {
+    const { ctx, fake, st } = await loadPlanned();
+    await ctx.bgaApply();
+    const viaIds = [...st.lastApply.vias];
+    const lineIds = [...st.lastApply.lines];
+    const revBefore = st.revision;
+
+    await ctx.bgaUndoLastApply();
+    await settle();
+
+    assert.strictEqual(fake.calls.viaDeletes.length, 1, '过孔 delete 调用次数不是 1（逐条删会回到 380 次）');
+    assert.strictEqual(fake.calls.lineDeletes.length, 1, '短线 delete 调用次数不是 1');
+    assert.deepStrictEqual([...fake.calls.viaDeletes[0]], viaIds, '过孔 id 数组没有原样传给 delete');
+    assert.deepStrictEqual([...fake.calls.lineDeletes[0]], lineIds, '短线 id 数组没有原样传给 delete');
+    assert.strictEqual(st.lastApply, null, '撤销成功后 lastApply 未清空');
+    assert.strictEqual(st.revision, revBefore + 1, '撤销后没有 bump，撤销按钮不会变灰');
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg, '已撤销 9 个过孔、9 段短线', last.msg);
+    assert.strictEqual(last.type, 'success', '全成功却报了 ' + last.type);
+  });
+
+  await test('bgaUndoLastApply：没有 lastApply（或 id 全空）-> 不调 delete，只一条 info', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    await ctx.bgaUndoLastApply();
+    await settle();
+
+    assert.strictEqual(fake.calls.viaDeletes.length, 0, '没有可撤销的扇出却调了过孔 delete');
+    assert.strictEqual(fake.calls.lineDeletes.length, 0, '没有可撤销的扇出却调了短线 delete');
+    assert.strictEqual(fake.calls.toasts.length, 1, JSON.stringify(fake.calls.toasts));
+    assert.strictEqual(fake.calls.toasts[0].msg, '没有可撤销的扇出');
+    assert.strictEqual(fake.calls.toasts[0].type, 'info');
+
+    // 空清单（上一次撤销只剩空数组）同样不能调 delete。
+    fake.eda.__bgaFanout.lastApply = { vias: [], lines: [], at: 1, count: 0 };
+    await ctx.bgaUndoLastApply();
+    await settle();
+    assert.strictEqual(fake.calls.viaDeletes.length, 0);
+    assert.strictEqual(fake.calls.lineDeletes.length, 0);
+    assert.strictEqual(fake.calls.toasts.length, 2, JSON.stringify(fake.calls.toasts));
+    assert.strictEqual(fake.calls.toasts[1].msg, '没有可撤销的扇出');
+  });
+
+  await test('bgaUndoLastApply：短线 delete 失败 -> 保留 lines、清掉 vias，toast 报失败', async function () {
+    const { ctx, fake, st } = await loadPlanned({ lineDeleteReject: true });
+    await ctx.bgaApply();
+    const lineIds = [...st.lastApply.lines];
+
+    await ctx.bgaUndoLastApply();
+    await settle();
+
+    assert.strictEqual(fake.calls.viaDeletes.length, 1);
+    assert.strictEqual(fake.calls.lineDeletes.length, 1);
+    assert.ok(st.lastApply, '部分失败时 lastApply 被整个清空了（失败的图元再也撤不掉）');
+    assert.deepStrictEqual([...st.lastApply.vias], [], '已删掉的过孔 id 还留着，重试会重复删除');
+    assert.deepStrictEqual([...st.lastApply.lines], lineIds, '失败的短线 id 没保留');
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('失败 9') >= 0, last.msg);
+    assert.strictEqual(last.type, 'warn', '部分失败却报了 ' + last.type);
+  });
+
+  await test('bgaInstallActions：安装 actions.undoLast 并指向 bgaUndoLastApply', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    const actions = ctx.bgaInstallActions();
+    assert.strictEqual(typeof actions.undoLast, 'function', 'actions.undoLast 不是函数');
+    assert.strictEqual(actions.undoLast, ctx.bgaUndoLastApply);
+
+    // 开窗路径装的是同一份 actions：弹窗只能通过它拿到撤销入口
+    ctx.openFanoutDialog();
+    await settle();
+    assert.strictEqual(fake.eda.__bgaFanout.actions.undoLast, ctx.bgaUndoLastApply);
+    assert.strictEqual(fake.calls.toasts.length, 0, JSON.stringify(fake.calls.toasts));
   });
 
   console.log('\n' + passed + ' passed');
