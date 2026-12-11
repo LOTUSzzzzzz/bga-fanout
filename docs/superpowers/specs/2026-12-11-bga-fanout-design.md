@@ -76,12 +76,12 @@ iframe 弹窗 iframe/fanout.html
 {
   component: { primitiveId, designator, x, y, rotation, layer },
   pads: [
-    { number, x, y, width, height, shape, net, layer }
+    { number, x, y, width, height, shape, net, layer, r }
   ],
   obstacles: {
     vias:    [ { x, y, diameter, drill } ],
     tracks:  [ { net, layer, points: [[x,y],...], width } ],
-    pads:    [ ... 其他器件的焊盘（含本 BGA 的焊盘本身） ]
+    pads:    [ ... 其他器件的焊盘 ]
   },
   rules: {
     minClearance,          // 规则或默认
@@ -92,9 +92,9 @@ iframe 弹窗 iframe/fanout.html
 }
 ```
 
-### 3.2 单位问题（实现时必须先解决）
+> **半径必须先归一化**：`r` 优先；无 `r` 时用 `width/2` 或 `height/2`；再无才退回默认值（焊盘 0.195、过孔取 viaR）。绝不允许未归一化就把半径带进间距计算——缺半径会让差值为 `NaN`，而 `NaN < 间距` 恒为 `false`，冲突检查会**静默失效**并报 0 冲突。
 
-API 返回的坐标单位随文档单位设置变化（实测该 BGA 焊盘为 `15.3543`，对应 0.39 mm 说明是 **mil**）。因此：
+### 3.2 单位问题（实现时必须先解决）API 返回的坐标单位随文档单位设置变化（实测该 BGA 焊盘为 `15.3543`，对应 0.39 mm 说明是 **mil**）。因此：
 
 - 启动时做**单位探测**：用板子上已知尺寸（焊盘/过孔直径）与文档单位比对，得到一个 `scale`（mil→mm = 0.0254）
 - 所有内部计算统一用 **mm**，只在写图元时乘 `scale` 换回文档单位
@@ -108,6 +108,8 @@ API 返回的坐标单位随文档单位设置变化（实测该 BGA 焊盘为 `
   pitch: 0.8,                 // mm
   rows: 33, cols: 29,         // 识别到的阵列
   stats: { signal: N, power: M, nc: K, plannedVias: N, conflicts: C },
+  // skipped 分桶：{ power, none, deselected }
+  // 用户在弹窗里取消勾选而跳过的球计入 deselected，不要混进 power
   items: [
     { padNumber: 'A1', net: 'PCIE_TX0P', pad: {x,y}, via: {x,y}, trace: {...} }
   ],
