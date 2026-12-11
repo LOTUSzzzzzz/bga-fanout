@@ -202,4 +202,67 @@ test('过孔压到相邻焊盘 -> 明确报 via-pad', () => {
   assert.ok(r.conflicts.some((c) => c.kind === 'via-pad'), 'expected a via-pad conflict');
 });
 
+test('只有短线压到相邻焊盘 -> 报 trace-pad（不误报 via-pad）', () => {
+  const pads = [pad(0, 0, 'SIG', 'A1')];
+  const obstacles = { pads: [{ x: 0.4, y: 0, net: 'OTHER', number: 'B1', r: 0.195 }] };
+  const r = g.geoPlan(pads, {
+    pitch: 1.6, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, obstacles: obstacles
+  });
+  assert.strictEqual(r.conflicts.length, 1);
+  assert.strictEqual(r.conflicts[0].kind, 'trace-pad');
+});
+
+test('焊盘没有 r 字段也要做冲突检查（不能静默放过）', () => {
+  const pads = [{ x: 0, y: 0, net: 'SIG', number: 'A1' }];
+  const obstacles = { vias: [{ x: 0.4, y: 0.4, net: 'OTHER' }] };
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, obstacles: obstacles
+  });
+  assert.ok(r.conflicts.length > 0, 'missing radii must not silently disable checks');
+  assert.strictEqual(r.conflicts[0].kind, 'via-via');
+});
+
+test('调用方把 BGA 自己的焊盘也传进来时不重复计数', () => {
+  const pads = [pad(0, 0, 'SIG', 'A1'), pad(0.4, 0.4, 'OTHER', 'A2')];
+  const base = { pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15 };
+  const a = g.geoPlan(pads, base);
+  const b = g.geoPlan(pads, { pitch: base.pitch, viaDiameter: base.viaDiameter,
+    trackWidth: base.trackWidth, clearance: base.clearance, obstacles: { pads: pads } });
+  assert.strictEqual(b.conflicts.length, a.conflicts.length);
+});
+
+test('allowedNets 模式下被取消勾选的球计入 deselected', () => {
+  const pads = [pad(0, 0, 'GND', 'A1'), pad(0.8, 0, 'SIG', 'A2')];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15,
+    allowedNets: { GND: true }
+  });
+  assert.strictEqual(r.items.length, 1);
+  assert.strictEqual(r.skipped.deselected, 1);
+  assert.strictEqual(r.skipped.power, 0);
+});
+
+test('出线方向 sw 时孔落在左下', () => {
+  const pads = [pad(0, 0, 'SIG', 'A1')];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, direction: 'sw', viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15
+  });
+  assert.ok(Math.abs(r.items[0].via.x - (-0.4)) < 1e-9);
+  assert.ok(Math.abs(r.items[0].via.y - (-0.4)) < 1e-9);
+});
+
+test('计划项字段形状完整', () => {
+  const pads = [pad(0, 0, 'SIG', 'A1')];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15
+  });
+  const it = r.items[0];
+  assert.strictEqual(it.net, 'SIG');
+  assert.strictEqual(it.number, 'A1');
+  assert.ok(it.via.r > 0);
+  assert.strictEqual(it.trace.width, 0.15);
+  assert.strictEqual(it.trace.net, 'SIG');
+  ['x1', 'y1', 'x2', 'y2'].forEach((k) => assert.strictEqual(typeof it.trace[k], 'number', k));
+});
+
 console.log('\n' + passed + ' passed');

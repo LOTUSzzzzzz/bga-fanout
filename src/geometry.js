@@ -95,10 +95,24 @@ function geoDistancePointSegment(px, py, x1, y1, x2, y2) {
   return Math.sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy));
 }
 
-function geoGapCircles(a, b) {
+// bRadius 可选：障碍物自身的半径可能缺失，由调用方先归一化再传进来；
+// 不传则沿用 b.r（旧行为，保留给已有圆对象）。
+function geoGapCircles(a, b, bRadius) {
   var dx = a.x - b.x;
   var dy = a.y - b.y;
-  return Math.sqrt(dx * dx + dy * dy) - a.r - b.r;
+  var rb = typeof bRadius === 'number' ? bRadius : b.r;
+  return Math.sqrt(dx * dx + dy * dy) - a.r - rb;
+}
+
+// 半径归一化：EDA 层送来的焊盘可能只有 {number,x,y,width,height,net}，没有 r。
+// 直接用 obj.r 会得到 undefined，间距变成 NaN；而 NaN < clearance 恒为 false，
+// 冲突会被静默吞掉。所有半径必须先过这里，保证比较项是有限数。
+function geoRadiusOf(obj, fallback) {
+  if (obj && typeof obj.r === 'number' && obj.r > 0) { return obj.r; }
+  if (obj && typeof obj.width === 'number' && obj.width > 0) { return obj.width / 2; }
+  if (obj && typeof obj.height === 'number' && obj.height > 0) { return obj.height / 2; }
+  if (obj && typeof obj.diameter === 'number' && obj.diameter > 0) { return obj.diameter / 2; }
+  return fallback;
 }
 
 function geoPlan(pads, opts) {
@@ -111,14 +125,19 @@ function geoPlan(pads, opts) {
   var skipPower = opts.skipPower !== false;
   var skipNC = opts.skipNC !== false;
   var obstacles = opts.obstacles || {};
-  // BGA 自身的焊盘也是障碍物：每个球都要和相邻球比间距
-  var obsPads = (obstacles.pads || []).concat(pads);
+  // BGA 自身的焊盘也是障碍物：每个球都要和相邻球比间距。
+  // 但调用方可能把同一批焊盘对象又塞进 obstacles.pads，用恒等去重避免同一盘算两遍。
+  var extPads = obstacles.pads || [];
+  var obsPads = pads.slice();
+  for (var ei = 0; ei < extPads.length; ei++) {
+    if (pads.indexOf(extPads[ei]) < 0) { obsPads.push(extPads[ei]); }
+  }
   var obsVias = obstacles.vias || [];
   var obsTracks = obstacles.tracks || [];
 
   var items = [];
   var conflicts = [];
-  var skipped = { power: 0, none: 0 };
+  var skipped = { power: 0, none: 0, deselected: 0 };
 
   function pushConflict(item, kind, gap, detail) {
     conflicts.push({
@@ -135,7 +154,7 @@ function geoPlan(pads, opts) {
     var cls = geoClassifyNet(p.net);
     var take;
     if (opts.allowedNets) {
-      take = !!opts.allowedNets[p.net];
+      take = Object.prototype.hasOwnProperty.call(opts.allowedNets, p.net);
     } else if (cls === 'none') {
       take = !skipNC;
     } else if (cls === 'power' || cls === 'ground') {
@@ -144,7 +163,14 @@ function geoPlan(pads, opts) {
       take = true;
     }
     if (!take) {
-      if (cls === 'none') { skipped.none++; } else { skipped.power++; }
+      // allowedNets 模式下被过滤掉的球是"取消勾选"，不该混进电源/空网络统计
+      if (opts.allowedNets) {
+        skipped.deselected++;
+      } else if (cls === 'none') {
+        skipped.none++;
+      } else {
+        skipped.power++;
+      }
       continue;
     }
     var via = { x: p.x + dir.x * half, y: p.y + dir.y * half, r: viaR, net: p.net };
@@ -156,21 +182,24 @@ function geoPlan(pads, opts) {
     for (k = 0; k < obsPads.length; k++) {
       var op = obsPads[k];
       if (op.net === p.net) { continue; }
-      var g1 = geoGapCircles(via, op);
+      var opR = geoRadiusOf(op, 0.195);
+      var g1 = geoGapCircles(via, op, opR);
       if (g1 < clearance) { pushConflict(item, 'via-pad', g1, 'via vs pad ' + (op.number || '')); }
-      var g2 = geoDistancePointSegment(op.x, op.y, trace.x1, trace.y1, trace.x2, trace.y2) - op.r - halfTrack;
+      var g2 = geoDistancePointSegment(op.x, op.y, trace.x1, trace.y1, trace.x2, trace.y2) - opR - halfTrack;
       if (g2 < clearance) { pushConflict(item, 'trace-pad', g2, 'trace vs pad ' + (op.number || '')); }
     }
     for (k = 0; k < obsVias.length; k++) {
       var ov = obsVias[k];
       if (ov.net === p.net) { continue; }
-      var g3 = geoGapCircles(via, ov);
+      var ovR = geoRadiusOf(ov, viaR);
+      var g3 = geoGapCircles(via, ov, ovR);
       if (g3 < clearance) { pushConflict(item, 'via-via', g3, 'via vs via'); }
     }
     for (k = 0; k < obsTracks.length; k++) {
       var ot = obsTracks[k];
       if (ot.net === p.net) { continue; }
-      var g4 = geoDistancePointSegment(via.x, via.y, ot.x1, ot.y1, ot.x2, ot.y2) - viaR - (ot.width || 0.1) / 2;
+      var g4 = geoDistancePointSegment(via.x, via.y, ot.x1, ot.y1, ot.x2, ot.y2) - viaR -
+        (ot.width || opts.trackWidth || 0.15) / 2;
       if (g4 < clearance) { pushConflict(item, 'via-track', g4, 'via vs track'); }
     }
   }
@@ -186,6 +215,7 @@ if (typeof module !== 'undefined' && module.exports) {
     geoDetectArray: geoDetectArray,
     geoClassifyNet: geoClassifyNet,
     geoDistancePointSegment: geoDistancePointSegment,
+    geoRadiusOf: geoRadiusOf,
     geoPlan: geoPlan
   };
 }
