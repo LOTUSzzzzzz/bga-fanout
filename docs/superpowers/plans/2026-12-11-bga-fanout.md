@@ -593,6 +593,27 @@ test('相邻焊盘压线 -> 报 trace-pad 冲突', () => {
   const r = g.geoPlan(pads, { pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15 });
   assert.ok(r.conflicts.some((c) => c.kind === 'via-pad' || c.kind === 'trace-pad'));
 });
+
+test('过孔压到已有走线 -> 报 via-track 冲突', () => {
+  const pads = [pad(0, 0, 'SIG', 'A1')];
+  const obstacles = {
+    tracks: [{ x1: 0.6, y1: 0.1, x2: 0.6, y2: 0.7, width: 0.15, net: 'OTHER' }]
+  };
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, obstacles: obstacles
+  });
+  assert.strictEqual(r.conflicts.length, 1);
+  assert.strictEqual(r.conflicts[0].kind, 'via-track');
+});
+
+test('过孔压到相邻焊盘 -> 明确报 via-pad', () => {
+  const pads = [pad(0, 0, 'SIG', 'A1')];
+  const obstacles = { pads: [{ x: 0.4, y: 0.4, r: 0.195, net: 'OTHER', number: 'B1' }] };
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, obstacles: obstacles
+  });
+  assert.ok(r.conflicts.some((c) => c.kind === 'via-pad'), 'expected a via-pad conflict');
+});
 ```
 
 - [ ] **Step 2: 运行确认失败**
@@ -669,7 +690,6 @@ function geoPlan(pads, opts) {
       if (cls === 'none') { skipped.none++; } else { skipped.power++; }
       continue;
     }
-    var padR = p.r || 0.195;
     var via = { x: p.x + dir.x * half, y: p.y + dir.y * half, r: viaR, net: p.net };
     var trace = { x1: p.x, y1: p.y, x2: via.x, y2: via.y, width: opts.trackWidth || 0.15, net: p.net };
     var item = { number: p.number, net: p.net, pad: { x: p.x, y: p.y }, via: via, trace: trace };
@@ -720,7 +740,7 @@ function geoPlan(pads, opts) {
 
 Run: `node test/geometry.test.js`
 
-Expected: `13 passed`
+Expected: `17 passed`（4 阵列 + 5 分类 + 8 计划）
 
 - [ ] **Step 5: 提交**
 
