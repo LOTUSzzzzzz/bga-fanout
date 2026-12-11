@@ -313,4 +313,59 @@ test('单个无网络球不能与自己冲突', () => {
   assert.strictEqual(r.conflicts.length, 0);
 });
 
+/* ---------------- 盘中孔（via-in-pad / POFV，0.2.6） ----------------
+ * 孔心与焊盘同心、没有短线。最要紧的是两件事：别把"孔自己坐着的那个焊盘"算成冲突，
+ * 以及没有线段时不能拿 null 去算 trace-pad。
+ */
+
+test('盘中孔：孔心与焊盘中心重合，且不生成短线', () => {
+  const pads = [pad(0, 0, 'SIG', 'A1')];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, direction: 'center', viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15
+  });
+  assert.strictEqual(r.items.length, 1);
+  const it = r.items[0];
+  assert.strictEqual(it.via.x, it.pad.x);
+  assert.strictEqual(it.via.y, it.pad.y);
+  assert.strictEqual(it.trace, null, '盘中孔不该产生零长短线');
+  assert.strictEqual(it.via.r, 0.2);
+});
+
+test('盘中孔：相邻焊盘（0.8mm、不同网）不报 via-pad / trace-pad 冲突', () => {
+  // 0.8 − 0.195（焊盘半径）− 0.2（过孔半径）= 0.405 > 0.15：默认尺寸下盘中孔合法
+  const pads = [pad(0, 0, 'SIG_A', 'A1'), pad(0.8, 0, 'SIG_B', 'A2')];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, direction: 'center', viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15
+  });
+  assert.strictEqual(r.items.length, 2);
+  assert.strictEqual(r.conflicts.length, 0);
+});
+
+test('盘中孔：无网络球（net 空串）也不与自己冲突', () => {
+  const pads = [{ x: 0, y: 0, net: '', number: 'N1', r: 0.195 }];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, direction: 'center', viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, skipNC: false
+  });
+  assert.strictEqual(r.items.length, 1);
+  // 空网络不算"同网"，所以这里唯一能挡住自比的只有恒等跳过（op === p）。
+  assert.strictEqual(r.conflicts.length, 0);
+});
+
+test('盘中孔：压在焊盘中心的异网过孔仍报 via-via 冲突', () => {
+  const pads = [pad(0, 0, 'SIG', 'A1')];
+  const obstacles = { vias: [{ x: 0, y: 0, r: 0.2, net: 'OTHER' }] };
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, direction: 'center', viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15,
+    obstacles: obstacles
+  });
+  assert.strictEqual(r.conflicts.length, 1);
+  assert.strictEqual(r.conflicts[0].kind, 'via-via');
+});
+
+test('geoViaFitsPad：盘径必须不大于焊盘直径', () => {
+  assert.strictEqual(g.geoViaFitsPad(0.4, 0.39), false);
+  assert.strictEqual(g.geoViaFitsPad(0.3, 0.39), true);
+  assert.strictEqual(g.geoViaFitsPad(0.39, 0.39), true);
+});
+
 console.log('\n' + passed + ' passed');

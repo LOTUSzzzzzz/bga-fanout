@@ -115,8 +115,16 @@ function geoRadiusOf(obj, fallback) {
   return fallback;
 }
 
+// 盘中孔（via-in-pad / POFV）的可用性判据：过孔盘径不得超过焊盘直径，
+// 超了孔环就会从焊盘边缘溢出去。纯函数，供 entry 层出提示用。
+function geoViaFitsPad(viaDiameter, padDiameter) {
+  return viaDiameter <= padDiameter;
+}
+
 function geoPlan(pads, opts) {
   opts = opts || {};
+  // 'center' 不是对角狗骨：孔心与焊盘同心、不画短线，必须在方向表之外单独判。
+  var isCenter = opts.direction === 'center';
   var dir = GEO_DIRS[opts.direction || 'ne'] || GEO_DIRS.ne;
   var half = (opts.pitch || 0.8) / 2;
   var viaR = (opts.viaDiameter || 0.4) / 2;
@@ -175,8 +183,18 @@ function geoPlan(pads, opts) {
       }
       continue;
     }
-    var via = { x: p.x + dir.x * half, y: p.y + dir.y * half, r: viaR, net: p.net };
-    var trace = { x1: p.x, y1: p.y, x2: via.x, y2: via.y, width: opts.trackWidth || 0.15, net: p.net };
+    var via;
+    var trace;
+    if (isCenter) {
+      // 盘中孔：孔就在焊盘中心，焊盘直接与孔铜相连，因此**没有**短线。
+      // 刻意写 null 而不是零长线段：零长线段会真的被写到板上，还会在冲突检查里
+      // 多算一次 trace-pad。
+      via = { x: p.x, y: p.y, r: viaR, net: p.net };
+      trace = null;
+    } else {
+      via = { x: p.x + dir.x * half, y: p.y + dir.y * half, r: viaR, net: p.net };
+      trace = { x1: p.x, y1: p.y, x2: via.x, y2: via.y, width: opts.trackWidth || 0.15, net: p.net };
+    }
     var item = { number: p.number, net: p.net, pad: { x: p.x, y: p.y }, via: via, trace: trace };
     items.push(item);
 
@@ -191,8 +209,12 @@ function geoPlan(pads, opts) {
       var opR = geoRadiusOf(op, 0.195);
       var g1 = geoGapCircles(via, op, opR);
       if (g1 < clearance) { pushConflict(item, 'via-pad', g1, 'via vs pad ' + (op.number || '')); }
-      var g2 = geoDistancePointSegment(op.x, op.y, trace.x1, trace.y1, trace.x2, trace.y2) - opR - halfTrack;
-      if (g2 < clearance) { pushConflict(item, 'trace-pad', g2, 'trace vs pad ' + (op.number || '')); }
+      // 盘中孔没有短线（trace === null）：跳过 trace-pad，否则会拿 null 去取坐标。
+      // via-pad 仍然照查 —— 上方 op === p 的恒等跳过与同网跳过已经放过"孔所在的那个焊盘"。
+      if (trace) {
+        var g2 = geoDistancePointSegment(op.x, op.y, trace.x1, trace.y1, trace.x2, trace.y2) - opR - halfTrack;
+        if (g2 < clearance) { pushConflict(item, 'trace-pad', g2, 'trace vs pad ' + (op.number || '')); }
+      }
     }
     for (k = 0; k < obsVias.length; k++) {
       var ov = obsVias[k];
@@ -224,6 +246,7 @@ if (typeof module !== 'undefined' && module.exports) {
     geoClassifyNet: geoClassifyNet,
     geoDistancePointSegment: geoDistancePointSegment,
     geoRadiusOf: geoRadiusOf,
+    geoViaFitsPad: geoViaFitsPad,
     geoPlan: geoPlan
   };
 }

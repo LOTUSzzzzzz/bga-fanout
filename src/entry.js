@@ -8,7 +8,7 @@
 var BGA = {
   // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
   // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
-  version: '0.2.5',
+  version: '0.2.6',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
@@ -44,6 +44,13 @@ var BGA_TOP_LAYER = 1;
 // 客户端。10 条一批是"够快 + 单条失败还能各自记账"的折中。
 var BGA_WRITE_BATCH = 10;
 
+/* 盘中孔（via-in-pad / POFV）的参数收敛（0.2.6）。
+ * 孔环必须留在焊盘内部：单边至少要留一圈环宽，否则孔环会从焊盘边缘溢出去，
+ * 板厂也没法做树脂塞孔 + 电镀填平。0.05mm 是 0.8mm pitch / 0.39mm 焊盘下的经验下限
+ * （0.39 − 2×0.05 = 0.29mm 盘径，孔径再留 0.1mm 余量 -> 0.19mm）。 */
+var BGA_VIP_RING = 0.05;
+var BGA_VIP_DRILL_GAP = 0.1;
+
 /* 自建撤销（0.2.3）。平台没有事务/命令组 API，apply 写出去的每个图元都是独立的
  * undo 步骤（实测 380 孔 + 380 线要按 760 次 Ctrl+Z）。因此由扩展记住"最近一次
  * 扇出创建了哪些图元"，用批量 delete 一次撤掉。
@@ -74,6 +81,11 @@ function bgaState() {
       viaRule: null,
       ruleCheck: null,
       ruleRoot: null,
+      // 计划级别的软提示（盘中孔工艺、参数收敛、孔环溢出）。硬失败只写 error。
+      warning: null,
+      // 最近一次切到盘中孔时自动收敛的说明（空数组 = 这一轮没有收敛）。
+      // 与 warning 分开存：warning 每次重算，收敛说明只在"真的改了参数"时才有。
+      vipNotes: [],
       error: null,
       revision: 0
     };
@@ -665,6 +677,9 @@ function bgaLoadComponent(comp) {
       st.netClasses = netClasses;
       st.allowedNets = bgaDefaultAllowedNets(netClasses, st.params);
       st.netsDirty = false;
+      // 收敛说明属于"上一颗器件的那次调整"，不能跟着新器件走（新的焊盘尺寸可能更大，
+      // 旧的收敛结论就不再成立）。参数本身保留：只降不升，绝不因为换器件而放大。
+      st.vipNotes = [];
       // 旧计划必须和 component/pads/array 在同一个提交块里失效：任何一条失败路径
       // 都不允许让新器件配上上一颗的计划（几何会写到错的位置上）。
       st.plan = null;
@@ -706,6 +721,92 @@ function bgaDefaultAllowedNets(netClasses, params) {
   return map;
 }
 
+/* ---------------- 盘中孔（0.2.6） ----------------
+ * 孔心与焊盘同心、不画短线（孔铜直接连焊盘）。代价是板厂必须做树脂塞孔 + 电镀填平，
+ * 所以这里有三件事：① 参数按焊盘尺寸自动收敛（只降不升）；② 把工艺要求与溢出风险
+ * 作为软提示写进 st.warning；③ 写入时跳过短路线段（bgaWriteItem）。
+ * 焊盘直径取所有焊盘半径的**最小值** ×2：BGA 上可能混着略小的球，按最小的算最保守。
+ */
+
+// 焊盘直径（mm）；没有焊盘 / 半径全缺时返回 null（没有尺寸就不该"猜"一个出来）。
+// mil -> mm 会带出 0.38999922 这类尾数，先取到 3 位小数：否则 0.39 − 0.10 会被
+// 向下取整成 0.28，凭空少给用户 0.01mm。
+function bgaPadDiaMm(st) {
+  var pads = (st && st.pads) ? st.pads : [];
+  var min = null;
+  for (var i = 0; i < pads.length; i++) {
+    var r = geoRadiusOf(pads[i], 0);
+    if (r > 0) {
+      var d = r * 2;
+      if (min === null || d < min) { min = d; }
+    }
+  }
+  if (min === null) { return null; }
+  return Math.round(min * 1000) / 1000;
+}
+
+// 向下取整到 0.01mm：收敛只能往小里取，宁可再紧一点也不能超出焊盘。
+function bgaFloor2(v) { return Math.floor(v * 100) / 100; }
+
+/* center 模式下把过孔参数压进焊盘，返回收敛说明（没收敛就是空数组）。
+ *  - 只降不升：狗骨模式一个字都不改，切回狗骨也绝不把参数放大回去；
+ *  - 没有器件（读不到焊盘）就不收敛 —— 上限算不出来时宁可不动作；
+ *  - 退化焊盘（收敛结果 < 0.01mm）同样不动作：把盘径写成 0 比溢出更糟。 */
+function bgaConvergeVipParams(st) {
+  var notes = [];
+  var p = st ? st.params : null;
+  if (!p || p.direction !== 'center') { return notes; }
+  var padDia = bgaPadDiaMm(st);
+  if (padDia === null) { return notes; }
+
+  var maxVia = padDia - 2 * BGA_VIP_RING;
+  if (maxVia > 0 && p.viaDiameter > maxVia) {
+    var toVia = bgaFloor2(maxVia);
+    if (toVia >= 0.01) {
+      var fromVia = p.viaDiameter;
+      p.viaDiameter = toVia;
+      notes.push('已把盘径从 ' + bgaMmText(fromVia) + ' 收敛为 ' + bgaMmText(toVia) +
+        ' mm（焊盘 ' + bgaMmText(padDia) + ' − 环宽 ' + (2 * BGA_VIP_RING).toFixed(2) + '）');
+    }
+  }
+
+  // 孔径上限跟**盘径上限**走（不是跟最终盘径）：0.29 盘径最多配 0.19 孔径。
+  var maxDrill = maxVia - BGA_VIP_DRILL_GAP;
+  if (maxDrill > 0 && p.viaDrill > maxDrill) {
+    var toDrill = bgaFloor2(maxDrill);
+    if (toDrill >= 0.01) {
+      var fromDrill = p.viaDrill;
+      p.viaDrill = toDrill;
+      notes.push('已把孔径从 ' + bgaMmText(fromDrill) + ' 收敛为 ' + bgaMmText(toDrill) +
+        ' mm（上限 = 盘径 ' + bgaMmText(maxVia) + ' − ' + bgaMmText(BGA_VIP_DRILL_GAP) + '）');
+    }
+  }
+  return notes;
+}
+
+/* 重算 st.warning（软提示）：盘中孔的工艺说明、参数收敛说明、孔环溢出风险。
+ * 非盘中孔一律清空 —— 界面上的提示绝不能跟着上一个方向留在那儿。
+ * 溢出只在"收敛没能生效"时才会出现（例如先切盘中孔、后载入更小的球）。 */
+function bgaUpdatePlanWarning(st) {
+  var s = st || bgaState();
+  var p = s.params || {};
+  if (p.direction !== 'center') {
+    s.warning = null;
+    return null;
+  }
+  var notes = [];
+  var vip = s.vipNotes || [];
+  for (var i = 0; i < vip.length; i++) { notes.push(vip[i]); }
+  var padDia = bgaPadDiaMm(s);
+  if (padDia !== null && !geoViaFitsPad(p.viaDiameter, padDia)) {
+    notes.push('过孔盘径大于焊盘直径，盘中孔会溢出焊盘边缘');
+  }
+  // 工艺要求与"参数是否合规"无关，永远排在最后一句。
+  notes.push('盘中孔需要树脂塞孔+电镀填平（POFV）工艺，请确认板厂支持');
+  s.warning = notes.join('；');
+  return s.warning;
+}
+
 // 计划整份重算，不做增量修改。失败路径一律 plan=null 并写 error：
 // 界面据此禁用"应用"，旧计划不会残留成"可以写"的假象。
 function bgaComputePlan() {
@@ -713,6 +814,9 @@ function bgaComputePlan() {
   st.plan = null;
   // 规则与本板几何能不能共存，跟着同一份数据（pitch / padR / clearance）重算。
   bgaUpdateRuleCheck(st);
+  // 软提示只依赖参数与焊盘尺寸，不依赖这一轮计划是否成立：放在早退之前，
+  // 换器件 / 改方向都不会把上一条过期的 warning 留在界面上。
+  bgaUpdatePlanWarning(st);
   if (!st.component || !st.pads.length) { return null; }
   var arr = st.array;
   if (!arr || !arr.ok) {
@@ -744,7 +848,10 @@ function bgaSetParams(params) {
     var v = parseFloat(params[k]);
     if (isFinite(v) && v > 0) { p[k] = v; }
   });
-  if (params.direction && GEO_DIRS[params.direction]) { p.direction = params.direction; }
+  // 'center' 不在 GEO_DIRS 里（它不是对角狗骨，没有偏移量），必须单独放行。
+  if (params.direction === 'center' || (params.direction && GEO_DIRS[params.direction])) {
+    p.direction = params.direction;
+  }
   var skipChanged = false;
   // 部分更新：只有真的带上这个键才改。`p.skipPower = !!params.skipPower` 会让
   // "只改方向"的调用顺手把两个 skip 开关关掉（弹窗每次 change 只发变化的字段）。
@@ -763,6 +870,12 @@ function bgaSetParams(params) {
   if (skipChanged && !st.netsDirty && st.pads.length) {
     st.allowedNets = bgaDefaultAllowedNets(st.netClasses, p);
   }
+  // 盘中孔：参数必须收进焊盘里（只降不升）。必须在 bgaComputePlan 之前跑，
+  // 否则这一轮计划会按收敛前的盘径算出来，和实际写入的孔对不上。
+  st.vipNotes = bgaConvergeVipParams(st);
+  // 还没有器件时 bgaComputePlan 会早退，但"要不要提示 POFV"跟焊盘无关，
+  // 所以这里无条件刷一次 warning。
+  bgaUpdatePlanWarning(st);
   if (st.component) { bgaComputePlan(); }
   bgaBump();
   return st.params;
@@ -1085,6 +1198,9 @@ function bgaWriteItem(st, it, toMil, acc) {
     if (v === false) { acc.viaFail++; return; }
     acc.viaOk++;
     bgaPushUndoId(acc, 'viaIds', bgaPrimitiveId(v));
+    // 盘中孔（center）的计划项没有短线：孔铜直接连焊盘，这里一条线都不写。
+    // 跳过不是失败，也不能记 lineOk —— 计数必须如实反映"写了几段线"。
+    if (!it.trace) { return; }
     var line;
     try {
       line = eda.pcb_PrimitiveLine.create(it.net, BGA_TOP_LAYER,

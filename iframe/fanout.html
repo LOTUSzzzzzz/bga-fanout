@@ -55,6 +55,10 @@
   #ruleBtn { width: 100%; margin-top: 6px; }
   #ruleWarn { margin-top: 6px; font-size: 12px; line-height: 1.35; }
   #ruleWarn.on { color: #f87171; }
+  /* 计划级提示（盘中孔工艺 / 参数收敛 / 孔环溢出）：与规则冲突分开一个节点，
+     两件事可以同时成立，谁也不能盖掉谁。 */
+  #planWarn { margin-top: 8px; font-size: 12px; line-height: 1.35; color: #fbbf24; display: none; }
+  #planWarn.on { display: block; }
 </style>
 </head>
 <body>
@@ -94,10 +98,12 @@
       <select id="pDir">
         <option value="ne">右上</option><option value="nw">左上</option>
         <option value="se">右下</option><option value="sw">左下</option>
+        <option value="center">盘中孔（孔在焊盘中心）</option>
       </select>
       <div class="row"><input id="pSkipPower" type="checkbox" checked><span>跳过电源/地</span></div>
       <div class="row"><input id="pSkipNC" type="checkbox" checked><span>跳过无网络球</span></div>
       <div class="row"><input id="pAllowSkip" type="checkbox"><span>允许跳过冲突球</span></div>
+      <div id="planWarn"></div>
       <div id="netBox">
         <label>网络选择</label>
         <input id="netSearch" placeholder="搜索网络">
@@ -165,7 +171,7 @@
   var el = {};
   ['sDev', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'undoBtn', 'hlBtn', 'pUnit',
    'pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip',
-   'ruleDia', 'ruleHole', 'ruleCeil', 'ruleBtn', 'ruleWarn',
+   'ruleDia', 'ruleHole', 'ruleCeil', 'ruleBtn', 'ruleWarn', 'planWarn',
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone', 'collapseBtn'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
@@ -428,6 +434,15 @@
     render();
   });
 
+  /* 计划级提示（0.2.6）：盘中孔的工艺要求、参数收敛说明、孔环溢出风险。
+   * 刻意和 #ruleWarn 分成两个节点：规则冲突与工艺提示可以同时成立。
+   * 这里只显示沙箱算出来的结论，不在 iframe 里再推一遍参数。 */
+  function renderPlanWarn(st) {
+    var w = (st && typeof st.warning === 'string') ? st.warning : '';
+    el.planWarn.textContent = w;
+    el.planWarn.className = w ? 'on' : '';
+  }
+
   ['pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip'].forEach(function (id) {
     el[id].addEventListener('change', pushParams);
   });
@@ -494,13 +509,16 @@
     if (!plan) { return; }
 
     plan.items.forEach(function (it) {
-      if (!it || !it.trace || !it.via) { return; }
-      ctx.beginPath();
-      ctx.moveTo(tx(it.trace.x1), ty(it.trace.y1));
-      ctx.lineTo(tx(it.trace.x2), ty(it.trace.y2));
-      ctx.strokeStyle = '#60a5fa';
-      ctx.lineWidth = 1;
-      ctx.stroke();
+      if (!it || !it.via) { return; }
+      // 盘中孔的计划项 trace 是 null（孔在焊盘中心、没有短线）：只画孔，不画线。
+      if (it.trace) {
+        ctx.beginPath();
+        ctx.moveTo(tx(it.trace.x1), ty(it.trace.y1));
+        ctx.lineTo(tx(it.trace.x2), ty(it.trace.y2));
+        ctx.strokeStyle = '#60a5fa';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
       ctx.beginPath();
       ctx.arc(tx(it.via.x), ty(it.via.y), Math.max(1.4, (it.via.r || 0.2) * s), 0, Math.PI * 2);
       ctx.strokeStyle = '#93c5fd';
@@ -604,6 +622,7 @@
     el.pAllowSkip.checked = !!params.allowSkipConflict;
 
     renderRule(st);
+    renderPlanWarn(st);
 
     el.sSig.textContent = plan ? plan.items.length : 0;
     el.sPwr.textContent = (skipped.power || 0) + (skipped.none || 0);

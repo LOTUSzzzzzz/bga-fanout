@@ -1739,6 +1739,94 @@ async function main() {
     assert.deepStrictEqual(got, [40, 1200, 124], JSON.stringify(got));
   });
 
+  // ============ Task 12（0.2.6）：盘中孔（via-in-pad / POFV）============
+  // 孔心与焊盘同心、不画短线；参数按焊盘尺寸自动收敛（只降不升）。
+  // 假 eda 的焊盘是 15.3543 mil = 0.39mm，因此盘中孔盘径上限 = 0.39 − 2×0.05 = 0.29mm，
+  // 孔径上限 = 0.29 − 0.1 = 0.19mm。
+
+  await test('bgaApply：盘中孔 -> 只写 9 个过孔、0 段短线，toast 报 0 段短线', async function () {
+    const { ctx, fake, st } = await loadPlanned();
+    ctx.bgaSetParams({ direction: 'center' });
+    assert.strictEqual(st.params.direction, 'center');
+    assert.strictEqual(st.plan.items.length, 9);
+    assert.ok(st.plan.items.every(function (it) { return it.trace === null; }), '计划里仍有短线');
+
+    await ctx.bgaApply();
+
+    assert.strictEqual(fake.calls.vias.length, 9, '盘中孔仍应每球一个过孔');
+    assert.strictEqual(fake.calls.lines.length, 0, '盘中孔不该写短线（孔已直接连在焊盘上）');
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg.indexOf('已生成 9 个过孔、0 段短线'), 0, last.msg);
+    assert.strictEqual(last.type, 'success', '全成功却报了 ' + last.type);
+    // 撤销清单只有过孔 id：跳过短线既不是成功也不算失败
+    assert.strictEqual(st.lastApply.vias.length, 9, '过孔 id 数 ' + st.lastApply.vias.length);
+    assert.strictEqual(st.lastApply.lines.length, 0, '没有写线却记了 lineId');
+  });
+
+  await test('bgaSetParams({direction:"center"})：盘径 0.4 按焊盘 0.39 收敛为 0.29，warning 说明原因', async function () {
+    const { ctx, fake, st } = await loadPlanned();
+    assert.strictEqual(st.warning, null, '狗骨模式不该有 warning');
+
+    ctx.bgaSetParams({ direction: 'center', viaDiameter: 0.4 });
+
+    assert.strictEqual(st.params.viaDiameter, 0.29, '盘径没收敛到 0.39 − 2×0.05');
+    assert.ok(typeof st.warning === 'string' && st.warning.indexOf('收敛') >= 0, String(st.warning));
+    assert.ok(st.warning.indexOf('0.4') >= 0 && st.warning.indexOf('0.29') >= 0, st.warning);
+    // 工艺说明永远在（收敛提示不能把它挤掉）
+    assert.ok(st.warning.indexOf('POFV') >= 0, st.warning);
+    // 计划必须按收敛后的盘径算：r = 0.29/2，否则预览与写入对不上
+    assert.ok(Math.abs(st.plan.items[0].via.r - 0.145) < 1e-9, 'via.r=' + st.plan.items[0].via.r);
+  });
+
+  await test('盘中孔：孔径 0.35 一并收敛到 0.19（= 盘径上限 0.29 − 0.1）', async function () {
+    const { ctx, fake, st } = await loadPlanned();
+    ctx.bgaSetParams({ direction: 'center', viaDiameter: 0.4, viaDrill: 0.35 });
+
+    assert.strictEqual(st.params.viaDiameter, 0.29);
+    assert.strictEqual(st.params.viaDrill, 0.19, '孔径=' + st.params.viaDrill);
+    // 两处收敛都要说出来，不能只报第一处
+    assert.ok(st.warning.indexOf('盘径') >= 0, st.warning);
+    assert.ok(st.warning.indexOf('孔径') >= 0, st.warning);
+    assert.ok(st.warning.indexOf('收敛') >= 0, st.warning);
+  });
+
+  await test('盘中孔：参数本就合规（0.28/0.15）-> 一个都不改，warning 不提收敛', async function () {
+    const { ctx, fake, st } = await loadPlanned();
+    ctx.bgaSetParams({ direction: 'center', viaDiameter: 0.28, viaDrill: 0.15 });
+
+    assert.strictEqual(st.params.viaDiameter, 0.28);
+    assert.strictEqual(st.params.viaDrill, 0.15);
+    assert.ok(typeof st.warning === 'string' && st.warning.length > 0, String(st.warning));
+    assert.ok(st.warning.indexOf('收敛') < 0, '没改参数却报收敛：' + st.warning);
+    assert.ok(st.warning.indexOf('POFV') >= 0, st.warning);
+  });
+
+  await test('切回 ne：参数不被放大（仍是 0.29），收敛类 warning 清空', async function () {
+    const { ctx, fake, st } = await loadPlanned();
+    ctx.bgaSetParams({ direction: 'center', viaDiameter: 0.4 });
+    assert.strictEqual(st.params.viaDiameter, 0.29);
+
+    ctx.bgaSetParams({ direction: 'ne' });
+    assert.strictEqual(st.params.direction, 'ne');
+    assert.strictEqual(st.params.viaDiameter, 0.29, '切回狗骨不得把参数放大回去');
+    assert.strictEqual(st.warning, null, 'st.warning=' + String(st.warning));
+  });
+
+  await test('盘中孔：先切中心再载入器件 -> 不偷偷改参数，改为报孔环溢出', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeGridPins(3) });
+    // 还没有器件：读不到焊盘尺寸，不做收敛，只给工艺提示
+    ctx.bgaSetParams({ direction: 'center', viaDiameter: 0.4 });
+    let st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.params.viaDiameter, 0.4, '没有器件时不该凭空空收敛');
+    assert.ok(st.warning.indexOf('POFV') >= 0, String(st.warning));
+    assert.ok(st.warning.indexOf('溢出') < 0, String(st.warning));
+
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.params.viaDiameter, 0.4, '换器件不得偷偷改参数');
+    assert.ok(st.warning.indexOf('过孔盘径大于焊盘直径，盘中孔会溢出焊盘边缘') >= 0, String(st.warning));
+  });
+
   console.log('\n' + passed + ' passed');
 }
 
