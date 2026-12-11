@@ -614,7 +614,8 @@ function geoPlan(pads, opts) {
   var skipPower = opts.skipPower !== false;
   var skipNC = opts.skipNC !== false;
   var obstacles = opts.obstacles || {};
-  var obsPads = obstacles.pads || [];
+  // BGA 自身的焊盘也是障碍物：每个球都要和相邻球比间距
+  var obsPads = (obstacles.pads || []).concat(pads);
   var obsVias = obstacles.vias || [];
   var obsTracks = obstacles.tracks || [];
 
@@ -1164,7 +1165,7 @@ function bgaComputePlan() {
     viaDiameter: st.params.viaDiameter,
     trackWidth: st.params.trackWidth,
     clearance: st.params.clearance,
-    obstacles: { pads: st.pads }
+    obstacles: {}
   });
   st.error = null;
 }
