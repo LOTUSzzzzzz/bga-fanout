@@ -6,10 +6,16 @@
  */
 
 var BGA = {
+  // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
+  // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
+  version: '0.1.2',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
   height: 660,
+  // 每次平台调用的超时兜底（ms）。真机上窗口销毁后 showIFrame 可能永不 settle，
+  // 没有它整条开窗链会挂死，"点菜单毫无反应"就是这么来的。
+  frameTimeout: 800,
   uuid: '7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b',
   aliveKey: '__bgaFanoutAlive',
   stateKey: '__bgaFanout',
@@ -59,10 +65,140 @@ function bgaToast(msg, type) {
   try { eda.sys_Message.showToastMessage(msg, type || 'info'); } catch (e) { /* 忽略 */ }
 }
 
+/* ---------------- 诊断：开窗失败必须留痕（0.1.2） ----------------
+ * 现象：点 ✕ 关掉弹窗后再点菜单，窗口再也开不出来，用户只看到一句笼统的 toast，
+ * 我们看不到"哪一步返回了什么"。做法：把 showIFrame / closeIFrame / openIFrame
+ * 每次的返回值、错误消息与时间点记进 eda.__bgaFanout.diag（状态挂在 eda 上，
+ * 文件重入也不丢），失败时按 stage 上报并把整份 JSON 写进 sys_Log；
+ * 菜单「诊断信息」可随时把当前快照打出来。永远不在顶层建 diag。
+ */
+function bgaDiag() {
+  var st = bgaState();
+  if (!st.diag) { st.diag = {}; }
+  return st.diag;
+}
+
+function bgaNow() {
+  try { return Date.now(); } catch (e) { return 0; }
+}
+
+// 记录平台返回值用：undefined 必须显式写出来（"什么都没返回"和"返回 false"是两条线索），
+// 循环引用 / 函数等 JSON.stringify 处理不了的值退化成 String(v)，绝不让记录本身再抛。
+function bgaValStr(v) {
+  if (v === undefined) { return 'undefined'; }
+  try {
+    var s = JSON.stringify(v);
+    return s === undefined ? String(v) : s;
+  } catch (e) {
+    return String(v);
+  }
+}
+
+function bgaErrText(e) {
+  if (e === undefined) { return 'undefined'; }
+  if (e && e.message !== undefined) { return String(e.message); }
+  return String(e);
+}
+
+function bgaClip(s, n) {
+  s = String(s);
+  return s.length > n ? s.slice(0, n - 1) + '…' : s;
+}
+
+// 统一失败出口：stage 标明是哪一步（api | call | reopen），detail 是记录到的序列。
+// sys_Log 先落盘再看 toast 能不能弹——真机上 toast 可能被其它提示挤掉。
+function bgaFailToast(stage, detail) {
+  var msg = '打开窗口失败[' + stage + ']' + (detail ? '：' + detail : '');
+  try { eda.sys_Log && eda.sys_Log.add && eda.sys_Log.add(msg); } catch (e) { /* 忽略 */ }
+  bgaToast(msg, 'error');
+}
+
+function bgaLogDiag(tag, val) {
+  try {
+    if (eda.sys_Log && typeof eda.sys_Log.add === 'function') {
+      eda.sys_Log.add(tag + '=' + bgaValStr(val));
+    }
+  } catch (e) { /* 忽略 */ }
+}
+
+function bgaFnOk(obj, name) {
+  try { return !!(obj && typeof obj[name] === 'function'); } catch (e) { return false; }
+}
+
+// 平台 API 形状未验证：这里只回答"哪个函数在、哪个不在"，不调用。
+function bgaIFrameApi() {
+  var f = null;
+  try { f = (typeof eda === 'undefined') ? null : eda.sys_IFrame; } catch (e) { f = null; }
+  return {
+    openIFrame: bgaFnOk(f, 'openIFrame'),
+    showIFrame: bgaFnOk(f, 'showIFrame'),
+    hideIFrame: bgaFnOk(f, 'hideIFrame'),
+    closeIFrame: bgaFnOk(f, 'closeIFrame')
+  };
+}
+
+// 把一轮开窗的记录压成一行：ok / fail / show / close / 每次 open（含错误消息）。
+function bgaDiagSeq(d) {
+  var bits = [];
+  var or = function (v) { return (v === null || v === undefined) ? '未执行' : v; };
+  bits.push('ok=' + (d.ok || '未成功'));
+  if (d.fail) { bits.push('fail=' + d.fail); }
+  if (d.timeout) { bits.push('timeout=' + d.timeout); }
+  bits.push('show=' + or(d.show));
+  bits.push('close=' + or(d.close));
+  var opens = d.open || [];
+  for (var i = 0; i < opens.length; i++) {
+    var o = opens[i] || {};
+    bits.push('open' + (i + 1) + '=' + (o.timeout ? 'timeout'
+      : ((o.err === null || o.err === undefined) ? o.r : 'err:' + o.err)));
+  }
+  if (d.attempts) { bits.push('attempts=' + d.attempts); }
+  return bits.join(' ');
+}
+
 function activate(eventName) {
   if (eventName === 'onEditorPcb') {
     bgaToast('BGA 扇出插件已就绪', 'success');
   }
+}
+
+/* 菜单「诊断信息」：把"现在到底有什么"报给用户。
+ * toast 只放 ≤190 字的摘要（一条 toast 显示不下多行），完整内容进 sys_Log。
+ * 这里刻意不调 bgaState()：只是看一眼，不能顺手把状态建出来。 */
+function bgaDiagnose() {
+  var edaType = (typeof eda === 'undefined') ? 'undefined' : typeof eda;
+  var api = bgaIFrameApi();
+  var st = null;
+  try { st = eda[BGA.stateKey] || null; } catch (e) { st = null; }
+  var fn = function (on) { return on ? 'fn' : '-'; };
+  var hasPins = bgaFnOk(eda.pcb_PrimitiveComponent, 'getAllPinsByPrimitiveId');
+
+  var parts = [];
+  parts.push('v' + BGA.version);
+  parts.push('eda=' + edaType);
+  parts.push('IFrame[open:' + fn(api.openIFrame) + ' show:' + fn(api.showIFrame) +
+    ' hide:' + fn(api.hideIFrame) + ' close:' + fn(api.closeIFrame) + ']');
+  parts.push(st ? ('state:phase=' + st.phase + ' rev=' + st.revision) : 'state:无');
+  if (st && st.diag) { parts.push('diag{' + bgaDiagSeq(st.diag) + '}'); }
+  parts.push('pcb_Event=' + (eda.pcb_Event ? '有' : '无'));
+  parts.push('SelectControl=' + (eda.pcb_SelectControl ? '有' : '无'));
+  parts.push('getAllPinsByPrimitiveId=' + fn(hasPins));
+
+  var lines = [];
+  lines.push('[bga-fanout] 诊断 v' + BGA.version);
+  lines.push('eda=' + edaType + ' uuid=' + BGA.uuid);
+  lines.push('sys_IFrame: openIFrame=' + fn(api.openIFrame) + ' showIFrame=' + fn(api.showIFrame) +
+    ' hideIFrame=' + fn(api.hideIFrame) + ' closeIFrame=' + fn(api.closeIFrame));
+  lines.push('eda.__bgaFanout: ' + (st ? ('存在 phase=' + st.phase + ' revision=' + st.revision) : '不存在'));
+  lines.push('pcb_Event=' + (eda.pcb_Event ? '有' : '无') +
+    ' pcb_SelectControl=' + (eda.pcb_SelectControl ? '有' : '无') +
+    ' pcb_PrimitiveComponent.getAllPinsByPrimitiveId=' + fn(hasPins));
+  lines.push('diag=' + bgaValStr(st ? st.diag : null));
+
+  try {
+    if (eda.sys_Log && typeof eda.sys_Log.add === 'function') { eda.sys_Log.add(lines.join('\n')); }
+  } catch (e) { /* 忽略 */ }
+  bgaToast(bgaClip(parts.join(' '), 190), 'info');
 }
 
 function openFanoutDialog() {
@@ -79,13 +215,14 @@ function openFanoutDialog() {
     pending = bgaShowFrame();
   } catch (e) {
     // 沙箱里 sys_IFrame 可能整体缺失；此处必须收口，不能让菜单点击抛异常。
-    bgaToast('打开 BGA 扇出窗口失败', 'error');
+    bgaFailToast('call', bgaErrText(e));
     return;
   }
   pending.then(function () {
     bgaBump();
   }, function () {
-    bgaToast('打开 BGA 扇出窗口失败', 'error');
+    /* 失败提示已由 bgaShowFrame 按 stage 发出（完整序列也进了 sys_Log），
+       这里不再重复 toast，也不 bump：没开出来就不能当成一次刷新。 */
   });
 }
 
@@ -103,35 +240,181 @@ function bgaWait(ms) {
   return new Promise(function (resolve) { setTimeout(resolve, ms); });
 }
 
-function bgaOpenFrameOnce() {
-  return bgaAsPromise(function () {
-    return eda.sys_IFrame.openIFrame(BGA.html, BGA.width, BGA.height, BGA.iframeId, {
-      title: 'BGA 自动扇出'
+/* 平台调用统一包一层超时。
+ * 真机症状：点 ✕ 关掉弹窗后再点菜单"完全没反应、一条提示都没有"。
+ * 成功和失败两条路都会弹 toast，所以"连 toast 都没有"只能说明 promise 链
+ * 既没 resolve 也没 reject —— 卡死在 showIFrame 上。窗口被销毁后平台很可能
+ * 返回一个永不 settle 的 promise，因此每个平台调用都加 800ms 兜底，
+ * 超时一律当 false 处理，后续照常 close → wait → open → retry。
+ * 契约：永不 reject，调用方只拿值：{ v } | { e } | { timeout: true }。 */
+function bgaWithTimeout(promise, ms, fallback) {
+  return new Promise(function (resolve) {
+    var done = false;
+    var t = null;
+    var fire = function () {
+      if (done) { return; }
+      done = true;
+      resolve(fallback);
+    };
+    try {
+      t = setTimeout(fire, ms);
+    } catch (e) {
+      // 沙箱没有 setTimeout 时不把异常丢进链路：至少 still 跟 promise，不会挂死在这里。
+      t = null;
+    }
+    var stop = function () {
+      if (t === null) { return; }
+      try { clearTimeout(t); } catch (e) { /* 忽略：没有 clearTimeout 也不影响结论 */ }
+    };
+    promise.then(function (v) {
+      if (done) { return; }
+      done = true;
+      stop();
+      resolve(v);
+    }, function (e) {
+      if (done) { return; }
+      done = true;
+      stop();
+      resolve(fallback === undefined ? false : fallback);
     });
   });
 }
 
-function bgaShowFrame() {
-  return bgaAsPromise(function () {
+// 一次平台调用 + 超时兜底 + 错误消息归一化。
+function bgaCall(promise, ms) {
+  return bgaWithTimeout(promise.then(function (v) {
+    return { v: v };
+  }, function (e) {
+    return { e: bgaErrText(e) };
+  }), ms, { timeout: true });
+}
+
+function bgaShowOnce(d) {
+  return bgaCall(bgaAsPromise(function () {
     return eda.sys_IFrame.showIFrame(BGA.iframeId);
-  }).catch(function () {
-    return false;
-  }).then(function (shown) {
-    if (shown === true) { return true; }
+  }), BGA.frameTimeout).then(function (o) {
+    d.showAt = bgaNow();
+    if (o.timeout) {
+      d.show = 'timeout';
+      d.timeout = 'show';
+      d.ok = 'timeout-show';
+      return false;
+    }
+    if (o.e !== undefined) {
+      d.show = 'err:' + o.e;
+      return false;
+    }
+    d.show = 'ok:' + bgaValStr(o.v);
+    return o.v;
+  });
+}
+
+function bgaCloseOnce(d) {
+  return bgaCall(bgaAsPromise(function () {
+    return eda.sys_IFrame.closeIFrame(BGA.iframeId);
+  }), BGA.frameTimeout).then(function (o) {
+    d.closeAt = bgaNow();
+    if (o.timeout) {
+      d.close = 'timeout';
+      d.timeout = 'close';
+      d.ok = 'timeout-close';
+      return false;
+    }
+    if (o.e !== undefined) {
+      d.close = 'err:' + o.e;
+      return false;
+    }
+    d.close = 'ok:' + bgaValStr(o.v);
+    return true;
+  });
+}
+
+// 单次 open：把返回值 / 错误消息 / 超时写进本轮 diag，再按 `!== false` 判成功。
+// 平台成功时可能 resolve undefined，因此只有明确的 false / reject / 超时才算失败。
+function bgaOpenOnce(d) {
+  var rec = { at: bgaNow(), r: null, err: null, timeout: false };
+  d.open.push(rec);
+  return bgaCall(bgaAsPromise(function () {
+    return eda.sys_IFrame.openIFrame(BGA.html, BGA.width, BGA.height, BGA.iframeId, {
+      title: 'BGA 自动扇出'
+    });
+  }), BGA.frameTimeout).then(function (o) {
+    rec.ms = bgaNow() - rec.at;
+    if (o.timeout) {
+      rec.timeout = true;
+      d.timeout = 'open';
+      d.ok = 'timeout-open';
+      return false;
+    }
+    if (o.e !== undefined) {
+      rec.err = o.e;
+      return false;
+    }
+    rec.r = bgaValStr(o.v);
+    return o.v;
+  });
+}
+
+// 最终失败：先按 stage 报 toast（带记录到的序列，超时会把阶段标出来），
+// 再把整份 diag 写进 sys_Log，最后才抛出——调用方据此跳过 bump。
+function bgaReopenFailed(d) {
+  d.fail = 'reopen';
+  d.failAt = bgaNow();
+  var brief = bgaDiagSeq(d);
+  var stage = 'reopen' + ((d.ok && d.ok.indexOf('timeout-') === 0) ? '+' + d.ok : '');
+  bgaFailToast(stage, bgaClip(brief, 160));
+  bgaLogDiag('[bga-fanout] 诊断（完整 diag）', d);
+  throw new Error('reopen BGA iframe failed: ' + brief);
+}
+
+// 每一轮都把结论重置：上一次成功留下的 ok='show' 绝不能盖住这一次的失败。
+function bgaShowFrame() {
+  var d = bgaDiag();
+  d.attempts = (d.attempts || 0) + 1;
+  d.at = bgaNow();
+  d.api = bgaIFrameApi();
+  d.ok = null;
+  d.fail = null;
+  d.timeout = null;
+  d.show = null;
+  d.close = null;
+  d.open = [];
+  if (!d.api.showIFrame && !d.api.openIFrame) {
+    // 连开窗能力都没有：先报 api 阶段，再走统一的拒绝收口（openFanoutDialog 不重复提醒）。
+    d.fail = 'api';
+    d.failAt = bgaNow();
+    bgaFailToast('api', 'eda.sys_IFrame 不可用（showIFrame/openIFrame 都不是函数）');
+    bgaLogDiag('[bga-fanout] 诊断（完整 diag）', d);
+    return Promise.reject(new Error('eda.sys_IFrame unavailable'));
+  }
+  return bgaShowOnce(d).then(function (shown) {
+    if (shown === true) {
+      d.ok = 'show';
+      d.okAt = bgaNow();
+      return true;
+    }
     /* 残留窗口先清掉：客户端 Dialog 卸载是异步的，立即用同名 id 重开会失败。
        用户点 ✕ 关掉弹窗后再点菜单，窗口就再也开不出来（真机复现）。 */
-    return bgaAsPromise(function () {
-      return eda.sys_IFrame.closeIFrame(BGA.iframeId);
-    }).catch(function () { return false; })
+    return bgaCloseOnce(d)
       .then(function () { return bgaWait(300); })
-      .then(function () { return bgaOpenFrameOnce(); })
+      .then(function () { return bgaOpenOnce(d); })
       // 首次 open 被拒时平台也可能已经清理掉窗口，归一化成 false 走下面的一次重试；
-      // 重试再被拒则让 rejection 冒出（openFanoutDialog 的 error toast 才有个由头）。
-      .catch(function () { return false; })
+      // 重试再被拒才算失败（stage=reopen），把整条序列报给用户和日志。
       .then(function (ok) {
-        if (ok !== false) { return true; }
-        return bgaWait(300).then(function () { return bgaOpenFrameOnce(); })
-          .then(function (retry) { return retry !== false; });
+        if (ok !== false) {
+          d.ok = 'reopen';
+          d.okAt = bgaNow();
+          return true;
+        }
+        return bgaWait(300).then(function () { return bgaOpenOnce(d); })
+          .then(function (retry) {
+            if (retry !== false) {
+              d.ok = 'reopen';
+              d.okAt = bgaNow();
+              return true;
+            }
+            return bgaReopenFailed(d);
+          });
       });
   });
 }

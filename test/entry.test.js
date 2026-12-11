@@ -89,12 +89,15 @@ function makeGridPins(n, cfg) {
 // cfg.selectThrows：让 getAllSelectedPrimitives 同步抛，模拟平台读选中集时抛异常
 // cfg.noNetApi：不提供 pcb_Net（模拟不动高亮的客户端）
 // cfg.highlightThrows：highlightNet 同步抛（平台偶发失败），用于验证逐个容错
+// cfg.showPending：showIFrame 返回一个永不 settle 的 promise（真机"点菜单毫无反应"）
 function newEda(cfg) {
   cfg = cfg || {};
   const calls = {
     toasts: [], iframe: [], added: [], removed: [], clearSelected: 0, highlighted: [],
     // 沙箱里的 setTimeout 被替换成"记账 + 立即执行"：测试既不真睡，又能证明走了延时分枝。
-    timers: []
+    timers: [],
+    // 诊断/超时兜底对应物：sys_Log.add 的落点，以及被排队的 frameTimeout 定时器。
+    logs: [], timeouts: []
   };
   const listeners = {};
   const frame = cfg.frame || 'show';
@@ -102,6 +105,10 @@ function newEda(cfg) {
   const eda = {
     sys_Message: {
       showToastMessage: function (msg, type) { calls.toasts.push({ msg: msg, type: type }); }
+    },
+    // 0.1.2 起失败与诊断都写 sys_Log：真机拿不到控制台时的唯一证据。
+    sys_Log: {
+      add: function (msg) { calls.logs.push(String(msg)); }
     },
     sys_Unit: {
       milToMm: function (v) { return v * MIL2MM; }
@@ -171,6 +178,7 @@ function newEda(cfg) {
     eda.sys_IFrame = {
       showIFrame: function (id) {
         calls.iframe.push(['show', id]);
+        if (cfg.showPending) { return new Promise(function () { /* 永不 settle */ }); }
         if (frame === 'show-throw') { throw new Error('boom: showIFrame'); }
         if (frame === 'show-reject') { return Promise.reject(new Error('show failed')); }
         return Promise.resolve(frame === 'show');
@@ -204,28 +212,54 @@ function newEda(cfg) {
     };
   }
 
-  return {
+  const fake = {
     eda: eda,
     calls: calls,
     listeners: listeners,
-    firePick: function () { return listeners.bgaPick(); }
+    // frameTimeout 的定时器只入队、不自动执行：若也"立即执行"，超时会抢在平台
+    // promise settle 之前触发，把每一次正常调用都误判成超时。
+    pendingTimers: new Map(),
+    timerSeq: 0,
+    firePick: function () { return listeners.bgaPick(); },
+    fireTimeouts: function () {
+      const fns = Array.from(this.pendingTimers.values());
+      this.pendingTimers.clear();
+      fns.forEach(function (fn) { fn(); });
+    }
   };
+  return fake;
 }
 
-function load(cfg) {
-  const fake = newEda(cfg);
-  const sandbox = { eda: fake.eda, console: console, Promise: Promise };
-  // 沙箱里没有真 setTimeout：换成"记账 + 立即执行"。bgaWait 仍按 promise 链走，
-  // 次序不变，但测试不必真等 300ms；calls.timers 里留下每次请求的毫秒数。
+const FRAME_TIMEOUT = 800;   // 与 src/entry.js 的 BGA.frameTimeout 保持一致
+
+// 在给定 eda 上跑一遍 bundle。fake 可省略（"最小假 eda"用例只需要一个 sys_Log）。
+function loadWith(eda, fake) {
+  const sandbox = { eda: eda, console: console, Promise: Promise };
+  // 沙箱里没有真 setTimeout：300ms 的等待"记账 + 立即执行"（测试不真睡）；
+  // ≥ frameTimeout 的超时兜底只入队，由 fake.fireTimeouts() 显式触发。
   sandbox.setTimeout = function (fn, ms) {
-    fake.calls.timers.push(ms);
+    if (fake && ms >= FRAME_TIMEOUT) {
+      const id = ++fake.timerSeq;
+      fake.calls.timeouts.push(ms);
+      fake.pendingTimers.set(id, fn);
+      return id;
+    }
+    if (fake) { fake.calls.timers.push(ms); }
     fn();
     return 0;
+  };
+  sandbox.clearTimeout = function (id) {
+    if (fake) { fake.pendingTimers.delete(id); }
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(bundle.text, sandbox, { filename: 'index.js' });
-  return { fake: fake, ctx: sandbox };
+  return sandbox;
+}
+
+function load(cfg) {
+  const fake = newEda(cfg);
+  return { fake: fake, ctx: loadWith(fake.eda, fake) };
 }
 
 let passed = 0;
@@ -279,9 +313,10 @@ async function main() {
   await test('sys_IFrame 异步拒绝：openFanoutDialog 不抛，toast 报错', async function () {
     const { ctx, fake } = load({ frame: 'show-reject' });
     assert.doesNotThrow(function () { ctx.openFanoutDialog(); });
-    await tick();
+    await settle();
     assert.strictEqual(fake.calls.toasts.length, 1);
-    assert.strictEqual(fake.calls.toasts[0].msg, '打开 BGA 扇出窗口失败');
+    // 0.1.2 起失败按 stage 上报：先 show 失败、重开路径两次 open 都被拒 → [reopen]
+    assert.strictEqual(fake.calls.toasts[0].msg.indexOf('打开窗口失败[reopen'), 0);
     assert.strictEqual(fake.calls.toasts[0].type, 'error');
     assert.strictEqual(fake.eda.__bgaFanout.revision, 0);
   });
@@ -289,18 +324,19 @@ async function main() {
   await test('openIFrame 拒绝（iframe/fanout.html 还不存在）：不抛，toast 报错', async function () {
     const { ctx, fake } = load({ frame: 'open-reject' });
     assert.doesNotThrow(function () { ctx.openFanoutDialog(); });
-    await tick();
+    await settle();
     assert.strictEqual(fake.calls.toasts.length, 1);
-    assert.strictEqual(fake.calls.toasts[0].msg, '打开 BGA 扇出窗口失败');
+    assert.strictEqual(fake.calls.toasts[0].msg.indexOf('打开窗口失败[reopen'), 0);
     assert.strictEqual(fake.eda.__bgaFanout.revision, 0);
   });
 
   await test('eda.sys_IFrame 整体缺失：同步收口为 toast，不抛', async function () {
     const { ctx, fake } = load({ frame: 'none' });
     assert.doesNotThrow(function () { ctx.openFanoutDialog(); });
-    await tick();
+    await settle();
     assert.strictEqual(fake.calls.toasts.length, 1);
-    assert.strictEqual(fake.calls.toasts[0].msg, '打开 BGA 扇出窗口失败');
+    // stage=api：平台连 openIFrame/showIFrame 都没有，不能笼统报"打开失败"
+    assert.strictEqual(fake.calls.toasts[0].msg.indexOf('打开窗口失败[api]'), 0);
   });
 
   // =============== Task 6 fix（真机）：✕ 关掉弹窗后再次点菜单，窗口再也开不出来 ===============
@@ -926,6 +962,111 @@ async function main() {
     assert.deepStrictEqual(JSON.parse(JSON.stringify(st.allowedNets)), {
       'GND': false, 'VCC_3V3': false, 'SIG_A': true, '': false
     }, '默认勾选应为 signal=true，其余 false');
+  });
+
+  // ============ 0.1.2 诊断：失败分阶段上报 + 诊断菜单 + 超时兜底 ============
+  // 真机症状：✕ 关掉弹窗后再点菜单"完全没反应、一条提示都没有"。本组用例锁的是
+  // "下一次真机测试能拿到答案"：失败留下 stage 与 sys_Log 全文，超时不再让链子挂死。
+
+  await test('bgaDiagnose()：最小假 eda 也不抛，sys_Log 里带版本号，不顺手建状态', function () {
+    const logs = [];
+    const ctx = loadWith({ sys_Log: { add: function (s) { logs.push(String(s)); } } });
+    assert.doesNotThrow(function () { ctx.bgaDiagnose(); });
+    assert.strictEqual(logs.length, 1, JSON.stringify(logs));
+    assert.ok(logs[0].indexOf('0.1.2') >= 0, logs[0]);
+    assert.ok(logs[0].indexOf('IFrame') >= 0, logs[0]);
+    // 只是看一眼：诊断不得把 eda.__bgaFanout 建出来
+    assert.strictEqual(ctx.eda.__bgaFanout, undefined, '诊断不该创建状态');
+  });
+
+  await test('重开路径最终失败：toast 以 打开窗口失败[reopen] 开头，完整 diag 进 sys_Log', async function () {
+    const { ctx, fake } = load({ frame: 'open-reject', closeReturn: true });
+    assert.doesNotThrow(function () { ctx.openFanoutDialog(); });
+    await settle();
+
+    const errs = fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(errs.length, 1, JSON.stringify(fake.calls.toasts));
+    assert.strictEqual(errs[0].msg.indexOf('打开窗口失败[reopen'), 0, errs[0].msg);
+    // 序列要能看出"哪一步返回了什么"：show 未命中、close 成功、两次 open 都被拒
+    assert.ok(errs[0].msg.indexOf('show=ok:false') >= 0, errs[0].msg);
+    assert.ok(errs[0].msg.indexOf('close=ok:true') >= 0, errs[0].msg);
+    assert.ok(errs[0].msg.indexOf('open2=err:open failed') >= 0, errs[0].msg);
+    // 完整 JSON 必须落到 sys_Log（toast 会被截断，日志才是证据）
+    assert.ok(fake.calls.logs.some(function (s) { return s.indexOf('"fail":"reopen"') >= 0; }),
+      JSON.stringify(fake.calls.logs));
+    assert.strictEqual(fake.eda.__bgaFanout.diag.fail, 'reopen');
+    assert.strictEqual(fake.eda.__bgaFanout.revision, 0);
+  });
+
+  await test('showIFrame 返回 true：不产生错误 toast，diag.ok 记为 show', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    ctx.openFanoutDialog();
+    await settle();
+    assert.strictEqual(fake.calls.toasts.length, 0, JSON.stringify(fake.calls.toasts));
+    const diag = fake.eda.__bgaFanout.diag;
+    assert.strictEqual(diag.ok, 'show');
+    assert.strictEqual(diag.show, 'ok:true');
+    assert.strictEqual(diag.close, null, 'show 命中就不该再 close');
+    assert.strictEqual(diag.attempts, 1);
+  });
+
+  await test('成功开窗后 bgaDiagnose()：toast 摘要报出已存的 diag，全文进 sys_Log', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    ctx.openFanoutDialog();
+    await settle();
+    const before = fake.calls.toasts.length;
+
+    ctx.bgaDiagnose();
+    const added = fake.calls.toasts.slice(before);
+    assert.strictEqual(added.length, 1, JSON.stringify(added));
+    assert.strictEqual(added[0].type, 'info');
+    assert.ok(added[0].msg.indexOf('v0.1.2') >= 0, added[0].msg);
+    assert.ok(added[0].msg.indexOf('ok=show') >= 0, '没报出存下的 diag：' + added[0].msg);
+    assert.ok(added[0].msg.indexOf('phase=idle') >= 0, added[0].msg);
+    assert.ok(added[0].msg.length <= 200, 'toast 超过 200 字：' + added[0].msg.length);
+    assert.ok(fake.calls.logs.some(function (s) {
+      return s.indexOf('diag=') >= 0 && s.indexOf('"ok":"show"') >= 0;
+    }), JSON.stringify(fake.calls.logs));
+  });
+
+  // 真机"点菜单毫无反应"：平台 promise 既不 resolve 也不 reject，链子挂死。
+  // 兜底必须把 show 判成超时继续往下走（close → 等 300ms → open），并留下 timeout 标记。
+  await test('showIFrame 永不 settle：超时兜底接管，仍走 close+open 并记下 timeout', async function () {
+    const { ctx, fake } = load({ frame: 'show', showPending: true });
+    assert.strictEqual(ctx.BGA.frameTimeout, FRAME_TIMEOUT, '生产超时值变了，测试桩阈值要同步');
+
+    assert.doesNotThrow(function () { ctx.openFanoutDialog(); });
+    await settle();
+    // 平台没回话时链条挂在"等超时"上，而不是彻底没动静
+    assert.strictEqual(fake.calls.timeouts.length, 1, 'showIFrame 前没有挂超时兜底');
+    const before = fake.calls.iframe.map(function (c) { return c[0]; });
+    assert.deepStrictEqual(before, ['show'], '超时前不该越过 show 继续：' + JSON.stringify(before));
+
+    fake.fireTimeouts();
+    await settle(20);
+
+    const kinds = fake.calls.iframe.map(function (c) { return c[0]; });
+    assert.deepStrictEqual(kinds, ['show', 'close', 'open'], JSON.stringify(kinds));
+    const diag = fake.eda.__bgaFanout.diag;
+    assert.strictEqual(diag.show, 'timeout');
+    assert.strictEqual(diag.timeout, 'show');
+    assert.strictEqual(diag.ok, 'reopen', '超时后重开成功应把 ok 落成 reopen');
+    assert.strictEqual(fake.calls.toasts.length, 0, JSON.stringify(fake.calls.toasts));
+    assert.strictEqual(fake.eda.__bgaFanout.revision, 1);
+
+    // 同一条超时兜底在"最终失败"时也要留下可读结论：stage 带上超时阶段。
+    const second = load({ frame: 'open-reject', showPending: true });
+    second.ctx.openFanoutDialog();
+    await settle();
+    second.fake.fireTimeouts();
+    await settle(20);
+    const errs = second.fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(errs.length, 1, JSON.stringify(second.fake.calls.toasts));
+    assert.strictEqual(errs[0].msg.indexOf('打开窗口失败[reopen+timeout-show]'), 0, errs[0].msg);
+    assert.strictEqual(second.fake.eda.__bgaFanout.diag.ok, 'timeout-show');
+    assert.strictEqual(second.fake.eda.__bgaFanout.diag.fail, 'reopen');
+    assert.ok(second.fake.calls.logs.some(function (s) { return s.indexOf('"timeout":"show"') >= 0; }),
+      JSON.stringify(second.fake.calls.logs));
   });
 
   console.log('\n' + passed + ' passed');
