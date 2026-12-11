@@ -147,7 +147,6 @@ function geoPlan(pads, opts) {
       if (cls === 'none') { skipped.none++; } else { skipped.power++; }
       continue;
     }
-    var padR = p.r || 0.195;
     var via = { x: p.x + dir.x * half, y: p.y + dir.y * half, r: viaR, net: p.net };
     var trace = { x1: p.x, y1: p.y, x2: via.x, y2: via.y, width: opts.trackWidth || 0.15, net: p.net };
     var item = { number: p.number, net: p.net, pad: { x: p.x, y: p.y }, via: via, trace: trace };

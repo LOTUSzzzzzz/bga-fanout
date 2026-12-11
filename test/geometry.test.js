@@ -181,4 +181,25 @@ test('相邻焊盘压线 -> 报 trace-pad 冲突', () => {
   assert.ok(r.conflicts.some((c) => c.kind === 'via-pad' || c.kind === 'trace-pad'));
 });
 
+test('过孔压到已有走线 -> 报 via-track 冲突', () => {
+  const pads = [pad(0, 0, 'SIG', 'A1')];
+  const obstacles = {
+    tracks: [{ x1: 0.6, y1: 0.1, x2: 0.6, y2: 0.7, width: 0.15, net: 'OTHER' }]
+  };
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, obstacles: obstacles
+  });
+  assert.strictEqual(r.conflicts.length, 1);
+  assert.strictEqual(r.conflicts[0].kind, 'via-track');
+});
+
+test('过孔压到相邻焊盘 -> 明确报 via-pad', () => {
+  const pads = [pad(0, 0, 'SIG', 'A1')];
+  const obstacles = { pads: [{ x: 0.4, y: 0.4, r: 0.195, net: 'OTHER', number: 'B1' }] };
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, obstacles: obstacles
+  });
+  assert.ok(r.conflicts.some((c) => c.kind === 'via-pad'), 'expected a via-pad conflict');
+});
+
 console.log('\n' + passed + ' passed');
