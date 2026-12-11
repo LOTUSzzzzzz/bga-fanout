@@ -268,12 +268,16 @@ test('29x33 全阵：pitch 0.8，行列正确', () => {
   assert.strictEqual(r.warn, null);
 });
 
-test('缺 1 球仍识别，并给出 depopulated 警告', () => {
-  const pads = makeGrid(29, 33, 0.8);
-  pads.pop();
-  pads.pop();
-  pads.pop();
-  const r = g.geoDetectArray(pads);
+test('缺球在 5% 容差内不警告，超过 5% 给 depopulated 警告', () => {
+  const few = makeGrid(29, 33, 0.8);
+  few.pop();
+  few.pop();
+  few.pop();                                     // 3/957 = 0.31%
+  assert.strictEqual(g.geoDetectArray(few).warn, null);
+
+  const many = makeGrid(29, 33, 0.8);
+  many.splice(Math.floor(many.length / 2) - 25, 50);  // 50/957 = 5.22%
+  const r = g.geoDetectArray(many);
   assert.strictEqual(r.ok, true);
   assert.strictEqual(r.warn, 'depopulated');
 });
