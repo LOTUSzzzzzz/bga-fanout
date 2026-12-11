@@ -299,7 +299,18 @@ test('无网络球之间也要查冲突（空网络不算同网）', () => {
   const r = g.geoPlan(pads, {
     pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, skipNC: false
   });
-  assert.ok(r.conflicts.length > 0, 'NC pads must still be clearance-checked');
+  // 精确计数：A1 的过孔落在 A2 中心、A1 的短线也止于 A2，恰好 via-pad + trace-pad。
+  // 若去掉"跳过与自身比较"，每个焊盘还会与自己比一次，变成 4，这条断言就是钉子。
+  assert.strictEqual(r.conflicts.length, 2);
+});
+
+test('单个无网络球不能与自己冲突', () => {
+  const pads = [{ x: 0, y: 0, net: '', number: 'N1' }];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, skipNC: false
+  });
+  assert.strictEqual(r.items.length, 1);
+  assert.strictEqual(r.conflicts.length, 0);
 });
 
 console.log('\n' + passed + ' passed');
