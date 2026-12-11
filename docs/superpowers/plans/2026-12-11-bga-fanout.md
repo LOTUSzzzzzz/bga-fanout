@@ -1223,8 +1223,8 @@ function bgaInstallActions() {
   var st = bgaState();
   st.actions = {
     pick: bgaRequestPick,
-    apply: bgaApply,
     setParams: bgaSetParams
+    /* apply 在 Task 7 定义，届时补上 actions.apply */
   };
 }
 ```
@@ -1412,6 +1412,12 @@ function bgaApply() {
     bgaToast('已生成 ' + viaOk + ' 个过孔、' + lineOk + ' 段短线' + (fail ? '，失败 ' + fail : ''), fail ? 'warn' : 'success');
     bgaBump();
   });
+}
+
+/* Task 6 只注册了 pick / setParams，这里补上 apply */
+function bgaRegisterApplyAction() {
+  var st = bgaState();
+  if (st.actions) { st.actions.apply = bgaApply; }
 }
 ```
 
