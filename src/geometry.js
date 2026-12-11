@@ -65,8 +65,11 @@ function geoDetectArray(pads, opts) {
   };
 }
 
-var GEO_SIGNAL_HINT_RE = /(DET|SENSE|MON|FAULT|_PG$|_EN$|_EN_|STAT|ALERT|_INT$)/i;
-var GEO_GROUND_RE = /(^|[_\-/])(GND|AGND|DGND|PGND|GNDA|GNDD|VSS|VSSA|VSSD)([_\-/]|$)/i;
+// 判定顺序：空 -> 信号提示词 -> 地 -> 电源 -> 默认信号。
+// 提示词优先是刻意的：把 VCC_EN2 / GND_SENSE 这类"引用电源名的信号"判成电源会导致漏扇，
+// 而多扇一个电源球只是浪费一个过孔 —— 宁可多扇，不可漏扇。
+var GEO_SIGNAL_HINT_RE = /(^|[_\-/])(DET|SENSE|MON|FAULT|PG|EN|STAT|ALERT|INT)([\d_\-/]|$)/i;
+var GEO_GROUND_RE = /(^|[_\-/])(GND|AGND|DGND|PGND|GNDA|GNDD|VSS|VSSA|VSSD)([_\-/]|\d|$)/i;
 var GEO_ZERO_V_RE = /^0V([_\-/]|$)/i;
 var GEO_POWER_RE = /(^|[_\-/])(VCC|VDD|VDDA|VDDD|VDDQ|VDDIO|VCCIO|AVDD|DVDD|PVDD|VBAT|VIN|VBUS|VTT|VREF|PVIN|PVCC)([_\-/]|\d|$)/i;
 var GEO_VOLTAGE_RE = /^[+\-]?\d+(\.\d+)?V\d*([_\-/]|$)/i;

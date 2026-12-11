@@ -76,28 +76,39 @@ test('焊盘太少必须拒绝', () => {
 
 console.log('\ngeoClassifyNet');
 
-test('地网络（含后缀）', () => {
-  ['GND', 'GND_3V3', 'VSS_1', 'AGND_2', 'DGND_CORE', 'GND/ANA', '0V'].forEach((n) => {
+test('地网络（含后缀与数字）', () => {
+  ['GND', 'GND_3V3', 'VSS_1', 'AGND_2', 'DGND_CORE', 'GND/ANA', 'GND-ANA', 'GND1', 'VSS0', 'AGND3',
+   'PGND', 'GNDA', 'GNDD', 'VSSA', 'VSSD', '0V', 'gnd'].forEach((n) => {
     assert.strictEqual(g.geoClassifyNet(n), 'ground', n);
   });
 });
 
-test('电源网络（词在词中/带后缀都算）', () => {
-  ['VCC', 'VDD', 'VDDIO', 'VBAT', 'CKA_VDD', 'CKA_VDDA', 'VDDQ_DDR', '+3V3', '+3V3_S0',
-   '1V2', 'VCC_1V2', 'VDD3', 'VBUS', 'VTT', 'VIN_12'].forEach((n) => {
+test('电源网络（词在任意边界）', () => {
+  ['VCC', 'VDD', 'VDDIO', 'VBAT', 'CKA_VDD', 'CKA_VDDA', 'VDDQ_DDR', 'VDD3', 'VDDD', 'VCCIO',
+   'AVDD', 'DVDD', 'PVDD', 'VREF_A', 'PVIN', 'PVCC', 'VBUS', 'VTT', 'VIN_12',
+   '+3V3', '+3V3_S0', '1V2', 'VCC_1V2', '3.3V', '0.9V', 'VCC-1V2', 'COMMON_VCC', 'vcc_1v2'].forEach((n) => {
     assert.strictEqual(g.geoClassifyNet(n), 'power', n);
   });
 });
 
-test('引用电源名的信号网络不能被当成电源', () => {
-  ['PCIE_TX0P', 'DDR_DQ0', 'CLK_100M', 'SDA', 'CKA_OE1', 'VBUS_DET_P', 'GND_SENSE_MON', '1V8_EN'].forEach((n) => {
+test('信号提示词优先（前缀、后缀、带数字都算）', () => {
+  ['VBUS_DET_P', 'GND_SENSE_MON', '1V8_EN', 'EN_VDD', 'PG_VDD', 'INT_VDD',
+   'VCC_EN2', 'P3V3_EN2', 'VDD_MON', 'VCC_PG'].forEach((n) => {
     assert.strictEqual(g.geoClassifyNet(n), 'signal', n);
   });
 });
 
-test('空网络', () => {
+test('纯信号网络', () => {
+  ['PCIE_TX0P', 'DDR_DQ0', 'CLK_100M', 'SDA', 'CKA_OE1'].forEach((n) => {
+    assert.strictEqual(g.geoClassifyNet(n), 'signal', n);
+  });
+});
+
+test('空与空白网络', () => {
   assert.strictEqual(g.geoClassifyNet(''), 'none');
+  assert.strictEqual(g.geoClassifyNet('   '), 'none');
   assert.strictEqual(g.geoClassifyNet(null), 'none');
+  assert.strictEqual(g.geoClassifyNet(undefined), 'none');
 });
 
 console.log('\n' + passed + ' passed');
