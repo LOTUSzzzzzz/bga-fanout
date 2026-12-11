@@ -51,6 +51,29 @@ function makePins() {
   return pins;
 }
 
+// n×n 规则方阵（mil），默认每球一个互不相同的信号网络。
+// 3x3 只有 9 球，生产路径的 minPads=40 会拒绝它；用例里只把它当"小样本"，
+// 需要时用 geoDetectArray(pads, {minPads: 9}) 注入阵列结论再调 bgaComputePlan。
+function makeGridPins(n, cfg) {
+  cfg = cfg || {};
+  const x0 = cfg.x0 === undefined ? 1000 : cfg.x0;
+  const y0 = cfg.y0 === undefined ? 2000 : cfg.y0;
+  const netOf = cfg.netOf || function (row, col) { return 'SIG_' + row + '_' + col; };
+  const pins = [];
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      pins.push({
+        padNumber: 'P' + (r * n + c),
+        x: x0 + c * PITCH_MIL,
+        y: y0 + r * PITCH_MIL,
+        diameter: PAD_MIL,
+        net: netOf(r, c)
+      });
+    }
+  }
+  return pins;
+}
+
 // cfg.frame: 'show'（默认，showIFrame 命中）| 'open'（show 未命中，走 openIFrame）
 //            | 'show-reject' | 'open-reject' | 'show-throw' | 'none'（sys_IFrame 缺失）
 // cfg.pins / cfg.component=null / cfg.prims（选中图元）
@@ -60,9 +83,13 @@ function makePins() {
 //   { comp_A: { designator:'U1', xMil, yMil, rotation, pins:[...] | pinsReject:true | component:null } }
 //   未命中的 id 仍走下面的默认桩。
 // cfg.selectThrows：让 getAllSelectedPrimitives 同步抛，模拟平台读选中集时抛异常
+// cfg.noNetApi：不提供 pcb_Net（模拟不动高亮的客户端）
+// cfg.highlightThrows：highlightNet 同步抛（平台偶发失败），用于验证逐个容错
 function newEda(cfg) {
   cfg = cfg || {};
-  const calls = { toasts: [], iframe: [], added: [], removed: [], clearSelected: 0 };
+  const calls = {
+    toasts: [], iframe: [], added: [], removed: [], clearSelected: 0, highlighted: []
+  };
   const listeners = {};
   const frame = cfg.frame || 'show';
 
@@ -123,6 +150,15 @@ function newEda(cfg) {
       }
     }
   };
+
+  if (!cfg.noNetApi) {
+    eda.pcb_Net = {
+      highlightNet: function (net) {
+        calls.highlighted.push(net);
+        if (cfg.highlightThrows) { throw new Error('highlight failed'); }
+      }
+    };
+  }
 
   if (frame !== 'none') {
     eda.sys_IFrame = {
@@ -572,6 +608,265 @@ async function main() {
     await tick();
     assert.strictEqual(fake.calls.iframe[0][0], 'show');
     assert.strictEqual(fake.eda.__bgaFanout.revision, 1);
+  });
+
+  // ================= Task 6：参数面板 / 网络清单 / 预览的沙箱侧 IPC =================
+  // iframe 本身没法在这里单测（没有 DOM / window.parent）；这里锁的是它唯一能碰到的
+  // 面：eda.__bgaFanout 上的 plan / netClasses / allowedNets，以及 actions 里的四个入口。
+
+  await test('bgaComputePlan：3x3 器件放行全部网络 -> 9 个孔位，conflicts 是数组', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeGridPins(3) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+
+    // 生产路径 minPads 恒为 40（v1 只接规则大阵）；3x3 只作为让用例跑得快的小样本。
+    // 先按"识别不出方阵就拒绝"的路径断言，再注入 9 球方阵结论，只测 bgaComputePlan 本身。
+    assert.strictEqual(st.array.ok, false);
+    assert.strictEqual(st.plan, null, '非方阵不得静默降级出计划');
+    st.array = ctx.geoDetectArray(st.pads, { minPads: 9 });
+    assert.strictEqual(st.array.ok, true);
+
+    ctx.bgaComputePlan();
+    assert.strictEqual(st.plan.items.length, 9, '9 个信号网络应各出一孔');
+    assert.ok(Array.isArray(st.plan.conflicts), 'conflicts 必须是数组');
+    assert.strictEqual(st.error, null);
+
+    // 显式把 9 个网络全部放行，结论不变（UI 的"全选"走的正是这条路）
+    const all = {};
+    st.pads.forEach(function (p) { all[p.net] = true; });
+    ctx.bgaSetNets(all);
+    assert.strictEqual(st.plan.items.length, 9);
+    assert.ok(st.plan.items.every(function (it) { return it.via && it.trace && it.pad; }));
+    assert.ok(Math.abs(st.array.pitch - 0.8) < 1e-4);
+  });
+
+  await test('bgaComputePlan：不是规则方阵时 plan 为 null 且 error 记录原因（不静默降级）', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeGridPins(3) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.array.ok, false);
+    assert.strictEqual(st.plan, null);
+    assert.strictEqual(st.error, 'too-few-pads');
+  });
+
+  await test('bgaSetParams({direction:"sw"})：重算计划，第一孔移到焊盘左下', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeGridPins(3) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    st.array = ctx.geoDetectArray(st.pads, { minPads: 9 });
+    ctx.bgaComputePlan();
+
+    const before = st.plan.items[0];
+    const planBefore = st.plan;
+    assert.ok(before.via.x > before.pad.x, 'ne：孔应在焊盘右侧');
+    assert.ok(before.via.y > before.pad.y, 'ne：孔应在焊盘上方');
+
+    const revBefore = st.revision;
+    ctx.bgaSetParams({ direction: 'sw' });
+
+    assert.notStrictEqual(st.plan, planBefore, '改方向后没有重算计划');
+    const after = st.plan.items[0];
+    assert.strictEqual(after.number, before.number, '重算后球序变了');
+    assert.ok(after.via.x < after.pad.x, 'sw：孔应在焊盘左侧，实际 dx=' + (after.via.x - after.pad.x));
+    assert.ok(after.via.y < after.pad.y, 'sw：孔应在焊盘下方，实际 dy=' + (after.via.y - after.pad.y));
+    assert.ok(Math.abs((after.pad.x - after.via.x) - st.array.pitch / 2) < 1e-6, '孔偏移应恰为 pitch/2');
+    assert.strictEqual(st.params.direction, 'sw');
+    // 只传 direction 的部分更新不得顺手把 skip 标志复位（brief 原写法会）
+    assert.strictEqual(st.params.skipPower, true);
+    assert.strictEqual(st.params.skipNC, true);
+    assert.strictEqual(st.revision, revBefore + 1, '改参数必须 bump 让 iframe 重绘');
+  });
+
+  await test('bgaSetNets({netA:true})：只扇该网络，其余记入 skipped.deselected', async function () {
+    const { ctx, fake } = load({
+      frame: 'show',
+      pins: makeGridPins(3, {
+        netOf: function (row, col) { return (row === 0 && col === 0) ? 'netA' : 'netB_' + row + col; }
+      })
+    });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    st.array = ctx.geoDetectArray(st.pads, { minPads: 9 });
+    ctx.bgaComputePlan();
+    assert.strictEqual(st.plan.items.length, 9, '默认清单应放行 9 个信号网络');
+
+    ctx.bgaSetNets({ netA: true });
+    // 注意：st.allowedNets 是 vm 里造的对象（原型属另一个 realm），deepStrictEqual 会比原型。
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(st.allowedNets)), { netA: true });
+    assert.strictEqual(st.plan.items.length, 1);
+    assert.strictEqual(st.plan.items[0].net, 'netA');
+    assert.strictEqual(st.plan.skipped.deselected, 8, '未勾选的球不应混进电源/空网络统计');
+    assert.strictEqual(st.plan.skipped.power, 0);
+    assert.strictEqual(st.plan.skipped.none, 0);
+
+    // 全不选：allowedNets 是空对象（truthy），geoPlan 按 allowedNets 分支一个不放行
+    ctx.bgaSetNets({});
+    assert.strictEqual(st.plan.items.length, 0);
+  });
+
+  await test('换器件：提交块先清空 st.plan 再重算，新器件不继承旧计划', async function () {
+    const pinsA = makeGridPins(7, {
+      x0: 1000, y0: 2000, netOf: function (r, c) { return 'A_' + r + '_' + c; }
+    });
+    const pinsB = makeGridPins(7, {
+      x0: 9000, y0: 3000, netOf: function (r, c) { return 'B_' + r + '_' + c; }
+    });
+    const { ctx, fake } = load({
+      frame: 'show',
+      byId: {
+        comp_A: { designator: 'U1', xMil: 5000, yMil: 6000, rotation: 0, pins: pinsA },
+        comp_B: { designator: 'U2', xMil: 7000, yMil: 8000, rotation: 90, pins: pinsB }
+      }
+    });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_A' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.array.ok, true, '7x7=49 球应被识别为方阵');
+    const planA = st.plan;
+    assert.ok(planA && planA.items.length === 49, '旧器件没有出计划');
+    assert.ok(planA.items.every(function (it) { return it.net.indexOf('A_') === 0; }));
+
+    // 在 bgaComputePlan 真正调用 geoPlan 的那一刻抓状态：此时旧计划必须已经被置空。
+    const realGeoPlan = ctx.geoPlan;
+    let seen = null;
+    ctx.geoPlan = function (pads, opts) {
+      seen = { plan: st.plan, pads: pads.length, firstNet: pads[0].net, direction: opts.direction };
+      return realGeoPlan(pads, opts);
+    };
+    try {
+      await ctx.bgaLoadComponent({ primitiveId: 'comp_B' });
+    } finally {
+      ctx.geoPlan = realGeoPlan;
+    }
+
+    assert.ok(seen, '换器件后没有重算计划');
+    assert.strictEqual(seen.plan, null, '重算前 st.plan 未置空，新器件会继承上一颗的计划');
+    assert.strictEqual(seen.pads, 49);
+    assert.strictEqual(seen.firstNet, 'B_0_0');
+    assert.notStrictEqual(st.plan, planA);
+    assert.ok(st.plan.items.every(function (it) { return it.net.indexOf('B_') === 0; }), '计划网络仍属旧器件');
+    // 几何也必须来自新器件：B 的第一个球在 x=9000 mil
+    assert.ok(Math.abs(st.plan.items[0].pad.x - 9000 * MIL2MM) < 1e-6,
+      'plan 几何仍是旧器件的坐标');
+    // 网络清单同样随器件重置
+    assert.strictEqual(st.allowedNets['B_0_0'], true);
+    assert.strictEqual(st.allowedNets['A_0_0'], undefined);
+  });
+
+  await test('bgaHighlightNets：无计划只 warn 不抛；有计划每个网络高亮一次', async function () {
+    const empty = load({ frame: 'show' });
+    assert.doesNotThrow(function () { empty.ctx.bgaHighlightNets(); });
+    const warns = empty.fake.calls.toasts.filter(function (t) { return t.type === 'warn'; });
+    assert.strictEqual(warns.length, 1);
+    assert.ok(warns[0].msg.indexOf('没有勾选任何网络') >= 0, warns[0].msg);
+    assert.strictEqual(empty.fake.calls.highlighted.length, 0);
+
+    const { ctx, fake } = load({
+      frame: 'show',
+      pins: makeGridPins(3, { netOf: function (row) { return 'N' + row; } })
+    });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    st.array = ctx.geoDetectArray(st.pads, { minPads: 9 });
+    ctx.bgaComputePlan();
+    assert.strictEqual(st.plan.items.length, 9);
+
+    ctx.bgaHighlightNets();
+    assert.deepStrictEqual(fake.calls.highlighted.slice().sort(), ['N0', 'N1', 'N2'],
+      '同一网络重复出现只能高亮一次');
+    const infos = fake.calls.toasts.filter(function (t) { return t.type === 'info'; });
+    assert.strictEqual(infos.length, 1);
+    assert.ok(infos[0].msg.indexOf('3') >= 0, infos[0].msg);
+  });
+
+  await test('bgaHighlightNets：客户端没有 pcb_Net 时转为 warn；单个网络抛异常不影响其余', async function () {
+    const noApi = load({ frame: 'show', noNetApi: true });
+    await noApi.ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st1 = noApi.fake.eda.__bgaFanout;
+    st1.array = noApi.ctx.geoDetectArray(st1.pads, { minPads: 9 });
+    noApi.ctx.bgaComputePlan();
+    assert.doesNotThrow(function () { noApi.ctx.bgaHighlightNets(); });
+    const w1 = noApi.fake.calls.toasts.filter(function (t) { return t.type === 'warn'; });
+    assert.strictEqual(w1.length, 1);
+    assert.ok(w1[0].msg.indexOf('不支持网络高亮') >= 0, w1[0].msg);
+
+    const throws = load({
+      frame: 'show',
+      highlightThrows: true,
+      pins: makeGridPins(3, { netOf: function (row) { return 'N' + row; } })
+    });
+    await throws.ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st2 = throws.fake.eda.__bgaFanout;
+    st2.array = throws.ctx.geoDetectArray(st2.pads, { minPads: 9 });
+    throws.ctx.bgaComputePlan();
+    assert.doesNotThrow(function () { throws.ctx.bgaHighlightNets(); });
+    assert.strictEqual(throws.fake.calls.highlighted.length, 3, '一个网络抛异常不该中断其余');
+  });
+
+  await test('bgaInstallActions：四个入口都是函数，且 actions.setParams 能改到状态', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeGridPins(3) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    st.array = ctx.geoDetectArray(st.pads, { minPads: 9 });
+    ctx.bgaComputePlan();
+    assert.strictEqual(st.actions, undefined, '未开窗就不该提前挂 actions');
+
+    const actions = ctx.bgaInstallActions();
+    assert.strictEqual(st.actions, actions);
+    ['pick', 'setParams', 'setNets', 'highlight'].forEach(function (k) {
+      assert.strictEqual(typeof actions[k], 'function', 'actions.' + k + ' 不是函数');
+    });
+    // 这些入口必须指向真正的沙箱函数（iframe 只能拿到引用，拿不到顶层名）
+    assert.strictEqual(actions.pick, ctx.bgaRequestPick);
+    assert.strictEqual(actions.highlight, ctx.bgaHighlightNets);
+    assert.strictEqual(actions.setNets, ctx.bgaSetNets);
+
+    actions.setParams({ viaDiameter: 0.5, trackWidth: 0.2 });
+    assert.strictEqual(st.params.viaDiameter, 0.5);
+    assert.strictEqual(st.params.trackWidth, 0.2);
+    assert.ok(st.plan.items.every(function (it) { return Math.abs(it.via.r - 0.25) < 1e-9; }),
+      '改盘径后计划里的 via.r 没跟着变');
+
+    actions.setNets({ SIG_0_0: true });
+    assert.strictEqual(st.plan.items.length, 1);
+
+    // 换器件后 actions 仍然可用（状态挂在 eda 上，不随文件重入丢失）
+    actions.setParams({ direction: 'nw' });
+    assert.strictEqual(st.params.direction, 'nw');
+  });
+
+  await test('openFanoutDialog 安装 actions：弹窗一出现就能拿到 pick/setParams/setNets/highlight', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    ctx.openFanoutDialog();
+    await settle();
+    const st = fake.eda.__bgaFanout;
+    assert.ok(st.actions, '开窗后 iframe 拿不到 actions');
+    ['pick', 'setParams', 'setNets', 'highlight'].forEach(function (k) {
+      assert.strictEqual(typeof st.actions[k], 'function', 'actions.' + k + ' 缺失');
+    });
+    // 幂等：重复开窗不报错，引用被刷新但行为一致
+    assert.doesNotThrow(function () { ctx.openFanoutDialog(); });
+    await settle();
+    assert.strictEqual(typeof st.actions.setParams, 'function');
+    assert.strictEqual(fake.calls.toasts.length, 0);
+  });
+
+  await test('bgaLoadComponent：生成 netClasses，默认只勾选信号网络', async function () {
+    const pins = [
+      { padNumber: '1', x: 1000, y: 2000, diameter: PAD_MIL, net: 'GND' },
+      { padNumber: '2', x: 1031.496, y: 2000, diameter: PAD_MIL, net: 'VCC_3V3' },
+      { padNumber: '3', x: 1062.992, y: 2000, diameter: PAD_MIL, net: 'SIG_A' },
+      { padNumber: '4', x: 1094.488, y: 2000, diameter: PAD_MIL, net: '' }
+    ];
+    const { ctx, fake } = load({ frame: 'show', pins: pins });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.netClasses['GND'], 'ground');
+    assert.strictEqual(st.netClasses['VCC_3V3'], 'power');
+    assert.strictEqual(st.netClasses['SIG_A'], 'signal');
+    assert.strictEqual(st.netClasses[''], 'none');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(st.allowedNets)), {
+      'GND': false, 'VCC_3V3': false, 'SIG_A': true, '': false
+    }, '默认勾选应为 signal=true，其余 false');
   });
 
   console.log('\n' + passed + ' passed');

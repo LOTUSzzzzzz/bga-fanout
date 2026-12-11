@@ -1,6 +1,8 @@
-/* BGA 自动扇出 - 沙箱入口（Task 5：拾取器件与读焊盘）
+/* BGA 自动扇出 - 沙箱入口（Task 6：参数面板 / 网络清单 / 预览用的 IPC）
  * 可重入：每次触发都会重新执行整个文件，顶层只放常量与函数声明，不放副作用。
  * 沙箱禁止 document / window / fetch / eval / Function / localStorage；一切走 eda.*。
+ * 弹窗（iframe/fanout.html）只能通过 eda.__bgaFanout 读写状态、经 __bgaFanout.actions
+ * 回调本文件的函数；顶层函数不会暴露到 script space 上。
  */
 
 var BGA = {
@@ -32,8 +34,15 @@ function bgaState() {
       component: null,
       pads: [],
       array: null,
+      // 计划是纯派生数据：参数 / 网络清单 / 器件任一变化都整份重算。
       plan: null,
       params: JSON.parse(JSON.stringify(BGA_DEFAULTS)),
+      // 网络清单：netClasses 是分类结果（signal|power|ground|none），
+      // allowedNets 是弹窗里勾选框的真实来源（net -> boolean），
+      // netsDirty 记住"用户手动改过清单"，之后 skip* 开关不再覆盖它。
+      netClasses: {},
+      allowedNets: null,
+      netsDirty: false,
       error: null,
       revision: 0
     };
@@ -58,6 +67,9 @@ function activate(eventName) {
 
 function openFanoutDialog() {
   var st = bgaState();
+  // actions 必须在窗口出现之前挂好：iframe 一打开就开始轮询并可能立刻点"选择器件"，
+  // 晚一步挂就等于第一次点击静默丢失（iframe 只认 st.actions 里已有的函数）。
+  bgaInstallActions();
   // 上一次会话可能留下一次性拾取监听（弹窗被关掉但监听还在），先清掉再开窗，
   // 否则用户下一次普通选中会被当成拾取，导致弹窗无故重开。
   bgaCancelPick();
@@ -185,7 +197,8 @@ function bgaOnCanvasPick() {
     }
     return bgaLoadComponent(comp).then(function () {
       st.phase = 'loaded';
-      st.error = null;
+      // error 只由 bgaLoadComponent / bgaComputePlan 决定：器件读到了但计划算不出
+      // （例如不是规则方阵）时，原因必须留给弹窗显示，这里不能再清空。
       bgaBump();
       return bgaShowFrame().catch(function () { /* 忽略：板数据已读到，窗口打不开不改变结论 */ });
     });
@@ -254,13 +267,171 @@ function bgaLoadComponent(comp) {
         };
       });
       var array = geoDetectArray(pads, { minPads: 40 });
-      // 全部成功后才提交：失败时旧 component/pads/array 保持同源。
+      var netClasses = bgaClassifyNets(pads);
+      // 全部成功后才提交：失败时旧 component/pads/array/netClasses 保持同源。
       st.component = component;
       st.pads = pads;
       st.array = array;
+      st.netClasses = netClasses;
+      st.allowedNets = bgaDefaultAllowedNets(netClasses, st.params);
+      st.netsDirty = false;
+      // 旧计划必须和 component/pads/array 在同一个提交块里失效：任何一条失败路径
+      // 都不允许让新器件配上上一颗的计划（几何会写到错的位置上）。
+      st.plan = null;
+      bgaComputePlan();
       return st;
     });
   });
+}
+
+// 网络分类：net -> 'signal' | 'power' | 'ground' | 'none'。EDA 层可能给 undefined，
+// 统一归一化成 ''（与焊盘投影里的空网络一致），否则 map 里会多出 'undefined' 键。
+function bgaClassifyNets(pads) {
+  var classes = {};
+  for (var i = 0; i < pads.length; i++) {
+    var raw = pads[i].net;
+    var net = (raw === undefined || raw === null) ? '' : String(raw);
+    classes[net] = geoClassifyNet(net);
+  }
+  return classes;
+}
+
+// 初始勾选：信号网 true，电源/地/无网络按 skip* 开关（默认跳掉）。
+// 弹窗渲染的勾选态一律以 st.allowedNets 为准，不在 iframe 里另存一份。
+function bgaDefaultAllowedNets(netClasses, params) {
+  var p = params || BGA_DEFAULTS;
+  var skipPower = p.skipPower !== false;
+  var skipNC = p.skipNC !== false;
+  var map = {};
+  for (var net in netClasses) {
+    if (!Object.prototype.hasOwnProperty.call(netClasses, net)) { continue; }
+    var cls = netClasses[net];
+    if (cls === 'none') { map[net] = !skipNC; }
+    else if (cls === 'power' || cls === 'ground') { map[net] = !skipPower; }
+    else { map[net] = true; }
+  }
+  return map;
+}
+
+// 计划整份重算，不做增量修改。失败路径一律 plan=null 并写 error：
+// 界面据此禁用"应用"，旧计划不会残留成"可以写"的假象。
+function bgaComputePlan() {
+  var st = bgaState();
+  st.plan = null;
+  if (!st.component || !st.pads.length) { return null; }
+  var arr = st.array;
+  if (!arr || !arr.ok) {
+    // v1 只支持规则方阵；识别不出就明确拒绝，不静默降级成"按默认 pitch 摆孔"。
+    st.error = (arr && arr.reason) ? arr.reason : 'no-array';
+    return null;
+  }
+  st.plan = geoPlan(st.pads, {
+    pitch: arr.pitch,
+    direction: st.params.direction,
+    skipPower: st.params.skipPower,
+    skipNC: st.params.skipNC,
+    // allowedNets 非空时 geoPlan 以清单为准：勾选优先于"跳过电源/地"开关。
+    allowedNets: st.allowedNets || undefined,
+    viaDiameter: st.params.viaDiameter,
+    trackWidth: st.params.trackWidth,
+    clearance: st.params.clearance,
+    obstacles: {}
+  });
+  st.error = null;
+  return st.plan;
+}
+
+function bgaSetParams(params) {
+  var st = bgaState();
+  if (!params) { return st.params; }
+  var p = st.params;
+  ['viaDrill', 'viaDiameter', 'trackWidth', 'clearance'].forEach(function (k) {
+    var v = parseFloat(params[k]);
+    if (isFinite(v) && v > 0) { p[k] = v; }
+  });
+  if (params.direction && GEO_DIRS[params.direction]) { p.direction = params.direction; }
+  var skipChanged = false;
+  // 部分更新：只有真的带上这个键才改。`p.skipPower = !!params.skipPower` 会让
+  // "只改方向"的调用顺手把两个 skip 开关关掉（弹窗每次 change 只发变化的字段）。
+  if (Object.prototype.hasOwnProperty.call(params, 'skipPower')) {
+    var sp = !!params.skipPower;
+    if (sp !== p.skipPower) { p.skipPower = sp; skipChanged = true; }
+  }
+  if (Object.prototype.hasOwnProperty.call(params, 'skipNC')) {
+    var sn = !!params.skipNC;
+    if (sn !== p.skipNC) { p.skipNC = sn; skipChanged = true; }
+  }
+  if (Object.prototype.hasOwnProperty.call(params, 'allowSkipConflict')) {
+    p.allowSkipConflict = !!params.allowSkipConflict;
+  }
+  // 用户还没手动改过清单时，skip* 开关仍然决定初始勾选；改过之后清单是权威。
+  if (skipChanged && !st.netsDirty && st.pads.length) {
+    st.allowedNets = bgaDefaultAllowedNets(st.netClasses, p);
+  }
+  if (st.component) { bgaComputePlan(); }
+  bgaBump();
+  return st.params;
+}
+
+// 弹窗里的网络清单：整份替换（"全选/全不选/单个勾选"都走这里）。
+// 空对象语义是"一个都不扇"，因此不能退化成 null（null 会回到 skip* 分支）。
+function bgaSetNets(map) {
+  var st = bgaState();
+  var next = {};
+  if (map && typeof map === 'object') {
+    for (var k in map) {
+      if (Object.prototype.hasOwnProperty.call(map, k)) { next[k] = !!map[k]; }
+    }
+  }
+  st.allowedNets = next;
+  st.netsDirty = true;
+  if (st.component) { bgaComputePlan(); }
+  bgaBump();
+  return st.allowedNets;
+}
+
+// 高亮"将要扇出"的网络：按计划里出现的网络去重，一个网络只调一次。
+// pcb_Net.highlightNet 的形状尚未在真机验证，所以逐个 try：单个失败不中断其余，
+// 并且按真实成功数报结果，不谎报"已高亮 N 个"。
+function bgaHighlightNets() {
+  var st = bgaState();
+  var used = {};
+  var items = (st.plan && st.plan.items) ? st.plan.items : [];
+  for (var i = 0; i < items.length; i++) {
+    var net = items[i].net;
+    if (typeof net === 'string' && net !== '') { used[net] = true; }
+  }
+  var names = Object.keys(used);
+  if (!names.length) { bgaToast('当前没有勾选任何网络', 'warn'); return; }
+  if (!(eda.pcb_Net && eda.pcb_Net.highlightNet)) {
+    bgaToast('当前版本不支持网络高亮', 'warn');
+    return;
+  }
+  var done = 0;
+  var failed = 0;
+  names.forEach(function (n) {
+    try { eda.pcb_Net.highlightNet(n); done++; } catch (e) { failed++; }
+  });
+  if (done) {
+    bgaToast('已高亮 ' + done + ' 个网络' + (failed ? '，失败 ' + failed + ' 个' : ''), failed ? 'warn' : 'info');
+  } else {
+    bgaToast('网络高亮失败（' + failed + ' 个网络都没能高亮）', 'warn');
+  }
+}
+
+/* iframe 只能通过 eda.__bgaFanout.actions 调用沙箱函数（顶层函数不会暴露到
+ * script space 上）。每次开窗重装一遍：状态挂在 eda 上，重入后引用换成新一份即可。
+ * actions.apply 属 Task 7（写入图元），此处刻意不预置，避免引用未定义的函数。 */
+function bgaInstallActions() {
+  var st = bgaState();
+  st.actions = {
+    pick: bgaRequestPick,
+    setParams: bgaSetParams,
+    setNets: bgaSetNets,
+    highlight: bgaHighlightNets,
+    cancelPick: bgaCancelPick
+  };
+  return st.actions;
 }
 
 function bgaInspect() {

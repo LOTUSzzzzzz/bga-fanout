@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<title>BGA 自动扇出</title>
+<style>
+  html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei", system-ui, sans-serif; background: #1e1f24; color: #d5d7de; }
+  * { box-sizing: border-box; }
+  body { display: flex; flex-direction: column; }
+  #bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid #33353d; font-size: 13px; flex-wrap: wrap; }
+  #bar .stat { color: #9aa0ab; }
+  #bar .stat b { color: #e6e8ee; font-weight: 600; }
+  #main { flex: 1; display: flex; min-height: 0; }
+  #side { width: 268px; padding: 10px 12px; border-right: 1px solid #33353d; overflow-y: auto; font-size: 13px; }
+  #side label { display: block; margin: 8px 0 3px; color: #9aa0ab; font-size: 12px; }
+  #side input, #side select { width: 100%; background: #2b2d35; color: #e6e8ee; border: 1px solid #44464f; border-radius: 4px; padding: 4px 6px; font-size: 13px; }
+  #side .row { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+  #side .row input[type=checkbox] { width: auto; }
+  #canvasWrap { flex: 1; position: relative; background: #14151a; min-width: 0; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #6b7280; font-size: 14px; text-align: center; padding: 0 24px; }
+  button { background: #2b2d35; color: #e6e8ee; border: 1px solid #44464f; border-radius: 4px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
+  button:hover { background: #34373f; }
+  button:disabled { opacity: .4; cursor: default; }
+  #applyBtn { background: #2563eb; border-color: #2563eb; }
+  #applyBtn:disabled { background: #2b2d35; border-color: #44464f; }
+  #conflicts { max-height: 120px; overflow-y: auto; border-top: 1px solid #33353d; padding: 6px 12px; font-size: 12px; color: #f87171; }
+  #conflicts div { padding: 2px 0; }
+  #conflicts .warn { color: #fbbf24; }
+  #conflicts .hint { color: #6b7280; }
+  /* 网络清单 */
+  #netBox { margin-top: 12px; border-top: 1px solid #33353d; padding-top: 10px; }
+  #netSearch { width: 100%; background: #2b2d35; color: #e6e8ee; border: 1px solid #44464f; border-radius: 4px; padding: 4px 6px; font-size: 12px; }
+  #netBtns { display: flex; gap: 6px; margin: 6px 0; }
+  #netBtns button { flex: 1; padding: 3px 0; font-size: 12px; }
+  #netList { max-height: 240px; overflow-y: auto; font-size: 12px; border: 1px solid #2b2d35; border-radius: 4px; padding: 0 4px 4px; }
+  #netList .grp { position: sticky; top: 0; background: #1e1f24; color: #9aa0ab; margin-top: 6px; padding: 2px 0; display: flex; gap: 6px; }
+  #netList .grp .grp-sel { margin-left: auto; color: #6b7280; }
+  #netList .net { display: flex; gap: 6px; align-items: center; padding: 1px 0; color: #d5d7de; margin: 0; font-size: 12px; }
+  #netList .net input { width: auto; flex: none; }
+  #netList .net .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #netList .net .ct { color: #6b7280; flex: none; }
+  #netList .emptyList { color: #6b7280; padding: 6px 2px; }
+</style>
+</head>
+<body>
+  <div id="bar">
+    <span class="stat">器件 <b id="sDev">—</b></span>
+    <span class="stat">信号球 <b id="sSig">0</b></span>
+    <span class="stat">电源地 <b id="sPwr">0</b></span>
+    <span class="stat">计划孔 <b id="sVia">0</b></span>
+    <span class="stat">冲突 <b id="sCon">0</b></span>
+    <span style="flex:1"></span>
+    <button id="hlBtn" disabled>高亮将扇出的网络</button>
+    <button id="pickBtn">选择器件</button>
+    <button id="applyBtn" disabled>应用</button>
+  </div>
+  <div id="main">
+    <div id="side">
+      <label>过孔孔径 (mm)</label><input id="pDrill" type="number" step="0.01" min="0.05">
+      <label>过孔盘径 (mm)</label><input id="pVia" type="number" step="0.01" min="0.05">
+      <label>线宽 (mm)</label><input id="pWidth" type="number" step="0.01" min="0.01">
+      <label>安全间距 (mm)</label><input id="pClear" type="number" step="0.01" min="0">
+      <label>出线方向</label>
+      <select id="pDir">
+        <option value="ne">右上</option><option value="nw">左上</option>
+        <option value="se">右下</option><option value="sw">左下</option>
+      </select>
+      <div class="row"><input id="pSkipPower" type="checkbox" checked><span>跳过电源/地</span></div>
+      <div class="row"><input id="pSkipNC" type="checkbox" checked><span>跳过无网络球</span></div>
+      <div class="row"><input id="pAllowSkip" type="checkbox"><span>允许跳过冲突球</span></div>
+      <div id="netBox">
+        <label>网络选择</label>
+        <input id="netSearch" placeholder="搜索网络">
+        <div id="netBtns">
+          <button id="netAll" type="button">全选</button>
+          <button id="netNone" type="button">全不选</button>
+        </div>
+        <div id="netList"><div class="emptyList">等待读取器件…</div></div>
+      </div>
+    </div>
+    <div id="canvasWrap">
+      <canvas id="cv"></canvas>
+      <div id="empty">请点「选择器件」，然后在画布上点击目标 BGA</div>
+    </div>
+  </div>
+  <div id="conflicts"></div>
+<script>
+/* 弹窗只做预览与调参。它不碰 eda 的图元接口，也不引用沙箱里的任何顶层函数：
+ *   - 读：window.parent._EXTAPI_SCRIPT_SPACES_[uuid].eda.__bgaFanout（沙箱状态）
+ *   - 写：同一个对象上的 actions.pick / setParams / setNets / highlight
+ *   - 心跳：每轮轮询写一次 eda.__bgaFanoutAlive = Date.now()
+ */
+(function () {
+  'use strict';
+
+  var UUID = '7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b';
+  var POLL_MS = 250;
+  var EMPTY_TEXT = '请点「选择器件」，然后在画布上点击目标 BGA';
+  var CLASS_ORDER = ['signal', 'power', 'ground', 'none'];
+  var CLASS_LABEL = { signal: '信号', power: '电源', ground: '地', none: '无网络' };
+  var ERROR_TEXT = {
+    'too-few-pads': '该器件焊盘太少，不是可扇出的 BGA 方阵（v1 至少 40 球）',
+    'no-grid': '焊盘不在规则网格上，识别不出方阵',
+    'not-square': '焊盘阵列的 X/Y 间距不相等，v1 只支持等间距方阵',
+    'no-array': '还没有识别到规则方阵'
+  };
+
+  var el = {};
+  ['sDev', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'hlBtn',
+   'pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip',
+   'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone'
+  ].forEach(function (id) { el[id] = document.getElementById(id); });
+
+  function space() {
+    try {
+      var sp = window.parent && window.parent._EXTAPI_SCRIPT_SPACES_;
+      return sp ? sp[UUID] : null;
+    } catch (e) {
+      return null; // 宿主还没注入空间：本轮什么都不做，下个 tick 再试
+    }
+  }
+
+  // 心跳写在这里：只要弹窗还在轮询，沙箱就能看到 __bgaFanoutAlive 是新的。
+  function state() {
+    var s = space();
+    if (!s || !s.eda) { return null; }
+    try { s.eda.__bgaFanoutAlive = Date.now(); } catch (e) { return null; }
+    return s.eda.__bgaFanout || null;
+  }
+
+  // 唯一允许的写入通道：只认 st.actions 上已安装的函数；沙箱顶层函数拿不到也不该拿。
+  function call(name, arg) {
+    var st = state();
+    if (!st || !st.actions || typeof st.actions[name] !== 'function') { return false; }
+    try {
+      st.actions[name](arg);
+      return true;
+    } catch (e) {
+      if (window.console && console.error) { console.error('[bga-fanout] actions.' + name + ' 调用失败', e); }
+      return false;
+    }
+  }
+
+  function hasApply(st) {
+    return !!(st && st.actions && typeof st.actions.apply === 'function');
+  }
+
+  function esc(s) {
+    return String(s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function netOf(pad) {
+    return (pad.net === undefined || pad.net === null) ? '' : String(pad.net);
+  }
+
+  /* ---------------- 网络清单 ---------------- */
+
+  function groupNets(st) {
+    var groups = { signal: [], power: [], ground: [], none: [] };
+    var byNet = {};
+    (st.pads || []).forEach(function (p) {
+      var net = netOf(p);
+      if (!Object.prototype.hasOwnProperty.call(byNet, net)) {
+        var cls = (st.netClasses && st.netClasses[net]) ? st.netClasses[net] : 'signal';
+        var g = { net: net, count: 0 };
+        byNet[net] = g;
+        (groups[cls] || groups.signal).push(g);
+      }
+      byNet[net].count++;
+    });
+    return groups;
+  }
+
+  // 勾选态一律读沙箱的 st.allowedNets：iframe 不另存一份，避免"界面已勾但沙箱没勾"。
+  function renderNets(st) {
+    if (!st) { return; }
+    var groups = groupNets(st);
+    var allowed = st.allowedNets || {};
+    var q = (el.netSearch.value || '').toLowerCase();
+    var html = '';
+    CLASS_ORDER.forEach(function (cls) {
+      var all = groups[cls];
+      if (!all.length) { return; }
+      var list = all.filter(function (g) { return !q || g.net.toLowerCase().indexOf(q) >= 0; });
+      if (!list.length) { return; }
+      var balls = 0;
+      var picked = 0;
+      all.forEach(function (g) {
+        balls += g.count;
+        if (allowed[g.net] === true) { picked += g.count; }
+      });
+      html += '<div class="grp">' + CLASS_LABEL[cls] + ' · ' + all.length + ' 网 / ' + balls + ' 球' +
+              '<span class="grp-sel">已选 ' + picked + '</span></div>';
+      list.forEach(function (g) {
+        html += '<label class="net"><input type="checkbox" data-net="' + encodeURIComponent(g.net) + '"' +
+                (allowed[g.net] === true ? ' checked' : '') + '>' +
+                '<span class="nm" title="' + esc(g.net || '(未连接)') + '">' + esc(g.net || '(未连接)') + '</span>' +
+                '<span class="ct">' + g.count + '</span></label>';
+      });
+    });
+    el.netList.innerHTML = html || '<div class="emptyList">' + (st.pads && st.pads.length ? '无网络' : '等待读取器件…') + '</div>';
+  }
+
+  function currentNetMap(st) {
+    var next = {};
+    var allowed = (st && st.allowedNets) || {};
+    Object.keys(allowed).forEach(function (n) { next[n] = allowed[n] === true; });
+    return next;
+  }
+
+  el.netList.addEventListener('change', function (ev) {
+    var target = ev.target;
+    if (!target || !target.getAttribute) { return; }
+    var raw = target.getAttribute('data-net');
+    if (raw === null) { return; }
+    var st = state();
+    if (!st) { return; }
+    var next = currentNetMap(st);
+    next[decodeURIComponent(raw)] = !!target.checked;
+    call('setNets', next);
+    render();
+  });
+
+  el.netSearch.addEventListener('input', function () { renderNets(state()); });
+
+  el.netAll.addEventListener('click', function () {
+    var st = state();
+    if (!st) { return; }
+    var next = {};
+    (st.pads || []).forEach(function (p) { next[netOf(p)] = true; });
+    call('setNets', next);
+    render();
+  });
+
+  el.netNone.addEventListener('click', function () {
+    if (!state()) { return; }
+    call('setNets', {}); // 空清单 = 一个都不扇，不是"回到默认"
+    render();
+  });
+
+  /* ---------------- 参数表单 ---------------- */
+
+  function pushParams() {
+    call('setParams', {
+      viaDrill: parseFloat(el.pDrill.value),
+      viaDiameter: parseFloat(el.pVia.value),
+      trackWidth: parseFloat(el.pWidth.value),
+      clearance: parseFloat(el.pClear.value),
+      direction: el.pDir.value,
+      skipPower: el.pSkipPower.checked,
+      skipNC: el.pSkipNC.checked,
+      allowSkipConflict: el.pAllowSkip.checked
+    });
+    render();
+  }
+
+  ['pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip'].forEach(function (id) {
+    el[id].addEventListener('change', pushParams);
+  });
+
+  el.pickBtn.addEventListener('click', function () { call('pick'); });
+  el.hlBtn.addEventListener('click', function () {
+    call('highlight');
+    render();
+  });
+  el.applyBtn.addEventListener('click', function () {
+    call('apply'); // Task 7 才会安装 actions.apply；没装则是空操作
+    render();
+  });
+
+  /* ---------------- 预览画布 ---------------- */
+
+  function draw(st) {
+    var cv = el.cv;
+    var rect = cv.parentElement.getBoundingClientRect();
+    var w = Math.max(1, Math.floor(rect.width));
+    var h = Math.max(1, Math.floor(rect.height));
+    var dpr = window.devicePixelRatio || 1;
+    var pw = Math.round(w * dpr);
+    var ph = Math.round(h * dpr);
+    if (cv.width !== pw || cv.height !== ph) { cv.width = pw; cv.height = ph; }
+    var ctx = cv.getContext('2d');
+    if (ctx.setTransform) { ctx.setTransform(dpr, 0, 0, dpr, 0, 0); }
+    ctx.clearRect(0, 0, w, h);
+    if (!st || !st.pads || !st.pads.length) { return; }
+
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    st.pads.forEach(function (p) {
+      if (p.x < minX) { minX = p.x; }
+      if (p.x > maxX) { maxX = p.x; }
+      if (p.y < minY) { minY = p.y; }
+      if (p.y > maxY) { maxY = p.y; }
+    });
+    var margin = 26;
+    var spanX = Math.max(maxX - minX, 1e-6);
+    var spanY = Math.max(maxY - minY, 1e-6);
+    var s = Math.min((w - margin * 2) / spanX, (h - margin * 2) / spanY);
+    if (!isFinite(s) || s <= 0) { return; }
+    var ox = (w - spanX * s) / 2;
+    var oy = (h - spanY * s) / 2;
+
+    function tx(x) { return ox + (x - minX) * s; }
+    function ty(y) { return h - (oy + (y - minY) * s); }
+
+    var badge = Math.max(1.1, (st.pads[0].r || 0.195) * s);
+
+    st.pads.forEach(function (p) {
+      ctx.beginPath();
+      ctx.arc(tx(p.x), ty(p.y), badge, 0, Math.PI * 2);
+      ctx.fillStyle = '#4b5563';
+      ctx.fill();
+    });
+
+    var plan = st.plan;
+    if (!plan) { return; }
+
+    plan.items.forEach(function (it) {
+      if (!it || !it.trace || !it.via) { return; }
+      ctx.beginPath();
+      ctx.moveTo(tx(it.trace.x1), ty(it.trace.y1));
+      ctx.lineTo(tx(it.trace.x2), ty(it.trace.y2));
+      ctx.strokeStyle = '#60a5fa';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(tx(it.via.x), ty(it.via.y), Math.max(1.4, (it.via.r || 0.2) * s), 0, Math.PI * 2);
+      ctx.strokeStyle = '#93c5fd';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    });
+
+    // 冲突球描红：和下方冲突列表对得上号
+    var bad = {};
+    (plan.conflicts || []).forEach(function (c) { bad[String(c.number)] = true; });
+    if (Object.keys(bad).length) {
+      st.pads.forEach(function (p) {
+        if (!bad[String(p.number)]) { return; }
+        ctx.beginPath();
+        ctx.arc(tx(p.x), ty(p.y), badge + 2, 0, Math.PI * 2);
+        ctx.strokeStyle = '#f87171';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      });
+    }
+  }
+
+  /* ---------------- 统计条 / 冲突列表 / 主渲染 ---------------- */
+
+  function renderConflicts(st, plan) {
+    el.conflicts.innerHTML = '';
+    function line(text, cls) {
+      var d = document.createElement('div');
+      d.className = cls || '';
+      d.textContent = text;
+      el.conflicts.appendChild(d);
+      return d;
+    }
+    if (st.error) {
+      line(ERROR_TEXT[st.error] || ('无法生成扇出计划：' + st.error), 'warn');
+    }
+    if (!plan) {
+      if (st.component && !st.error) { line('请检查网络选择', 'hint'); }
+      return;
+    }
+    if (!plan.items.length) {
+      line('当前没有勾选任何网络，或全部被跳过', 'hint');
+      return;
+    }
+    if (!plan.conflicts.length) {
+      line('未发现间距冲突', 'hint');
+      return;
+    }
+    plan.conflicts.slice(0, 40).forEach(function (c) {
+      line('球 ' + c.number + ' · ' + c.kind + ' · 实测 ' + Number(c.gap).toFixed(3) +
+           ' / 要求 ' + Number(c.required).toFixed(3) + ' mm' +
+           (c.detail ? ' · ' + c.detail : ''));
+    });
+    if (plan.conflicts.length > 40) {
+      line('…另有 ' + (plan.conflicts.length - 40) + ' 条冲突', 'hint');
+    }
+  }
+
+  var lastRev = -1;
+  var lastW = -1;
+  var lastH = -1;
+
+  function render() {
+    var st = state(); // 心跳就在这里
+    if (!st) {
+      el.empty.style.display = 'flex';
+      el.empty.textContent = '正在连接设计编辑器…';
+      return;
+    }
+
+    var rect = el.cv.parentElement.getBoundingClientRect();
+    var resized = Math.abs(rect.width - lastW) > 1 || Math.abs(rect.height - lastH) > 1;
+    if (st.revision === lastRev && !resized) { return; }
+    lastRev = st.revision;
+    lastW = rect.width;
+    lastH = rect.height;
+
+    var comp = st.component || null;
+    var params = st.params || {};
+    var plan = st.plan || null;
+    var skipped = (plan && plan.skipped) ? plan.skipped : {};
+
+    el.sDev.textContent = comp ? (comp.designator || comp.primitiveId || '—') : '—';
+    el.empty.style.display = comp ? 'none' : 'flex';
+    el.empty.textContent = EMPTY_TEXT;
+
+    el.pDrill.value = params.viaDrill;
+    el.pVia.value = params.viaDiameter;
+    el.pWidth.value = params.trackWidth;
+    el.pClear.value = params.clearance;
+    el.pDir.value = params.direction || 'ne';
+    el.pSkipPower.checked = params.skipPower !== false;
+    el.pSkipNC.checked = params.skipNC !== false;
+    el.pAllowSkip.checked = !!params.allowSkipConflict;
+
+    el.sSig.textContent = plan ? plan.items.length : 0;
+    el.sPwr.textContent = (skipped.power || 0) + (skipped.none || 0);
+    el.sVia.textContent = plan ? plan.items.length : 0;
+    el.sCon.textContent = plan && plan.conflicts ? plan.conflicts.length : 0;
+
+    var blockedByConflict = !!(plan && plan.conflicts && plan.conflicts.length && !params.allowSkipConflict);
+    el.applyBtn.disabled = !plan || !plan.items.length || blockedByConflict || !hasApply(st);
+    el.applyBtn.title = !hasApply(st) ? '应用（写入图元）将在确认步骤中接入'
+      : (blockedByConflict ? '存在间距冲突，需先勾选"允许跳过冲突球"' : '把预览的孔与线写入 PCB');
+    el.hlBtn.disabled = !plan || !plan.items.length;
+
+    renderConflicts(st, plan);
+    renderNets(st);
+    draw(st);
+  }
+
+  window.addEventListener('resize', function () {
+    lastW = -1;
+    lastH = -1;
+    render();
+  });
+
+  render();
+  setInterval(render, POLL_MS);
+})();
+</script>
+</body>
+</html>
