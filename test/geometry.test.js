@@ -74,4 +74,29 @@ test('焊盘太少必须拒绝', () => {
   assert.strictEqual(r.reason, 'too-few-pads');
 });
 
+console.log('\ngeoClassifyNet');
+
+test('地网络', () => {
+  ['GND', 'AGND', 'DGND', 'PGND', 'VSS', 'VSSA', '0V'].forEach((n) => {
+    assert.strictEqual(g.geoClassifyNet(n), 'ground', n);
+  });
+});
+
+test('电源网络', () => {
+  ['VCC', 'VDD', 'VDDIO', 'VBAT', 'VIN', '+3V3', '1V2', 'VCC_1V2', 'VDD3'].forEach((n) => {
+    assert.strictEqual(g.geoClassifyNet(n), 'power', n);
+  });
+});
+
+test('信号网络', () => {
+  ['PCIE_TX0P', 'DDR_DQ0', 'CLK_100M', 'SDA'].forEach((n) => {
+    assert.strictEqual(g.geoClassifyNet(n), 'signal', n);
+  });
+});
+
+test('空网络', () => {
+  assert.strictEqual(g.geoClassifyNet(''), 'none');
+  assert.strictEqual(g.geoClassifyNet(null), 'none');
+});
+
 console.log('\n' + passed + ' passed');
