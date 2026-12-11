@@ -29,6 +29,12 @@ function tick() {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+// 一条链上可能有多层 then，用多次 tick 等它彻底落定，避免测试读到中间态。
+async function settle(n) {
+  const rounds = n || 6;
+  for (let i = 0; i < rounds; i++) { await tick(); }
+}
+
 function makePins() {
   const pins = [];
   for (let r = 0; r < 33; r++) {
@@ -48,6 +54,8 @@ function makePins() {
 // cfg.frame: 'show'（默认，showIFrame 命中）| 'open'（show 未命中，走 openIFrame）
 //            | 'show-reject' | 'open-reject' | 'show-throw' | 'none'（sys_IFrame 缺失）
 // cfg.pins / cfg.component=null / cfg.prims（选中图元）
+// cfg.hideReturn：让 hideIFrame 直接返回裸值（不复现平台"返回裸 boolean"的形状）
+// cfg.pinsReject：让 getAllPinsByPrimitiveId 拒绝，模拟读焊盘失败
 function newEda(cfg) {
   cfg = cfg || {};
   const calls = { toasts: [], iframe: [], added: [], removed: [], clearSelected: 0 };
@@ -88,6 +96,7 @@ function newEda(cfg) {
       },
       getAllPinsByPrimitiveId: function (id) {
         calls.pinsFor = id;
+        if (cfg.pinsReject) { return Promise.reject(new Error('pins read failed')); }
         return Promise.resolve(cfg.pins === undefined ? makePins() : cfg.pins);
       }
     }
@@ -103,11 +112,15 @@ function newEda(cfg) {
       },
       openIFrame: function (html, w, h, id, opts) {
         calls.iframe.push(['open', html, w, h, id, opts]);
-        if (frame === 'open-reject') { return Promise.reject(new Error('open failed')); }
+        // show 失败后会回落到 open；show-reject 用例要覆盖"两条路都失败"，所以这里一起拒。
+        if (frame === 'open-reject' || frame === 'show-reject') {
+          return Promise.reject(new Error('open failed'));
+        }
         return Promise.resolve(true);
       },
       hideIFrame: function (id) {
         calls.iframe.push(['hide', id]);
+        if (Object.prototype.hasOwnProperty.call(cfg, 'hideReturn')) { return cfg.hideReturn; }
         return Promise.resolve(true);
       }
     };
@@ -245,7 +258,8 @@ async function main() {
     assert.strictEqual(st.phase, 'loaded');
     assert.strictEqual(st.component.primitiveId, 'comp_1');
     assert.strictEqual(st.component.designator, 'U1');
-    assert.strictEqual(st.component.x, 5000);
+    assert.strictEqual(st.component.xMil, 5000);
+    assert.strictEqual(st.component.yMil, 6000);
     assert.strictEqual(fake.calls.pinsFor, 'comp_1');
 
     // 957 个焊盘，全部从 mil 转成 mm
@@ -278,36 +292,42 @@ async function main() {
     assert.strictEqual(fake.calls.toasts.filter(function (t) { return t.type === 'error'; }).length, 0);
   });
 
-  await test('读板失败（无焊盘）：catch 收口为 error toast，不产生未处理拒绝', async function () {
+  await test('读板失败（无焊盘）：取消拾取 + 重开窗口，error toast 只报一次', async function () {
     const { ctx, fake } = load({
       frame: 'show',
       pins: [],
       prims: [{ primitiveType: 'Component', primitiveId: 'comp_1' }]
     });
     ctx.bgaRequestPick();
-    await tick();
+    await settle();
     await fake.firePick();
-    await tick();
+    await settle();
     const errs = fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
     assert.strictEqual(errs.length, 1);
     assert.ok(errs[0].msg.indexOf('该器件读不到焊盘') >= 0, errs[0].msg);
-    assert.strictEqual(fake.eda.__bgaFanout.phase, 'picking');
+    // 不允许停在 picking：拿不到焊盘就必须收起拾取态，并把用户送回弹窗。
+    assert.notStrictEqual(fake.eda.__bgaFanout.phase, 'picking');
+    assert.strictEqual(fake.eda.__bgaFanout.phase, 'loaded');
+    assert.ok(fake.calls.iframe.some(function (c) { return c[0] === 'show'; }), '窗口未重开');
     assert.strictEqual(fake.eda.__bgaFanout.array, null);
   });
 
-  await test('选中的不是器件：warn 提示并重新进入拾取', async function () {
+  await test('选中的不是器件：取消拾取 + 重开窗口，warn 提示且不再重复注册监听', async function () {
     const { ctx, fake } = load({ frame: 'show', prims: [{ primitiveType: 'PAD' }] });
     ctx.bgaRequestPick();
-    await tick();
+    await settle();
     await fake.firePick();
-    await tick();
+    await settle();
     const warns = fake.calls.toasts.filter(function (t) { return t.type === 'warn'; });
     assert.strictEqual(warns.length, 1);
     assert.ok(warns[0].msg.indexOf('请点在器件本体上') === 0, warns[0].msg);
-    assert.strictEqual(fake.eda.__bgaFanout.phase, 'picking');
-    // 重新注册监听（removeEventListener 后 isEventListenerAlreadyExist 为 false）
-    assert.deepStrictEqual(fake.calls.removed, ['bgaPick']);
-    assert.strictEqual(fake.calls.added.length, 2);
+    assert.notStrictEqual(fake.eda.__bgaFanout.phase, 'picking');
+    assert.strictEqual(fake.eda.__bgaFanout.phase, 'idle');
+    assert.ok(fake.calls.iframe.some(function (c) { return c[0] === 'show'; }), '窗口未重开');
+    // 取消拾取会摘掉监听；这里不能再把一次性监听留在画布上
+    assert.ok(fake.calls.removed.indexOf('bgaPick') >= 0);
+    assert.strictEqual(fake.calls.added.length, 1);
+    assert.strictEqual(fake.listeners.bgaPick, undefined);
   });
 
   await test('bgaPickComponent：带 componentId 的焊盘图元回退到器件 id', function () {
@@ -321,6 +341,108 @@ async function main() {
     assert.strictEqual(ctx.bgaPickComponent([comp, viaPad]).primitiveId, 'comp_8');
     assert.strictEqual(ctx.bgaPickComponent([viaPad, comp]).primitiveId, 'comp_9');
   });
+
+  await test('hideIFrame 返回裸 true（非 promise）：bgaRequestPick 不抛，监听照常注册', async function () {
+    const { ctx, fake } = load({ frame: 'show', hideReturn: true });
+    assert.doesNotThrow(function () { ctx.bgaRequestPick(); });
+    await settle();
+    assert.strictEqual(fake.calls.added.length, 1);
+    assert.strictEqual(fake.calls.added[0].name, 'bgaPick');
+    assert.strictEqual(fake.listeners.bgaPick, ctx.bgaOnCanvasPick);
+    assert.strictEqual(fake.eda.__bgaFanout.phase, 'picking');
+  });
+
+  await test('eda.sys_IFrame 整体缺失：bgaRequestPick 也不抛（hide 归一化为 false）', async function () {
+    const { ctx, fake } = load({ frame: 'none' });
+    assert.doesNotThrow(function () { ctx.bgaRequestPick(); });
+    await settle();
+    assert.strictEqual(fake.calls.added.length, 1);
+    assert.strictEqual(fake.listeners.bgaPick, ctx.bgaOnCanvasPick);
+    assert.strictEqual(fake.eda.__bgaFanout.phase, 'picking');
+  });
+
+  await test('拾取时读焊盘拒绝：退出 picking、重开窗口、只报一次 error', async function () {
+    const { ctx, fake } = load({
+      frame: 'show',
+      pinsReject: true,
+      prims: [{ primitiveType: 'Component', primitiveId: 'comp_1' }]
+    });
+    ctx.bgaRequestPick();
+    await settle();
+    await fake.firePick();
+    await settle();
+
+    const st = fake.eda.__bgaFanout;
+    assert.notStrictEqual(st.phase, 'picking', '读失败后仍停在 picking，会留下无监听的悬空态');
+    assert.strictEqual(st.phase, 'loaded');
+    assert.ok(typeof st.error === 'string' && st.error.length > 0, 'st.error 未记录原因');
+    assert.ok(st.error.indexOf('pins read failed') >= 0, st.error);
+
+    const errs = fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(errs.length, 1);
+    assert.ok(errs[0].msg.indexOf('读取选中器件失败') === 0, errs[0].msg);
+
+    // 重开窗口：先 hide（进入拾取时），失败后重新 show
+    assert.ok(fake.calls.iframe.some(function (c) { return c[0] === 'show'; }), '窗口未重开');
+    assert.strictEqual(fake.listeners.bgaPick, undefined, '一次性监听不应残留');
+  });
+
+  await test('openFanoutDialog() 先清掉上一次遗留的 pick 监听', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    ctx.bgaRequestPick();
+    await settle();
+    assert.strictEqual(fake.listeners.bgaPick, ctx.bgaOnCanvasPick);
+
+    const removedBefore = fake.calls.removed.length;
+    ctx.openFanoutDialog();
+    await settle();
+
+    const removedAfter = fake.calls.removed.slice(removedBefore);
+    assert.ok(removedAfter.indexOf('bgaPick') >= 0, '开窗时未撤销遗留监听');
+    assert.strictEqual(fake.listeners.bgaPick, undefined, '遗留监听仍在，下一次普通选中会误触发拾取');
+    assert.ok(fake.calls.iframe.some(function (c) { return c[0] === 'show'; }), '窗口未打开');
+  });
+
+  await test('焊盘 pad 数组形态 [ELLIPSE, dia, dia]：半径 > 0 且保留 width/height 字段', async function () {
+    const { ctx, fake } = load({
+      frame: 'show',
+      pins: [{
+        padNumber: 'A1',
+        x: 1000,
+        y: 2000,
+        net: 'GND',
+        pad: ['ELLIPSE', PAD_MIL, PAD_MIL]
+      }]
+    });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const pad = fake.eda.__bgaFanout.pads[0];
+    assert.ok(pad.r > 0, 'r 仍为 0，矩形/数组焊盘的间距校验会被静默跳过');
+    assert.ok(Math.abs(pad.r - (PAD_MIL * MIL2MM) / 2) < 1e-12, 'r=' + pad.r);
+    assert.strictEqual(typeof pad.width, 'number');
+    assert.strictEqual(typeof pad.height, 'number');
+    assert.strictEqual(pad.number, 'A1');
+    assert.strictEqual(pad.net, 'GND');
+  });
+
+  await test('矩形焊盘无 diameter：r 回退到 mm(width)/2，width/height 进 mm', async function () {
+    const { ctx, fake } = load({
+      frame: 'show',
+      pins: [{
+        padNumber: 'B2',
+        x: 500,
+        y: 600,
+        net: 'SIG',
+        width: 31.496,
+        height: 15.748
+      }]
+    });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const pad = fake.eda.__bgaFanout.pads[0];
+    assert.ok(Math.abs(pad.r - (31.496 * MIL2MM) / 2) < 1e-12, 'r=' + pad.r);
+    assert.ok(Math.abs(pad.width - 31.496 * MIL2MM) < 1e-12, 'width=' + pad.width);
+    assert.ok(Math.abs(pad.height - 15.748 * MIL2MM) < 1e-12, 'height=' + pad.height);
+  });
+
 
   await test('可重入：整个文件连续执行两次不抛，顶层仍无副作用', async function () {
     const { ctx, fake } = load({ frame: 'show' });
