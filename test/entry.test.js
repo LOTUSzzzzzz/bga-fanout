@@ -56,6 +56,10 @@ function makePins() {
 // cfg.pins / cfg.component=null / cfg.prims（选中图元）
 // cfg.hideReturn：让 hideIFrame 直接返回裸值（不复现平台"返回裸 boolean"的形状）
 // cfg.pinsReject：让 getAllPinsByPrimitiveId 拒绝，模拟读焊盘失败
+// cfg.byId：按 primitiveId 定制单个器件，用来复现"先成功拾取 A、再失败拾取 B"：
+//   { comp_A: { designator:'U1', xMil, yMil, rotation, pins:[...] | pinsReject:true | component:null } }
+//   未命中的 id 仍走下面的默认桩。
+// cfg.selectThrows：让 getAllSelectedPrimitives 同步抛，模拟平台读选中集时抛异常
 function newEda(cfg) {
   cfg = cfg || {};
   const calls = { toasts: [], iframe: [], added: [], removed: [], clearSelected: 0 };
@@ -82,10 +86,23 @@ function newEda(cfg) {
     },
     pcb_SelectControl: {
       clearSelected: function () { calls.clearSelected++; },
-      getAllSelectedPrimitives: function () { return Promise.resolve(cfg.prims || []); }
+      getAllSelectedPrimitives: function () {
+        if (cfg.selectThrows) { throw new Error('select read failed'); }
+        return Promise.resolve(cfg.prims || []);
+      }
     },
     pcb_PrimitiveComponent: {
       get: function (id) {
+        const spec = (cfg.byId && cfg.byId[id]) || null;
+        if (spec) {
+          if (spec.component === null) { return Promise.resolve(null); }
+          return Promise.resolve({
+            getState_Designator: function () { return spec.designator || ''; },
+            getState_X: function () { return spec.xMil; },
+            getState_Y: function () { return spec.yMil; },
+            getState_Rotation: function () { return spec.rotation; }
+          });
+        }
         if (cfg.component === null) { return Promise.resolve(null); }
         return Promise.resolve({
           getState_Designator: function () { return 'U1'; },
@@ -96,6 +113,11 @@ function newEda(cfg) {
       },
       getAllPinsByPrimitiveId: function (id) {
         calls.pinsFor = id;
+        const spec = (cfg.byId && cfg.byId[id]) || null;
+        if (spec) {
+          if (spec.pinsReject) { return Promise.reject(new Error('pins read failed')); }
+          if (spec.pins !== undefined) { return Promise.resolve(spec.pins); }
+        }
         if (cfg.pinsReject) { return Promise.reject(new Error('pins read failed')); }
         return Promise.resolve(cfg.pins === undefined ? makePins() : cfg.pins);
       }
@@ -306,8 +328,11 @@ async function main() {
     assert.strictEqual(errs.length, 1);
     assert.ok(errs[0].msg.indexOf('该器件读不到焊盘') >= 0, errs[0].msg);
     // 不允许停在 picking：拿不到焊盘就必须收起拾取态，并把用户送回弹窗。
+    // 原子提交后本次拾取没有写进 st.component，取消拾取只能回到 'idle'
+    // （旧实现先把 component 写上，才会谎报 'loaded' 配空焊盘）。
     assert.notStrictEqual(fake.eda.__bgaFanout.phase, 'picking');
-    assert.strictEqual(fake.eda.__bgaFanout.phase, 'loaded');
+    assert.strictEqual(fake.eda.__bgaFanout.phase, 'idle');
+    assert.strictEqual(fake.eda.__bgaFanout.component, null);
     assert.ok(fake.calls.iframe.some(function (c) { return c[0] === 'show'; }), '窗口未重开');
     assert.strictEqual(fake.eda.__bgaFanout.array, null);
   });
@@ -374,7 +399,9 @@ async function main() {
 
     const st = fake.eda.__bgaFanout;
     assert.notStrictEqual(st.phase, 'picking', '读失败后仍停在 picking，会留下无监听的悬空态');
-    assert.strictEqual(st.phase, 'loaded');
+    // 原子提交：本次拾取没有任何字段落地，所以是 'idle' 而不是谎报 'loaded'
+    assert.strictEqual(st.phase, 'idle');
+    assert.strictEqual(st.component, null);
     assert.ok(typeof st.error === 'string' && st.error.length > 0, 'st.error 未记录原因');
     assert.ok(st.error.indexOf('pins read failed') >= 0, st.error);
 
@@ -443,6 +470,96 @@ async function main() {
     assert.ok(Math.abs(pad.height - 15.748 * MIL2MM) < 1e-12, 'height=' + pad.height);
   });
 
+
+  // 回归（Task 5 fix2）：先成功拾取 A，再拾取 B 时读焊盘失败。
+  // 旧实现先写 st.component，失败时 bgaPickFailed -> bgaCancelPick 见到 component
+  // 就把 phase 落成 'loaded'，于是 U2 的名字配上 U1 的 pads / array 且界面显示"已加载"。
+  await test('重拾失败不得污染上一次成功的器件状态（component/pads/array 必须同源）', async function () {
+    const padsA = [];
+    for (let r = 0; r < 7; r++) {
+      for (let c = 0; c < 7; c++) {
+        padsA.push({
+          padNumber: 'A' + (r * 7 + c),
+          x: 3000 + c * PITCH_MIL,
+          y: 4000 + r * PITCH_MIL,
+          diameter: PAD_MIL,
+          net: 'SIG_A'
+        });
+      }
+    }
+    const cfg = {
+      frame: 'show',
+      prims: [{ primitiveType: 'Component', primitiveId: 'comp_A' }],
+      byId: {
+        comp_A: { designator: 'U1', xMil: 5000, yMil: 6000, rotation: 0, pins: padsA },
+        comp_B: { designator: 'U2', xMil: 7000, yMil: 8000, rotation: 90, pinsReject: true }
+      }
+    };
+    const { ctx, fake } = load(cfg);
+
+    ctx.bgaRequestPick();
+    await settle();
+    await fake.firePick();
+    await settle();
+
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.phase, 'loaded');
+    assert.strictEqual(st.component.designator, 'U1');
+    assert.strictEqual(st.pads.length, 49);
+    assert.strictEqual(st.array.ok, true);
+    const arrayBefore = JSON.stringify(st.array);
+
+    // 第二次拾取：器件本身读得到（U2），焊盘读失败
+    cfg.prims = [{ primitiveType: 'Component', primitiveId: 'comp_B' }];
+    ctx.bgaRequestPick();
+    await settle();
+    await fake.firePick();
+    await settle();
+
+    assert.strictEqual(fake.calls.pinsFor, 'comp_B', '第二次拾取没有真的去读 B 的焊盘');
+    // 三字段同源：名字还是 A 的，焊盘/阵列也必须还是 A 的（否则 Task 7 会写错板）
+    assert.strictEqual(st.component.designator, 'U1', '失败的重拾换了 designator，却留着 A 的 pads');
+    assert.strictEqual(st.component.primitiveId, 'comp_A');
+    assert.strictEqual(st.component.xMil, 5000);
+    assert.strictEqual(st.pads.length, 49);
+    assert.strictEqual(st.pads[0].number, 'A0');
+    assert.ok(st.pads.every(function (p) { return /^A\d+$/.test(p.number); }), '焊盘已不是 A 的');
+    assert.strictEqual(JSON.stringify(st.array), arrayBefore, 'array 与 pads 不再同源');
+    // 失败仍要收口：不停在 picking，原因落一条 error
+    assert.notStrictEqual(st.phase, 'picking');
+    assert.strictEqual(st.phase, 'loaded');
+    assert.ok(typeof st.error === 'string' && st.error.indexOf('pins read failed') >= 0, st.error);
+    const errs = fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(errs.length, 1, JSON.stringify(errs));
+  });
+
+  // 回归（Task 5 fix2）：平台在 getAllSelectedPrimitives 上同步抛时，监听已摘、
+  // 旧实现让异常直接冒进事件分发器，且 phase 永远停在 'picking'。
+  await test('getAllSelectedPrimitives 同步抛：不冒到事件分发器，不停在 picking，只报一条 error', async function () {
+    const { ctx, fake } = load({
+      frame: 'show',
+      selectThrows: true,
+      prims: [{ primitiveType: 'Component', primitiveId: 'comp_1' }]
+    });
+    ctx.bgaRequestPick();
+    await settle();
+    assert.strictEqual(fake.eda.__bgaFanout.phase, 'picking');
+    assert.strictEqual(fake.listeners.bgaPick, ctx.bgaOnCanvasPick);
+
+    assert.doesNotThrow(function () { fake.firePick(); }, '同步抛冒进了平台的事件分发器');
+    await settle();
+
+    const st = fake.eda.__bgaFanout;
+    assert.notStrictEqual(st.phase, 'picking', '监听已摘但 phase 仍是 picking，悬空态');
+    assert.strictEqual(st.phase, 'idle');
+    const errs = fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(errs.length, 1, JSON.stringify(errs));
+    assert.ok(errs[0].msg.indexOf('读取选中对象失败') === 0, errs[0].msg);
+    assert.ok(errs[0].msg.indexOf('select read failed') >= 0, errs[0].msg);
+    assert.ok(typeof st.error === 'string' && st.error.indexOf('select read failed') >= 0, st.error);
+    assert.ok(fake.calls.iframe.some(function (c) { return c[0] === 'show'; }), '窗口未重开');
+    assert.strictEqual(fake.listeners.bgaPick, undefined);
+  });
 
   await test('可重入：整个文件连续执行两次不抛，顶层仍无副作用', async function () {
     const { ctx, fake } = load({ frame: 'show' });

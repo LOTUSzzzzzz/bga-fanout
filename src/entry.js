@@ -173,7 +173,11 @@ function bgaPickFailed(st, msg, type) {
 function bgaOnCanvasPick() {
   var st = bgaState();
   try { eda.pcb_Event.removeEventListener('bgaPick'); } catch (e) { /* 忽略 */ }
-  eda.pcb_SelectControl.getAllSelectedPrimitives().then(function (prims) {
+  // 平台可能在这里同步抛（监听已摘了）：必须归一化成 rejection，否则异常会冒进
+  // 事件分发器，而 phase 永远停在 'picking'。
+  bgaAsPromise(function () {
+    return eda.pcb_SelectControl.getAllSelectedPrimitives();
+  }).then(function (prims) {
     var comp = bgaPickComponent(prims || []);
     if (!comp) {
       bgaPickFailed(st, '请点在器件本体上（当前选中的不是器件）', 'warn');
@@ -185,6 +189,10 @@ function bgaOnCanvasPick() {
       bgaBump();
       return bgaShowFrame().catch(function () { /* 忽略：板数据已读到，窗口打不开不改变结论 */ });
     });
+  }, function (e) {
+    // 第二参数只盖住"读选中集"这一步：消息才能和"读器件/焊盘"失败区分开，
+    // 用户看到"读取选中对象失败"知道该重选，看到"读取选中器件失败"知道是板数据读不出。
+    bgaPickFailed(st, '读取选中对象失败：' + (e && e.message ? e.message : e), 'error');
   }).catch(function (e) {
     bgaPickFailed(st, '读取选中器件失败：' + (e && e.message ? e.message : e), 'error');
   });
@@ -200,11 +208,16 @@ function bgaPickComponent(prims) {
   return null;
 }
 
+// 读器件 -> 读焊盘 -> 识别阵列，三步全部成功后才一次性写 st。
+// 任何一步失败都必须保持旧状态原封不动：半提交会让新器件名字配上上一颗的
+// pads / array，Task 6 再据此重算、Task 7 就会把上一颗的几何写到新名字下。
 function bgaLoadComponent(comp) {
   var st = bgaState();
-  return eda.pcb_PrimitiveComponent.get(comp.primitiveId).then(function (full) {
+  return bgaAsPromise(function () {
+    return eda.pcb_PrimitiveComponent.get(comp.primitiveId);
+  }).then(function (full) {
     if (!full) { throw new Error('器件不存在'); }
-    st.component = {
+    var component = {
       primitiveId: comp.primitiveId,
       designator: full.getState_Designator ? full.getState_Designator() : (full.designator || ''),
       // 单元后缀写进字段名：EDA 给的是 mil，别让下游误当 mm。
@@ -212,36 +225,41 @@ function bgaLoadComponent(comp) {
       yMil: full.getState_Y ? full.getState_Y() : full.y,
       rotation: full.getState_Rotation ? full.getState_Rotation() : full.rotation
     };
-    return eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(comp.primitiveId);
-  }).then(function (pins) {
-    if (!pins || !pins.length) { throw new Error('该器件读不到焊盘'); }
-    var mm = function (v) { return eda.sys_Unit.milToMm(v); };
-    var pads = pins.map(function (pin) {
-      var w = pin.width || pin.padWidth || 0;
-      var h = pin.height || pin.padHeight || 0;
-      var dia = pin.diameter || pin.padSize || pin.size || 0;
-      // 实测 pcb_PrimitivePad.getAll 会返回 pad: ["ELLIPSE", 9.4, 9.4]（mil）。
-      if (!dia && Object.prototype.toString.call(pin.pad) === '[object Array]' && pin.pad.length >= 3) {
-        dia = pin.pad[1];
-      }
-      var num = (pin.padNumber !== undefined) ? pin.padNumber
-              : (pin.number !== undefined ? pin.number : (pin.pinNumber !== undefined ? pin.pinNumber : ''));
-      return {
-        number: String(num),
-        x: mm(pin.x),
-        y: mm(pin.y),
-        net: (pin.net !== undefined && pin.net !== null) ? String(pin.net)
-           : ((pin.netName !== undefined && pin.netName !== null) ? String(pin.netName) : ''),
-        // 宽高必须原样投影：geoRadiusOf 的 width/2、height/2 回退否则永远打不到，
-        // 矩形无 diameter 的焊盘会静默 r:0，从而跳过该盘的间距校验。
-        width: mm(w),
-        height: mm(h),
-        r: mm(dia || w || h) / 2
-      };
+    return bgaAsPromise(function () {
+      return eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(comp.primitiveId);
+    }).then(function (pins) {
+      if (!pins || !pins.length) { throw new Error('该器件读不到焊盘'); }
+      var mm = function (v) { return eda.sys_Unit.milToMm(v); };
+      var pads = pins.map(function (pin) {
+        var w = pin.width || pin.padWidth || 0;
+        var h = pin.height || pin.padHeight || 0;
+        var dia = pin.diameter || pin.padSize || pin.size || 0;
+        // 实测 pcb_PrimitivePad.getAll 会返回 pad: ["ELLIPSE", 9.4, 9.4]（mil）。
+        if (!dia && Object.prototype.toString.call(pin.pad) === '[object Array]' && pin.pad.length >= 3) {
+          dia = pin.pad[1];
+        }
+        var num = (pin.padNumber !== undefined) ? pin.padNumber
+                : (pin.number !== undefined ? pin.number : (pin.pinNumber !== undefined ? pin.pinNumber : ''));
+        return {
+          number: String(num),
+          x: mm(pin.x),
+          y: mm(pin.y),
+          net: (pin.net !== undefined && pin.net !== null) ? String(pin.net)
+             : ((pin.netName !== undefined && pin.netName !== null) ? String(pin.netName) : ''),
+          // 宽高必须原样投影：geoRadiusOf 的 width/2、height/2 回退否则永远打不到，
+          // 矩形无 diameter 的焊盘会静默 r:0，从而跳过该盘的间距校验。
+          width: mm(w),
+          height: mm(h),
+          r: mm(dia || w || h) / 2
+        };
+      });
+      var array = geoDetectArray(pads, { minPads: 40 });
+      // 全部成功后才提交：失败时旧 component/pads/array 保持同源。
+      st.component = component;
+      st.pads = pads;
+      st.array = array;
+      return st;
     });
-    st.pads = pads;
-    st.array = geoDetectArray(pads, { minPads: 40 });
-    return st;
   });
 }
 
