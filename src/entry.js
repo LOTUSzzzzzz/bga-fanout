@@ -1,4 +1,4 @@
-/* BGA 自动扇出 - 沙箱入口（Task 6：参数面板 / 网络清单 / 预览用的 IPC）
+/* BGA 自动扇出 - 沙箱入口（Task 7：把预览出的扇出真正写到 PCB 上）
  * 可重入：每次触发都会重新执行整个文件，顶层只放常量与函数声明，不放副作用。
  * 沙箱禁止 document / window / fetch / eval / Function / localStorage；一切走 eda.*。
  * 弹窗（iframe/fanout.html）只能通过 eda.__bgaFanout 读写状态、经 __bgaFanout.actions
@@ -8,7 +8,7 @@
 var BGA = {
   // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
   // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
-  version: '0.1.2',
+  version: '0.2.0',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
@@ -32,6 +32,17 @@ var BGA_DEFAULTS = {
   skipNC: true,
   allowSkipConflict: false
 };
+
+/* ---------------- 写入图元用的常量（Task 7） ----------------
+ * 过孔/短线要传"层 id"。官方文档给的是数字，但具体哪一层是顶层**没有在真机验证**
+ * （0.2.0 只在真机上验到弹窗、拾取、预览）。真机写入后如果孔没出现在顶层铜箔上，
+ * 只改 BGA_TOP_LAYER 这一处，别去改调用点。
+ */
+var BGA_TOP_LAYER = 1;
+
+// 一批并发写多少条。几百个球一条条 await 会慢到用户以为卡死；一次全发又会压垮
+// 客户端。10 条一批是"够快 + 单条失败还能各自记账"的折中。
+var BGA_WRITE_BATCH = 10;
 
 function bgaState() {
   if (!eda[BGA.stateKey]) {
@@ -721,9 +732,118 @@ function bgaHighlightNets() {
   }
 }
 
+/* ---------------- Task 7：写入图元 ----------------
+ * 计划里的长度全是 mm（geometry 只认 mm），eda 的图元接口吃 mil：
+ * 换算只在 bgaWriteItem 里调一次 eda.sys_Unit.mmToMil，别在别处再乘/除 0.0254。
+ * 契约要点：
+ *  - 有冲突且没勾"允许跳过冲突球" -> 一条都不写（半份扇出比不扇更糟）；
+ *  - 单条失败只记自己那一笔，绝不让异常冒出去，也绝不中断其余；
+ *  - 分批并发（BGA_WRITE_BATCH），不是几百个 await 串行。
+ */
+function bgaLogLine(msg) {
+  // 与 bgaFailToast / bgaLogDiag 同一套路：sys_Log 可能整体缺失，记录本身不许抛。
+  try {
+    if (eda.sys_Log && typeof eda.sys_Log.add === 'function') { eda.sys_Log.add(String(msg)); }
+  } catch (e) { /* 忽略 */ }
+}
+
+// 写一条计划项：先过孔，再短线。返回的 promise 永不 reject（Promise.all 才敢用）。
+// 过孔没写成就跳过短线：没有孔的短线是悬空的，还要多记一次失败，坏处更大。
+function bgaWriteItem(st, it, toMil, acc) {
+  var via;
+  try {
+    via = eda.pcb_PrimitiveVia.create(it.net, toMil(it.via.x), toMil(it.via.y),
+      toMil(st.params.viaDrill), toMil(st.params.viaDiameter));
+  } catch (e) {
+    // 同步抛（接口缺失/参数被拒）与异步 reject 等价：这一项记失败，继续下一项。
+    acc.viaFail++;
+    return Promise.resolve();
+  }
+  return Promise.resolve(via).then(function (v) {
+    // 平台成功时可能 resolve undefined / null，只有明确的 false 才算失败。
+    if (v === false) { acc.viaFail++; return; }
+    acc.viaOk++;
+    var line;
+    try {
+      line = eda.pcb_PrimitiveLine.create(it.net, BGA_TOP_LAYER,
+        toMil(it.trace.x1), toMil(it.trace.y1), toMil(it.trace.x2), toMil(it.trace.y2),
+        toMil(st.params.trackWidth));
+    } catch (e2) {
+      acc.lineFail++;
+      return;
+    }
+    return Promise.resolve(line).then(function (w) {
+      if (w === false) { acc.lineFail++; return; }
+      acc.lineOk++;
+    }, function () {
+      acc.lineFail++;
+    });
+  }, function () {
+    acc.viaFail++;
+  });
+}
+
+// 分批跑：每批 Promise.all，批与批之间串行。单条不 reject，所以一批里坏一条
+// 不会把整批拖成失败。
+function bgaWriteBatch(st, list, toMil, acc) {
+  var at = 0;
+  var run = function () {
+    if (at >= list.length) { return Promise.resolve(); }
+    var batch = list.slice(at, at + BGA_WRITE_BATCH);
+    at += BGA_WRITE_BATCH;
+    return Promise.all(batch.map(function (it) {
+      return bgaWriteItem(st, it, toMil, acc);
+    })).then(run);
+  };
+  return run();
+}
+
+function bgaApply() {
+  var st = bgaState();
+  var plan = st.plan;
+  var items = (plan && plan.items) ? plan.items : [];
+  if (!items.length) {
+    bgaToast('没有可写入的扇出项', 'warn');
+    return Promise.resolve();
+  }
+  var conflicts = (plan.conflicts && plan.conflicts.length) ? plan.conflicts : [];
+  if (conflicts.length && !st.params.allowSkipConflict) {
+    bgaToast('存在冲突，已禁止写入（可勾选「允许跳过冲突球」）', 'error');
+    return Promise.resolve();
+  }
+  // 只跳过"在冲突表里出现过"的球，其余照写；冲突表可能对同一球记多条，这里按球号去重。
+  var bad = {};
+  for (var i = 0; i < conflicts.length; i++) { bad[conflicts[i].number] = true; }
+  var list = [];
+  for (var j = 0; j < items.length; j++) {
+    if (!bad[items[j].number]) { list.push(items[j]); }
+  }
+  if (!list.length) {
+    // 冲突球全被跳过：仍然一条图元都不写，"已生成 0 个过孔"是假成功。
+    bgaToast('冲突球已全部跳过，没有可写入的扇出项', 'warn');
+    return Promise.resolve();
+  }
+
+  var toMil = function (v) { return eda.sys_Unit.mmToMil(v); };
+  var acc = { viaOk: 0, lineOk: 0, viaFail: 0, lineFail: 0 };
+  return bgaWriteBatch(st, list, toMil, acc).then(function () {
+    var failed = acc.viaFail + acc.lineFail;
+    var msg = '已生成 ' + acc.viaOk + ' 个过孔、' + acc.lineOk + ' 段短线' + (failed ? '，失败 ' + failed : '');
+    bgaToast(msg, failed ? 'warn' : 'success');
+    bgaLogLine('[bga-fanout] 写入结果：' + msg +
+      '（计划 ' + items.length + ' 项，跳过冲突 ' + (items.length - list.length) + ' 项）');
+    bgaBump();
+  }, function (e) {
+    // 单条从不 reject，走到这里只能是批次机制自身出错：兜住它，调用方永远拿不到 rejection。
+    var text = bgaErrText(e);
+    bgaLogLine('[bga-fanout] 写入异常：' + text);
+    bgaToast('写入失败：' + text, 'error');
+  });
+}
+
 /* iframe 只能通过 eda.__bgaFanout.actions 调用沙箱函数（顶层函数不会暴露到
  * script space 上）。每次开窗重装一遍：状态挂在 eda 上，重入后引用换成新一份即可。
- * actions.apply 属 Task 7（写入图元），此处刻意不预置，避免引用未定义的函数。 */
+ * apply 自 0.2.0 起安装（Task 7 写入图元）。 */
 function bgaInstallActions() {
   var st = bgaState();
   st.actions = {
@@ -731,7 +851,8 @@ function bgaInstallActions() {
     setParams: bgaSetParams,
     setNets: bgaSetNets,
     highlight: bgaHighlightNets,
-    cancelPick: bgaCancelPick
+    cancelPick: bgaCancelPick,
+    apply: bgaApply
   };
   return st.actions;
 }

@@ -97,10 +97,14 @@ function newEda(cfg) {
     // 沙箱里的 setTimeout 被替换成"记账 + 立即执行"：测试既不真睡，又能证明走了延时分枝。
     timers: [],
     // 诊断/超时兜底对应物：sys_Log.add 的落点，以及被排队的 frameTimeout 定时器。
-    logs: [], timeouts: []
+    logs: [], timeouts: [],
+    // Task 7 写入图元：每次 create 的参数原样记账，供"写了什么/写了多少"断言。
+    vias: [], lines: []
   };
   const listeners = {};
   const frame = cfg.frame || 'show';
+  // 写入并发度：记录 via.create "同时在飞"的峰值，用来证明按批并行（<= 10）而不是全串行。
+  const viaPeak = { now: 0, max: 0 };
 
   const eda = {
     sys_Message: {
@@ -111,7 +115,9 @@ function newEda(cfg) {
       add: function (msg) { calls.logs.push(String(msg)); }
     },
     sys_Unit: {
-      milToMm: function (v) { return v * MIL2MM; }
+      milToMm: function (v) { return v * MIL2MM; },
+      // Task 7：写入图元时 mm -> mil 只走这一个接口（断言里用同一个式子反推期望值）。
+      mmToMil: function (v) { return v / MIL2MM; }
     },
     pcb_Event: {
       isEventListenerAlreadyExist: function (name) { return Object.prototype.hasOwnProperty.call(listeners, name); },
@@ -161,6 +167,35 @@ function newEda(cfg) {
         if (cfg.pinsReject) { return Promise.reject(new Error('pins read failed')); }
         return Promise.resolve(cfg.pins === undefined ? makePins() : cfg.pins);
       }
+    }
+  };
+
+  // ===== Task 7：图元写入接口 =====
+  // 形状照官方文档：create 返回 promise（也可能同步抛）。假桩一律异步 resolve，
+  // 这样"同时在飞"的条数才有意义（同步 resolve 会让并发度永远等于批大小）。
+  // cfg.viaFailNets / cfg.lineFailNets：命中这些网络的 create 直接 reject，模拟单条失败。
+  eda.pcb_PrimitiveVia = {
+    create: function (net, x, y, drill, dia) {
+      calls.vias.push({ net: net, x: x, y: y, drill: drill, dia: dia });
+      viaPeak.now++;
+      if (viaPeak.now > viaPeak.max) { viaPeak.max = viaPeak.now; }
+      const seq = calls.vias.length;
+      return Promise.resolve().then(function () {
+        viaPeak.now--;
+        if (cfg.viaFailNets && cfg.viaFailNets.indexOf(net) >= 0) {
+          throw new Error('via create failed: ' + net);
+        }
+        return { id: 'via' + seq };
+      });
+    }
+  };
+  eda.pcb_PrimitiveLine = {
+    create: function (net, layer, x1, y1, x2, y2, width) {
+      calls.lines.push({ net: net, layer: layer, x1: x1, y1: y1, x2: x2, y2: y2, width: width });
+      if (cfg.lineFailNets && cfg.lineFailNets.indexOf(net) >= 0) {
+        return Promise.reject(new Error('line create failed: ' + net));
+      }
+      return Promise.resolve({ id: 'line' + calls.lines.length });
     }
   };
 
@@ -216,6 +251,8 @@ function newEda(cfg) {
     eda: eda,
     calls: calls,
     listeners: listeners,
+    // 写入并发度读数：.max 是整轮 create 的峰值同时在飞条数。
+    viaPeak: viaPeak,
     // frameTimeout 的定时器只入队、不自动执行：若也"立即执行"，超时会抢在平台
     // promise settle 之前触发，把每一次正常调用都误判成超时。
     pendingTimers: new Map(),
@@ -229,6 +266,39 @@ function newEda(cfg) {
   };
   return fake;
 }
+
+// rows x cols 非方阵网格（mil）：造 ">10 个可写项" 的批次用例（3x5 = 15 项）用。
+function makeGridPinsRC(rows, cols, cfg) {
+  cfg = cfg || {};
+  const x0 = cfg.x0 === undefined ? 1000 : cfg.x0;
+  const y0 = cfg.y0 === undefined ? 2000 : cfg.y0;
+  const netOf = cfg.netOf || function (row, col) { return 'SIG_' + row + '_' + col; };
+  const pins = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      pins.push({
+        padNumber: 'P' + (r * cols + c),
+        x: x0 + c * PITCH_MIL,
+        y: y0 + r * PITCH_MIL,
+        diameter: PAD_MIL,
+        net: netOf(r, c)
+      });
+    }
+  }
+  return pins;
+}
+
+// 读器件 -> 注入方阵结论 -> 出计划：Task 7 的写入用例都从这里起步。
+async function loadPlanned(cfg) {
+  const opts = Object.assign({ frame: 'show', pins: makeGridPins(3) }, cfg || {});
+  const { ctx, fake } = load(opts);
+  await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+  const st = fake.eda.__bgaFanout;
+  st.array = ctx.geoDetectArray(st.pads, { minPads: 9 });
+  ctx.bgaComputePlan();
+  return { ctx: ctx, fake: fake, st: st };
+}
+
 
 const FRAME_TIMEOUT = 800;   // 与 src/entry.js 的 BGA.frameTimeout 保持一致
 
@@ -973,7 +1043,8 @@ async function main() {
     const ctx = loadWith({ sys_Log: { add: function (s) { logs.push(String(s)); } } });
     assert.doesNotThrow(function () { ctx.bgaDiagnose(); });
     assert.strictEqual(logs.length, 1, JSON.stringify(logs));
-    assert.ok(logs[0].indexOf('0.1.2') >= 0, logs[0]);
+    // 版本号跟着 BGA.version 走：0.2.0 起这里不再硬编码，避免每次升版都要改测试
+    assert.ok(logs[0].indexOf(ctx.BGA.version) >= 0, logs[0]);
     assert.ok(logs[0].indexOf('IFrame') >= 0, logs[0]);
     // 只是看一眼：诊断不得把 eda.__bgaFanout 建出来
     assert.strictEqual(ctx.eda.__bgaFanout, undefined, '诊断不该创建状态');
@@ -1020,7 +1091,7 @@ async function main() {
     const added = fake.calls.toasts.slice(before);
     assert.strictEqual(added.length, 1, JSON.stringify(added));
     assert.strictEqual(added[0].type, 'info');
-    assert.ok(added[0].msg.indexOf('v0.1.2') >= 0, added[0].msg);
+    assert.ok(added[0].msg.indexOf('v' + ctx.BGA.version) >= 0, added[0].msg);
     assert.ok(added[0].msg.indexOf('ok=show') >= 0, '没报出存下的 diag：' + added[0].msg);
     assert.ok(added[0].msg.indexOf('phase=idle') >= 0, added[0].msg);
     assert.ok(added[0].msg.length <= 200, 'toast 超过 200 字：' + added[0].msg.length);
@@ -1067,6 +1138,145 @@ async function main() {
     assert.strictEqual(second.fake.eda.__bgaFanout.diag.fail, 'reopen');
     assert.ok(second.fake.calls.logs.some(function (s) { return s.indexOf('"timeout":"show"') >= 0; }),
       JSON.stringify(second.fake.calls.logs));
+  });
+
+  // ================= Task 7：写入图元（把扇出真正画到 PCB 上） =================
+  // 沙箱侧唯一的"真的动板子"的地方。真机点击"应用"、看孔出现在板上、Ctrl+Z —— 都验证不了，
+  // 这里锁的是：写什么、写多少、单位换算一次、冲突门禁、单条失败不中断、分批并行。
+
+  await test('bgaApply：3x3 全放行 -> 恰好 9 个过孔 + 9 段短线，坐标是计划 mm 的 mil 值', async function () {
+    const { ctx, fake, st } = await loadPlanned();
+    assert.strictEqual(st.plan.items.length, 9);
+
+    await ctx.bgaApply();
+
+    assert.strictEqual(fake.calls.vias.length, 9, '过孔数与计划项数不一致');
+    assert.strictEqual(fake.calls.lines.length, 9, '短线段数与计划项数不一致');
+
+    const items = st.plan.items;
+    for (let i = 0; i < items.length; i++) {
+      // 每个 create 必须拿到"自己那一项"的网络：拿错就是两条腿接在一起
+      assert.strictEqual(fake.calls.vias[i].net, items[i].net, '第 ' + i + ' 个过孔的网络错了');
+      assert.strictEqual(fake.calls.lines[i].net, items[i].net, '第 ' + i + ' 段短线的网络错了');
+      assert.strictEqual(fake.calls.lines[i].layer, 1, 'TOP_LAYER 传的不是 1');
+      // 单位只转一次：mm / 0.0254 = mil。漏转（mm 直写）或转两次都会在这里现形。
+      assert.ok(Math.abs(fake.calls.vias[i].x - items[i].via.x / MIL2MM) < 1e-9,
+        'via.x=' + fake.calls.vias[i].x + ' 期望 ' + (items[i].via.x / MIL2MM));
+      assert.ok(Math.abs(fake.calls.vias[i].y - items[i].via.y / MIL2MM) < 1e-9);
+      assert.ok(Math.abs(fake.calls.lines[i].x1 - items[i].trace.x1 / MIL2MM) < 1e-9);
+      assert.ok(Math.abs(fake.calls.lines[i].y2 - items[i].trace.y2 / MIL2MM) < 1e-9);
+    }
+
+    // 绝对值锚点：0.4 mm -> 15.748 mil，0.2 mm -> 7.874 mil，0.15 mm -> 5.9055 mil
+    assert.ok(Math.abs(fake.calls.vias[0].dia - 15.748) < 1e-3, 'dia=' + fake.calls.vias[0].dia);
+    assert.ok(Math.abs(fake.calls.vias[0].drill - 7.874) < 1e-3, 'drill=' + fake.calls.vias[0].drill);
+    assert.ok(Math.abs(fake.calls.lines[0].width - 5.9055) < 1e-3, 'width=' + fake.calls.lines[0].width);
+    // 首球焊盘 (1000,2000) mil，ne 方向偏 pitch/2 = 0.4 mm -> 孔在 (1015.748, 2015.748)
+    assert.ok(Math.abs(fake.calls.vias[0].x - 1015.748) < 1e-3, 'x=' + fake.calls.vias[0].x);
+    assert.ok(Math.abs(fake.calls.vias[0].y - 2015.748) < 1e-3, 'y=' + fake.calls.vias[0].y);
+
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg.indexOf('已生成 9 个过孔、9 段短线'), 0, last.msg);
+    assert.strictEqual(last.type, 'success', '全成功却报了非 success：' + last.type);
+    // 摘要同时落 sys_Log（toast 会被挤掉，日志才是事后证据）
+    assert.ok(fake.calls.logs.some(function (s) { return s.indexOf('已生成 9 个过孔、9 段短线') >= 0; }),
+      JSON.stringify(fake.calls.logs));
+  });
+
+  await test('bgaApply：计划有冲突 -> 默认拒绝写入；允许跳过时只写非冲突项', async function () {
+    const { ctx, fake, st } = await loadPlanned();
+    // 造真冲突：把一颗外来焊盘正好压在第一个孔的孔位上，再用 geoPlan 重算整份计划。
+    const first = st.plan.items[0];
+    const allowed = {};
+    st.pads.forEach(function (p) { allowed[p.net] = true; });
+    st.plan = ctx.geoPlan(st.pads, {
+      pitch: st.array.pitch, direction: 'ne', allowedNets: allowed,
+      viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15,
+      obstacles: {
+        pads: [{ number: 'OBS', x: first.via.x, y: first.via.y, net: 'OTHER', width: 0.5, height: 0.5 }]
+      }
+    });
+    assert.ok(st.plan.conflicts.length >= 1, '构造失败：geoPlan 没有产生冲突');
+    const badNumbers = {};
+    const badNets = {};
+    st.plan.conflicts.forEach(function (c) { badNumbers[c.number] = true; });
+    st.plan.items.forEach(function (it) { if (badNumbers[it.number]) { badNets[it.net] = true; } });
+
+    // 默认 allowSkipConflict=false：一条图元都不许写
+    await ctx.bgaApply();
+    assert.strictEqual(fake.calls.vias.length, 0, '有冲突却仍然写过孔了');
+    assert.strictEqual(fake.calls.lines.length, 0, '有冲突却仍然写短线了');
+    const warn = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(warn.msg.indexOf('存在冲突') >= 0, warn.msg);
+    assert.ok(warn.type === 'error' || warn.type === 'warn', '冲突门禁提示类型是 ' + warn.type);
+
+    // 勾选"允许跳过冲突球"：只写非冲突项，冲突球一条都不写
+    const expectN = st.plan.items.filter(function (it) { return !badNumbers[it.number]; }).length;
+    assert.ok(expectN > 0 && expectN < 9, '构造失败：非冲突项 ' + expectN);
+    st.params.allowSkipConflict = true;
+    await ctx.bgaApply();
+
+    assert.strictEqual(fake.calls.vias.length, expectN, '写的过孔数 ' + fake.calls.vias.length + ' 期望 ' + expectN);
+    assert.strictEqual(fake.calls.lines.length, expectN);
+    fake.calls.vias.forEach(function (v) {
+      assert.ok(!badNets[v.net], '冲突球的网络被写了：' + v.net);
+    });
+  });
+
+  await test('bgaApply：单个过孔 create 失败 -> 其余照写，toast 带 失败 K', async function () {
+    const { ctx, fake } = await loadPlanned({ viaFailNets: ['SIG_1_1'] });
+    await ctx.bgaApply();
+
+    // 9 个都尝试过（失败的也算一次调用）；失败那颗不再拉悬空短线 -> 8 段
+    assert.strictEqual(fake.calls.vias.length, 9);
+    assert.strictEqual(fake.calls.lines.length, 8, '过孔失败的球不该留下一条悬空短线');
+    assert.ok(fake.calls.lines.every(function (l) { return l.net !== 'SIG_1_1'; }));
+
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg.indexOf('已生成 8 个过孔、8 段短线'), 0, last.msg);
+    assert.ok(last.msg.indexOf('失败 1') >= 0, last.msg);
+    assert.strictEqual(last.type, 'warn', '有失败却报了 ' + last.type);
+  });
+
+  await test('bgaApply：没有器件（plan 为空）-> 一条图元都不写，只一条 warn', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    assert.doesNotThrow(function () { ctx.bgaApply(); });
+    await settle();
+
+    assert.strictEqual(fake.calls.vias.length, 0);
+    assert.strictEqual(fake.calls.lines.length, 0);
+    assert.strictEqual(fake.calls.toasts.length, 1, JSON.stringify(fake.calls.toasts));
+    assert.strictEqual(fake.calls.toasts[0].type, 'warn');
+    assert.ok(fake.calls.toasts[0].msg.indexOf('没有可写入') >= 0, fake.calls.toasts[0].msg);
+  });
+
+  await test('bgaApply：15 项按 10 一批并行，同时在飞的 create 不超过 10', async function () {
+    const { ctx, fake, st } = await loadPlanned({ pins: makeGridPinsRC(3, 5) });
+    assert.strictEqual(st.plan.items.length, 15);
+    assert.strictEqual(ctx.BGA_WRITE_BATCH, 10, '批大小常量不是 10');
+    assert.strictEqual(ctx.BGA_TOP_LAYER, 1, '层常量不是 1');
+
+    await ctx.bgaApply();
+
+    assert.strictEqual(fake.calls.vias.length, 15);
+    assert.strictEqual(fake.calls.lines.length, 15);
+    // 峰值 = 10：既证明分批上限生效，也证明批内是真并行（不是一条条 await）
+    assert.ok(fake.viaPeak.max <= 10, '并发峰值 ' + fake.viaPeak.max + ' 超过 10，批次上限失效');
+    assert.strictEqual(fake.viaPeak.max, 10, '并发峰值 ' + fake.viaPeak.max + '：批内被串行化了');
+  });
+
+  await test('bgaInstallActions：actions.apply 已安装且指向 bgaApply，其余入口不变', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    const actions = ctx.bgaInstallActions();
+    assert.strictEqual(typeof actions.apply, 'function', 'actions.apply 不是函数');
+    assert.strictEqual(actions.apply, ctx.bgaApply);
+    ['pick', 'setParams', 'setNets', 'highlight', 'cancelPick'].forEach(function (k) {
+      assert.strictEqual(typeof actions[k], 'function', 'actions.' + k + ' 丢了');
+    });
+    // 开窗路径装的是同一份 actions：iframe 一出现就能点"应用"
+    ctx.openFanoutDialog();
+    await settle();
+    assert.strictEqual(typeof fake.eda.__bgaFanout.actions.apply, 'function');
   });
 
   console.log('\n' + passed + ' passed');
