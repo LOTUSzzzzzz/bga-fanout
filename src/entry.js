@@ -8,7 +8,7 @@
 var BGA = {
   // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
   // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
-  version: '0.2.0',
+  version: '0.2.1',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
@@ -378,12 +378,29 @@ function bgaReopenFailed(d) {
   throw new Error('reopen BGA iframe failed: ' + brief);
 }
 
+/* ---------------- 弹窗判活：只信心跳（0.2.1） ----------------
+ * 平台实证（batch-import 在同一个坑上验证过，源码里的结论）：用户点标题栏 ✕ 把弹窗
+ * 销毁之后，showIFrame / openIFrame 的去重 / hideIFrame 的返回值全部失真 ——
+ * showIFrame 会对一个已经不存在的窗口 resolve true。0.2.0 采信了它，于是
+ * "点菜单 → 什么都不发生"：不开窗、不 toast、不报错。
+ * 唯一可信的存活信号是 iframe 的心跳：fanout.html 每轮轮询（250ms）写一次
+ * eda.__bgaFanoutAlive = Date.now()，✕ 之后心跳必然停摆、最多 TTL 后过期。
+ * 心跳新鲜 → show 恢复；心跳过期（✕ 已关 / 从未打开）→ close + open 重建。 */
+function bgaFrameAlive() {
+  try {
+    return (Date.now() - (eda[BGA.aliveKey] || 0)) < BGA.aliveTtl;
+  } catch (e) {
+    return false;
+  }
+}
+
 // 每一轮都把结论重置：上一次成功留下的 ok='show' 绝不能盖住这一次的失败。
 function bgaShowFrame() {
   var d = bgaDiag();
   d.attempts = (d.attempts || 0) + 1;
   d.at = bgaNow();
   d.api = bgaIFrameApi();
+  d.alive = bgaFrameAlive();
   d.ok = null;
   d.fail = null;
   d.timeout = null;
@@ -398,36 +415,47 @@ function bgaShowFrame() {
     bgaLogDiag('[bga-fanout] 诊断（完整 diag）', d);
     return Promise.reject(new Error('eda.sys_IFrame unavailable'));
   }
+  /* 心跳过期：窗口已被 ✕ 销毁（或从未打开）。此时 showIFrame 会谎报成功，
+     不能采信，连调都不该调 —— 直接重建。 */
+  if (!d.alive) { return bgaShowOrRebuild(d); }
   return bgaShowOnce(d).then(function (shown) {
     if (shown === true) {
       d.ok = 'show';
       d.okAt = bgaNow();
       return true;
     }
-    /* 残留窗口先清掉：客户端 Dialog 卸载是异步的，立即用同名 id 重开会失败。
-       用户点 ✕ 关掉弹窗后再点菜单，窗口就再也开不出来（真机复现）。 */
-    return bgaCloseOnce(d)
-      .then(function () { return bgaWait(300); })
-      .then(function () { return bgaOpenOnce(d); })
-      // 首次 open 被拒时平台也可能已经清理掉窗口，归一化成 false 走下面的一次重试；
-      // 重试再被拒才算失败（stage=reopen），把整条序列报给用户和日志。
-      .then(function (ok) {
-        if (ok !== false) {
-          d.ok = 'reopen';
-          d.okAt = bgaNow();
-          return true;
-        }
-        return bgaWait(300).then(function () { return bgaOpenOnce(d); })
-          .then(function (retry) {
-            if (retry !== false) {
-              d.ok = 'reopen';
-              d.okAt = bgaNow();
-              return true;
-            }
-            return bgaReopenFailed(d);
-          });
-      });
+    // 心跳新鲜但 show 没成功：show 失败也要重建（不看它返回的是 false 还是超时）。
+    return bgaShowOrRebuild(d);
   });
+}
+
+// show 路径没成功后统一收口到重建，再按 `!== false` 判成功；两次 open 都失败才算 reopen 失败。
+function bgaShowOrRebuild(d) {
+  return bgaRebuildFrame(d).then(function (ok) {
+    if (ok !== false) {
+      d.ok = 'reopen';
+      d.okAt = bgaNow();
+      return true;
+    }
+    return bgaReopenFailed(d);
+  });
+}
+
+/* 重建弹窗：残留窗口先清掉，等 300ms 让客户端把 Dialog 真正卸载，再用同名 id 重开。
+   首次 open 被拒时平台也可能已经清理掉窗口，归一化成 false 走一次重试；
+   重试再被拒才算失败（stage=reopen），把整条序列报给用户和日志。
+   d 是这一轮的 diag（由 bgaShowFrame 建好并传进来），close/open 的返回值都记在上面。 */
+function bgaRebuildFrame(d) {
+  if (!d) { d = bgaDiag(); }
+  return bgaCloseOnce(d)
+    .then(function () { return bgaWait(300); })
+    .then(function () { return bgaOpenOnce(d); })
+    .catch(function () { return false; })
+    .then(function (ok) {
+      if (ok !== false) { return true; }
+      return bgaWait(300).then(function () { return bgaOpenOnce(d); })
+        .then(function (retry) { return retry !== false; });
+    });
 }
 
 function bgaHideFrame() {

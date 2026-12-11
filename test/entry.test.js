@@ -90,6 +90,8 @@ function makeGridPins(n, cfg) {
 // cfg.noNetApi：不提供 pcb_Net（模拟不动高亮的客户端）
 // cfg.highlightThrows：highlightNet 同步抛（平台偶发失败），用于验证逐个容错
 // cfg.showPending：showIFrame 返回一个永不 settle 的 promise（真机"点菜单毫无反应"）
+// cfg.alive / cfg.aliveAgo：iframe 心跳的新鲜度。默认刚写过（弹窗还开着）；
+//   alive:false = 从未写过（✕ 已销毁），aliveAgo:N = N 毫秒前写过（心跳已停摆）。
 function newEda(cfg) {
   cfg = cfg || {};
   const calls = {
@@ -246,6 +248,11 @@ function newEda(cfg) {
       }
     };
   }
+
+  // 0.2.1 起开窗判活只认 iframe 心跳（eda.__bgaFanoutAlive）。默认把心跳写成"刚刚写过"，
+  // 等价于真机上"弹窗还开着"；cfg.alive === false 表示从未写过（✕ 已销毁 / 从未打开），
+  // cfg.aliveAgo 表示"上一次心跳发生在 N 毫秒前"（✕ 之后心跳停摆，TTL 2s）。
+  if (cfg.alive !== false) { eda.__bgaFanoutAlive = Date.now() - (cfg.aliveAgo || 0); }
 
   const fake = {
     eda: eda,
@@ -438,6 +445,77 @@ async function main() {
     const opens = fake.calls.iframe.filter(function (c) { return c[0] === 'open'; });
     assert.strictEqual(opens.length, 1, 'undefined 被当成失败，多做了一次重建');
     assert.strictEqual(fake.calls.toasts.length, 0, JSON.stringify(fake.calls.toasts));
+    assert.strictEqual(fake.eda.__bgaFanout.revision, 1);
+  });
+
+  // ============ 0.2.1（真机 fix2）：判活只信心跳，不信 showIFrame 的返回值 ============
+  // 真机复现：✕ 关掉弹窗后再点菜单，没有窗口、没有 toast、没有异常。根因是 showIFrame
+  // 对一个已被销毁的窗口照样 resolve true —— 旧实现据此 return，既不重建也不报错。
+  // 平台契约（batch-import 同款踩坑）：show/open 去重/hide 的返回值全部失真，唯一可信的
+  // "弹窗还在不在"信号是 iframe 每 250ms 写一次的 eda.__bgaFanoutAlive 心跳。
+
+  function iframeKinds(fake) {
+    return fake.calls.iframe.map(function (c) { return c[0]; });
+  }
+
+  await test('谎言测试：心跳过期 + showIFrame resolve true 仍必须 close→open 重建', async function () {
+    // 心跳"从未写过"：等价于弹窗被 ✕ 销毁（或从未打开过）。
+    const never = load({ frame: 'show', alive: false });
+    assert.strictEqual(typeof never.ctx.bgaFrameAlive, 'function', 'bgaFrameAlive 未导出');
+    assert.strictEqual(never.ctx.BGA.aliveTtl, 2000, '心跳 TTL 不是 2000ms');
+    assert.strictEqual(never.ctx.bgaFrameAlive(), false, '没有心跳却被判成存活');
+
+    never.ctx.openFanoutDialog();
+    await settle();
+    // showIFrame 此刻会 resolve true（谎言）。旧实现正是据此判定"已显示"，窗口却不存在。
+    assert.deepStrictEqual(iframeKinds(never.fake), ['close', 'open'],
+      'showIFrame 的谎报被采信了，没有重建：' + JSON.stringify(never.fake.calls.iframe));
+    assert.strictEqual(never.fake.calls.toasts.length, 0, JSON.stringify(never.fake.calls.toasts));
+    assert.strictEqual(never.fake.eda.__bgaFanout.revision, 1);
+    assert.strictEqual(never.fake.eda.__bgaFanout.diag.ok, 'reopen');
+    assert.strictEqual(never.fake.eda.__bgaFanout.diag.alive, false);
+
+    // 心跳 5 秒前：✕ 之后心跳停摆，TTL=2s 已过期。showIFrame 依旧 true，仍不得采信。
+    const stale = load({ frame: 'show', aliveAgo: 5000 });
+    assert.strictEqual(stale.ctx.bgaFrameAlive(), false, '5 秒前的心跳被判成存活');
+    stale.ctx.openFanoutDialog();
+    await settle();
+    assert.deepStrictEqual(iframeKinds(stale.fake), ['close', 'open'],
+      JSON.stringify(stale.fake.calls.iframe));
+    assert.strictEqual(stale.fake.calls.toasts.length, 0, JSON.stringify(stale.fake.calls.toasts));
+  });
+
+  await test('快路径：心跳新鲜 + showIFrame resolve true -> 不 close 不 open', async function () {
+    const { ctx, fake } = load({ frame: 'show' });   // 默认写入"刚刚"写过的心跳
+    assert.strictEqual(ctx.bgaFrameAlive(), true, '刚写过的心跳被判成过期');
+    ctx.openFanoutDialog();
+    await settle();
+    assert.deepStrictEqual(iframeKinds(fake), ['show'], JSON.stringify(fake.calls.iframe));
+    assert.strictEqual(fake.calls.toasts.length, 0, JSON.stringify(fake.calls.toasts));
+    assert.strictEqual(fake.eda.__bgaFanout.diag.ok, 'show');
+    assert.strictEqual(fake.eda.__bgaFanout.diag.alive, true);
+    assert.strictEqual(fake.eda.__bgaFanout.revision, 1);
+  });
+
+  await test('心跳过期 + showIFrame 拒绝：不采信 show 的任何返回，直接 close→open', async function () {
+    // showIFrame 拒绝、openIFrame 成功：重建路径必须是唯一出口（心跳过期时连 show 都不该调）。
+    const { ctx, fake } = load({ frame: 'show-reject', alive: false, openScript: [true] });
+    assert.doesNotThrow(function () { ctx.openFanoutDialog(); });
+    await settle();
+    assert.deepStrictEqual(iframeKinds(fake), ['close', 'open'], JSON.stringify(fake.calls.iframe));
+    assert.strictEqual(fake.calls.toasts.length, 0, JSON.stringify(fake.calls.toasts));
+    assert.strictEqual(fake.eda.__bgaFanout.diag.ok, 'reopen');
+    assert.strictEqual(fake.eda.__bgaFanout.revision, 1);
+  });
+
+  await test('重建重试：首次 openIFrame resolve false，第二次 true -> 成功且只等两个 300ms', async function () {
+    const { ctx, fake } = load({ frame: 'show', alive: false, openScript: [false, true] });
+    ctx.openFanoutDialog();
+    await settle();
+    assert.deepStrictEqual(iframeKinds(fake), ['close', 'open', 'open'], JSON.stringify(fake.calls.iframe));
+    assert.deepStrictEqual(fake.calls.timers, [300, 300], JSON.stringify(fake.calls.timers));
+    assert.strictEqual(fake.calls.toasts.length, 0, JSON.stringify(fake.calls.toasts));
+    assert.strictEqual(fake.eda.__bgaFanout.diag.ok, 'reopen');
     assert.strictEqual(fake.eda.__bgaFanout.revision, 1);
   });
 
