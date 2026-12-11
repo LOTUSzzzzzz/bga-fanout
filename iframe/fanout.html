@@ -41,6 +41,14 @@
   #netList .net .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #netList .net .ct { color: #6b7280; flex: none; }
   #netList .emptyList { color: #6b7280; padding: 6px 2px; }
+  /* 设计规则（过孔）：只读展示 + 显式降下限 */
+  #ruleBox { margin-top: 12px; border-top: 1px solid #33353d; padding-top: 10px; }
+  #ruleBox .rl { display: flex; align-items: center; gap: 6px; margin: 3px 0; font-size: 12px; color: #9aa0ab; }
+  #ruleBox .rl span.nm { flex: none; width: 64px; }
+  #ruleBox .rl span.vl { color: #e6e8ee; font-variant-numeric: tabular-nums; }
+  #ruleBtn { width: 100%; margin-top: 6px; }
+  #ruleWarn { margin-top: 6px; font-size: 12px; line-height: 1.35; }
+  #ruleWarn.on { color: #f87171; }
 </style>
 </head>
 <body>
@@ -63,6 +71,14 @@
         <option value="mm">mm</option>
         <option value="mil">mil</option>
       </select>
+      <div id="ruleBox">
+        <label>设计规则（过孔）</label>
+        <div class="rl"><span class="nm">最小盘径</span><span class="vl" id="ruleDia">—</span></div>
+        <div class="rl"><span class="nm">最小孔径</span><span class="vl" id="ruleHole">—</span></div>
+        <div class="rl"><span class="nm">几何上限</span><span class="vl" id="ruleCeil">—</span></div>
+        <button id="ruleBtn" type="button" disabled>把规则下限降为当前参数</button>
+        <div id="ruleWarn"></div>
+      </div>
       <label>过孔孔径 <span class="u">(mm)</span></label><input id="pDrill" type="number" step="0.01" min="0.05">
       <label>过孔盘径 <span class="u">(mm)</span></label><input id="pVia" type="number" step="0.01" min="0.05">
       <label>线宽 <span class="u">(mm)</span></label><input id="pWidth" type="number" step="0.01" min="0.01">
@@ -142,6 +158,7 @@
   var el = {};
   ['sDev', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'undoBtn', 'hlBtn', 'pUnit',
    'pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip',
+   'ruleDia', 'ruleHole', 'ruleCeil', 'ruleBtn', 'ruleWarn',
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
@@ -320,6 +337,44 @@
     Array.prototype.forEach.call(spans, function (s) { s.textContent = '(' + unit + ')'; });
   }
 
+  /* 设计规则（过孔）：三个只读数字 + 一个显式按钮。
+   * 数字走 unitFormat（跟着 mm/mil 开关走）；读不到规则时显示"—"、按钮禁用。
+   * 几何上限与本板 pitch/padR/clearance 有关：只有识别出方阵后才有意义。 */
+  function ruleText(mm) {
+    return (typeof mm === 'number' && isFinite(mm)) ? unitFormat(mm, unit) : '—';
+  }
+
+  function renderRule(st) {
+    var rule = st.viaRule || null;
+    var check = st.ruleCheck || null;
+    var ok = !!(rule && rule.ok);
+    el.ruleDia.textContent = ok ? ruleText(rule.minDiaMm) : '—';
+    el.ruleHole.textContent = ok ? ruleText(rule.minHoleMm) : '—';
+    el.ruleCeil.textContent = (check && typeof check.ceilingMm === 'number') ? ruleText(check.ceilingMm) : '—';
+
+    var conflict = !!(check && check.conflict);
+    if (conflict) {
+      el.ruleWarn.textContent = '⚠ 规则下限高于本板几何上限，按规则打孔会与焊盘冲突';
+      el.ruleWarn.className = 'on';
+    } else {
+      el.ruleWarn.textContent = ok && check && typeof check.ceilingMm === 'number'
+        ? '规则下限与本板几何兼容' : '';
+      el.ruleWarn.className = '';
+    }
+
+    // 只降不升：读不到规则或沙箱没装 lowerRule 时按钮永远灰着（不报错）。
+    var canLower = !!(ok && st.actions && typeof st.actions.lowerRule === 'function');
+    el.ruleBtn.disabled = !canLower;
+    el.ruleBtn.title = canLower
+      ? '只降不升：把最小盘径/最小孔径改到当前过孔参数（改完请重跑 DRC）'
+      : '读不到过孔规则，无法修改';
+  }
+
+  el.ruleBtn.addEventListener('click', function () {
+    call('lowerRule'); // 改规则只能走这里：任何自动调用都是不允许的
+    render();
+  });
+
   ['pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip'].forEach(function (id) {
     el[id].addEventListener('change', pushParams);
   });
@@ -491,6 +546,8 @@
     el.pSkipPower.checked = params.skipPower !== false;
     el.pSkipNC.checked = params.skipNC !== false;
     el.pAllowSkip.checked = !!params.allowSkipConflict;
+
+    renderRule(st);
 
     el.sSig.textContent = plan ? plan.items.length : 0;
     el.sPwr.textContent = (skipped.power || 0) + (skipped.none || 0);

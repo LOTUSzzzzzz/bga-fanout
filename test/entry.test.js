@@ -92,6 +92,23 @@ function makeGridPins(n, cfg) {
 // cfg.showPending：showIFrame 返回一个永不 settle 的 promise（真机"点菜单毫无反应"）
 // cfg.alive / cfg.aliveAgo：iframe 心跳的新鲜度。默认刚写过（弹窗还开着）；
 //   alive:false = 从未写过（✕ 已销毁），aliveAgo:N = N 毫秒前写过（心跳已停摆）。
+// cfg.ruleConfig：pcb_Drc.getCurrentRuleConfiguration() 的返回（默认是一份真实的 viaSize 配置）；
+//   cfg.noDrcApi = 不提供 pcb_Drc；cfg.ruleGetThrows = 读规则同步抛；
+//   cfg.ruleWriteThrows = 写规则同步抛；cfg.ruleWriteReturns = 写规则的返回值（默认 true）。
+function makeRuleConfig(overrides) {
+  // 真机 0.8mm pitch 板上的 viaSize 规则：minRadius / minInner 是**半径（mil）**。
+  const rc = Object.assign({
+    unit: 'mm',
+    minRadius: 9.8425,    // -> 直径 0.5 mm
+    defRadius: 12.0079,
+    minInner: 5.9055,     // -> 孔径 0.3 mm
+    defInner: 6.0039,
+    maxRadius: 393.7,
+    maxInner: 248
+  }, overrides || {});
+  return { 'RULE/RADIUS/viaSize': { ruleContext: rc } };
+}
+
 function newEda(cfg) {
   cfg = cfg || {};
   const calls = {
@@ -103,7 +120,9 @@ function newEda(cfg) {
     // Task 7 写入图元：每次 create 的参数原样记账，供"写了什么/写了多少"断言。
     vias: [], lines: [],
     // Task 9 自建撤销：delete 收到的 id 数组原样记账（一次调用一条）。
-    viaDeletes: [], lineDeletes: []
+    viaDeletes: [], lineDeletes: [],
+    // Task 10 设计规则：overwriteCurrentRuleConfiguration 收到的配置对象原样记账。
+    ruleWrites: []
   };
   const listeners = {};
   const frame = cfg.frame || 'show';
@@ -219,6 +238,26 @@ function newEda(cfg) {
       highlightNet: function (net) {
         calls.highlighted.push(net);
         if (cfg.highlightThrows) { throw new Error('highlight failed'); }
+      }
+    };
+  }
+
+  // ===== Task 10：设计规则（过孔）=====
+  // 读一次、只在用户点按钮时写一次；get 每次给副本（改返回值不等于改板子），
+  // 只有 overwrite 成功才算写进"板子"，因此写失败后重读能看见未变的旧值。
+  if (!cfg.noDrcApi) {
+    let board = (cfg.ruleConfig !== undefined) ? cfg.ruleConfig : makeRuleConfig();
+    eda.pcb_Drc = {
+      getCurrentRuleConfiguration: function () {
+        if (cfg.ruleGetThrows) { throw new Error('rule read failed'); }
+        return JSON.parse(JSON.stringify(board));
+      },
+      overwriteCurrentRuleConfiguration: function (config) {
+        calls.ruleWrites.push(config);
+        if (cfg.ruleWriteThrows) { throw new Error('rule write failed'); }
+        if (Object.prototype.hasOwnProperty.call(cfg, 'ruleWriteReturns')) { return cfg.ruleWriteReturns; }
+        board = JSON.parse(JSON.stringify(config));
+        return true;
       }
     };
   }
@@ -1471,6 +1510,137 @@ async function main() {
     await settle();
     assert.strictEqual(fake.eda.__bgaFanout.actions.undoLast, ctx.bgaUndoLastApply);
     assert.strictEqual(fake.calls.toasts.length, 0, JSON.stringify(fake.calls.toasts));
+  });
+
+  // ============ Task 10：设计规则（过孔）============
+  // 真机：0.8mm pitch 板扇出后 DRC 报"过孔外径 15.7mil 应 ≥ 19.7mil"，下限来自
+  // viaSize 规则的 minRadius（半径，mil）。规则 0.5mm 与对角狗骨几何上限 0.441mm
+  // 物理不兼容，只能由用户显式把下限降下来（扩展绝不自动改规则）。
+
+  await test('bgaReadViaRule：深搜到 RULE/RADIUS/viaSize，半径×2 换算成 mm 直径', function () {
+    const cfg = { frame: 'show', ruleConfig: makeRuleConfig() };
+    const { ctx, fake } = load(cfg);
+    const rule = ctx.bgaReadViaRule();
+
+    assert.strictEqual(rule.ok, true);
+    // 9.8425 mil 是**半径**：×2×0.0254 = 0.5 mm 直径（规则里存的是 4 位小数，故容差 1e-5）
+    assert.ok(Math.abs(rule.minDiaMm - 0.5) < 1e-5, 'minDiaMm=' + rule.minDiaMm);
+    assert.ok(Math.abs(rule.minHoleMm - 0.3) < 1e-5, 'minHoleMm=' + rule.minHoleMm);
+    assert.ok(Math.abs(rule.maxDiaMm - 393.7 * 2 * MIL2MM) < 1e-9, 'maxDiaMm=' + rule.maxDiaMm);
+    assert.ok(Math.abs(rule.maxHoleMm - 248 * 2 * MIL2MM) < 1e-9, 'maxHoleMm=' + rule.maxHoleMm);
+    // path 要说清命中在哪条规则上（报告里直接抄这一行）
+    assert.strictEqual(rule.path, 'RULE/RADIUS/viaSize.ruleContext', 'path=' + rule.path);
+    // 根配置对象留在 ruleRoot 上，写回时用的是同一份结构
+    const st = fake.eda.__bgaFanout;
+    assert.ok(st.ruleRoot && st.ruleRoot['RULE/RADIUS/viaSize'], 'ruleRoot 没留住根配置对象');
+    assert.strictEqual(fake.calls.toasts.length, 0, '只读规则不该弹提示');
+  });
+
+  await test('bgaReadViaRule：没有 viaSize 节点 / 接口缺失 / 同步抛 -> ok=false 且不抛', function () {
+    const noNode = load({ frame: 'show', ruleConfig: { 'RULE/RADIUS/trackWidth': { ruleContext: { minWidth: 0.1 } } } });
+    let rule;
+    assert.doesNotThrow(function () { rule = noNode.ctx.bgaReadViaRule(); });
+    assert.strictEqual(rule.ok, false);
+    assert.strictEqual(noNode.fake.eda.__bgaFanout.ruleRoot, null, '读不到规则却留下了 ruleRoot');
+    assert.strictEqual(noNode.fake.calls.toasts.length, 0, JSON.stringify(noNode.fake.calls.toasts));
+
+    // 字符串型 minRadius 不算"数值型"：规则形状变了也不能把 '9.8' 当数字算
+    const strNode = load({
+      frame: 'show',
+      ruleConfig: { 'RULE/RADIUS/viaSize': { ruleContext: { minRadius: '9.8', minInner: '5.9' } } }
+    });
+    assert.strictEqual(strNode.ctx.bgaReadViaRule().ok, false);
+
+    // 平台整体缺失 pcb_Drc / get 同步抛：都必须收口成 ok=false
+    assert.strictEqual(load({ frame: 'show', noDrcApi: true }).ctx.bgaReadViaRule().ok, false);
+    assert.strictEqual(load({ frame: 'show', ruleGetThrows: true }).ctx.bgaReadViaRule().ok, false);
+  });
+
+  await test('bgaLowerRuleToParams：0.4/0.2 把 minRadius/minInner 降到 7.874/3.937，只写一次', async function () {
+    const cfg = { frame: 'show', pins: makeGridPins(3), ruleConfig: makeRuleConfig() };
+    const { ctx, fake } = load(cfg);
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    // 弹窗只认 actions.lowerRule：没装上按钮永远灰着
+    assert.strictEqual(ctx.bgaInstallActions().lowerRule, ctx.bgaLowerRuleToParams, 'actions.lowerRule 没装上');
+    st.array = ctx.geoDetectArray(st.pads, { minPads: 9 });
+    ctx.bgaComputePlan();
+
+    // 规则下限 0.5mm > 本板几何上限 0.441mm：界面该报冲突
+    assert.ok(Math.abs(st.ruleCheck.ceilingMm - 0.44137) < 1e-4, 'ceilingMm=' + st.ruleCheck.ceilingMm);
+    assert.strictEqual(st.ruleCheck.conflict, true);
+    assert.strictEqual(st.params.viaDiameter, 0.4);
+    assert.strictEqual(st.params.viaDrill, 0.2);
+
+    const res = ctx.bgaLowerRuleToParams();
+    assert.strictEqual(fake.calls.ruleWrites.length, 1, 'overwrite 调用次数 ' + fake.calls.ruleWrites.length);
+    const written = fake.calls.ruleWrites[0];
+    const rc = written['RULE/RADIUS/viaSize'].ruleContext;
+    assert.ok(Math.abs(rc.minRadius - 0.4 / 0.0254 / 2) < 1e-9, 'minRadius=' + rc.minRadius);
+    assert.ok(Math.abs(rc.minInner - 0.2 / 0.0254 / 2) < 1e-9, 'minInner=' + rc.minInner);
+    // 默认值 12.0079 / 6.0039 都高于新下限：一个都不许动
+    assert.strictEqual(rc.defRadius, 12.0079, 'defRadius 被无谓改动了');
+    assert.strictEqual(rc.defInner, 6.0039, 'defInner 被无谓改动了');
+
+    // 写成功后以平台回读为准：界面上的数字就是新下限，冲突随之消失
+    assert.strictEqual(res.ok, true);
+    assert.ok(Math.abs(res.minDiaMm - 0.4) < 1e-9, 'res.minDiaMm=' + res.minDiaMm);
+    assert.ok(Math.abs(res.minHoleMm - 0.2) < 1e-9, 'res.minHoleMm=' + res.minHoleMm);
+    assert.strictEqual(st.ruleCheck.conflict, false, '降下限后仍报冲突');
+    const toast = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(toast.msg, '规则已更新：最小盘径 0.4 mm / 最小孔径 0.2 mm，请重跑 DRC', toast.msg);
+    assert.strictEqual(toast.type, 'success');
+
+    // 默认值低于新下限时必须抬到下限（默认值不得低于最小值）
+    const low = { frame: 'show', ruleConfig: makeRuleConfig({ defRadius: 5, defInner: 1 }) };
+    const second = load(low);
+    second.ctx.bgaReadViaRule();
+    second.ctx.bgaLowerRuleToParams();
+    const rc2 = second.fake.calls.ruleWrites[0]['RULE/RADIUS/viaSize'].ruleContext;
+    assert.ok(Math.abs(rc2.defRadius - rc2.minRadius) < 1e-12, 'defRadius=' + rc2.defRadius);
+    assert.ok(Math.abs(rc2.defInner - rc2.minInner) < 1e-12, 'defInner=' + rc2.defInner);
+    assert.ok(rc2.defRadius >= rc2.minRadius, '默认值仍低于最小盘径');
+  });
+
+  await test('bgaLowerRuleToParams：规则已经低于当前参数 -> 不写，只一条 info', function () {
+    const cfg = { frame: 'show', ruleConfig: makeRuleConfig({ minRadius: 6, minInner: 3 }) };
+    const { ctx, fake } = load(cfg);
+    ctx.bgaReadViaRule();
+    ctx.bgaLowerRuleToParams();
+
+    assert.strictEqual(fake.calls.ruleWrites.length, 0, '规则已满足却仍写入（只降不升）');
+    assert.strictEqual(fake.calls.toasts.length, 1, JSON.stringify(fake.calls.toasts));
+    assert.strictEqual(fake.calls.toasts[0].msg, '规则下限已满足，无需修改');
+    assert.strictEqual(fake.calls.toasts[0].type, 'info');
+    // 规则值原样不动（0.4mm -> 7.874mil 反而更大，不许升上去）
+    const rc = fake.eda.__bgaFanout.ruleRoot['RULE/RADIUS/viaSize'].ruleContext;
+    assert.strictEqual(rc.minRadius, 6);
+    assert.strictEqual(rc.minInner, 3);
+  });
+
+  await test('bgaLowerRuleToParams：读不到规则 -> error 且不写；写失败 -> 重读平台的旧值', function () {
+    // 1) 配置里没有 viaSize 节点：只报错，一个字都不写
+    const noNode = load({ frame: 'show', ruleConfig: { 'RULE/RADIUS/trackWidth': { ruleContext: {} } } });
+    noNode.ctx.bgaReadViaRule();
+    assert.doesNotThrow(function () { noNode.ctx.bgaLowerRuleToParams(); });
+    assert.strictEqual(noNode.fake.calls.ruleWrites.length, 0, '读不到规则却写了');
+    const errs = noNode.fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(errs.length, 1, JSON.stringify(noNode.fake.calls.toasts));
+    assert.ok(errs[0].msg.indexOf('读不到过孔规则') === 0, errs[0].msg);
+
+    // 2) 平台拒绝写入：error toast + 重读，界面显示平台里没变的旧值（不谎报已改）
+    const cfg = { frame: 'show', ruleConfig: makeRuleConfig(), ruleWriteThrows: true };
+    const { ctx, fake } = load(cfg);
+    ctx.bgaReadViaRule();
+    ctx.bgaLowerRuleToParams();
+    assert.strictEqual(fake.calls.ruleWrites.length, 1, '没有真的尝试写入');
+    const werrs = fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(werrs.length, 1, JSON.stringify(fake.calls.toasts));
+    assert.ok(werrs[0].msg.indexOf('修改规则失败') === 0, werrs[0].msg);
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.viaRule.ok, true, '写失败后没有重读');
+    assert.ok(Math.abs(st.viaRule.minDiaMm - 0.5) < 1e-5,
+      '写失败后应显示平台里的旧值 0.5mm，实际 ' + st.viaRule.minDiaMm);
   });
 
   console.log('\n' + passed + ' passed');

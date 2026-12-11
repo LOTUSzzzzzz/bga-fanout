@@ -8,7 +8,7 @@
 var BGA = {
   // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
   // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
-  version: '0.2.3',
+  version: '0.2.4',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
@@ -68,6 +68,12 @@ function bgaState() {
       netClasses: {},
       allowedNets: null,
       netsDirty: false,
+      // 设计规则（过孔）：viaRule 是给弹窗看的只读快照（长度全 mm），
+      // ruleCheck 是本板几何能不能满足规则下限，ruleRoot 是平台返回的根配置对象
+      // （不参与渲染，只用于"把下限降为当前参数"时原地改回写）。
+      viaRule: null,
+      ruleCheck: null,
+      ruleRoot: null,
       error: null,
       revision: 0
     };
@@ -228,6 +234,9 @@ function openFanoutDialog() {
   // 上一次会话可能留下一次性拾取监听（弹窗被关掉但监听还在），先清掉再开窗，
   // 否则用户下一次普通选中会被当成拾取，导致弹窗无故重开。
   bgaCancelPick();
+  // 规则是只读的：开窗时读一次，弹窗里的"设计规则（过孔）"立刻有值。
+  // 读失败只落 ok:false（界面显示"—"），不弹 toast、不 bump —— 开窗成功与否另有判据。
+  try { bgaReadViaRule(); } catch (e0) { /* 忽略 */ }
   st.error = null;
   var pending;
   try {
@@ -627,6 +636,9 @@ function bgaLoadComponent(comp) {
       // 旧计划必须和 component/pads/array 在同一个提交块里失效：任何一条失败路径
       // 都不允许让新器件配上上一颗的计划（几何会写到错的位置上）。
       st.plan = null;
+      // 规则只读：换器件后顺手读一次，弹窗里的"设计规则（过孔）"才有值，
+      // 几何上限也才有 pitch/padR 可算。写规则永远只由用户点按钮触发。
+      bgaReadViaRule();
       bgaComputePlan();
       return st;
     });
@@ -667,6 +679,8 @@ function bgaDefaultAllowedNets(netClasses, params) {
 function bgaComputePlan() {
   var st = bgaState();
   st.plan = null;
+  // 规则与本板几何能不能共存，跟着同一份数据（pitch / padR / clearance）重算。
+  bgaUpdateRuleCheck(st);
   if (!st.component || !st.pads.length) { return null; }
   var arr = st.array;
   if (!arr || !arr.ok) {
@@ -766,6 +780,221 @@ function bgaHighlightNets() {
   } else {
     bgaToast('网络高亮失败（' + failed + ' 个网络都没能高亮）', 'warn');
   }
+}
+
+/* ---------------- Task 10：设计规则（过孔） ----------------
+ * 真机证据：0.8 mm pitch BGA 上扇出后 DRC 报
+ *   过孔外径为 15.7mil，应该在 19.7mil ~ 393.7mil
+ *   过孔内径为 7.9mil，应该在 11.8mil ~ 248mil
+ * 这两条上下限来自板子的 viaSize 规则，其中 minRadius / minInner 是**半径（mil）**
+ * （尽管 ruleContext.unit 写着 "mm"）：9.8425 → 直径 19.685 mil = 0.5 mm，
+ * 5.9055 → 孔径 11.811 mil = 0.3 mm。而本板对角狗骨的几何上限只有
+ * 2 × (pitch/√2 − padR − clearance) ≈ 0.441 mm —— 规则与封装物理上不兼容。
+ * 因此这里做三件事：只读地读出规则、把"冲突"算给用户看、在用户明确点按钮时
+ * **只降不升**地把下限改到当前参数（默认值不得低于下限）。
+ * 平台接口（已确认）：
+ *   eda.pcb_Drc.getCurrentRuleConfiguration()      -> object | undefined（未定型）
+ *   eda.pcb_Drc.overwriteCurrentRuleConfiguration(config) -> boolean
+ */
+
+/* RULE-HELPERS-START */
+// 深搜深度上限：规则配置是嵌套的 { [rulePath]: { ruleContext: {...} } }，
+// 真实层级个位数；8 层足够，同时挡住超大/环状结构把沙箱拖死。
+var BGA_RULE_MAX_DEPTH = 8;
+
+/* 递归寻找"同时含数值型 minRadius 与 minInner"的对象。
+ * 返回 { node, path } 或 null；path 是从根到该节点的键路径（用 . 连接），
+ * 用于在报告/日志里说明命中在哪一条规则上。
+ *  - 环状结构：已访问对象记进 seen，第二次遇到就跳过（否则自引用会无限递归）；
+ *  - 深度上限：depth > BGA_RULE_MAX_DEPTH 直接返回；
+ *  - 优先级：path 里含 via / RADIUS 的那个（viaSize 规则），否则第一个命中的。 */
+function bgaFindViaRuleNode(node, path, depth) {
+  var matches = [];
+  var seen = [];
+  var start = (typeof depth === 'number' && isFinite(depth)) ? depth : 0;
+  var base = (path === undefined || path === null) ? '' : String(path);
+  var isNum = function (v) { return typeof v === 'number' && isFinite(v); };
+
+  var walk = function (cur, p, d) {
+    if (!cur || typeof cur !== 'object') { return; }
+    if (d > BGA_RULE_MAX_DEPTH) { return; }
+    if (seen.indexOf(cur) >= 0) { return; }
+    seen.push(cur);
+    if (isNum(cur.minRadius) && isNum(cur.minInner)) {
+      matches.push({ node: cur, path: p });
+    }
+    var keys = Object.keys(cur);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      var v;
+      // 取属性可能触发 getter 抛异常（未定型对象）：单条读不到就跳过，不放弃整份配置。
+      try { v = cur[k]; } catch (e) { continue; }
+      if (v && typeof v === 'object') {
+        walk(v, p ? (p + '.' + k) : k, d + 1);
+      }
+    }
+  };
+
+  walk(node, base, start);
+  if (!matches.length) { return null; }
+  for (var j = 0; j < matches.length; j++) {
+    if (/via|radius/i.test(matches[j].path)) { return matches[j]; }
+  }
+  return matches[0];
+}
+
+/* 本板几何上限（mm）：对角狗骨的孔心到焊盘中心距离是 pitch/√2，
+ * 扣掉焊盘半径与安全间距后剩下的就是"过孔半径"的余量，直径再 ×2。
+ * 入参不是有限数（或 pitch 非正）时返回 null —— 没读器件就不该报一个假的几何上限。 */
+function bgaRuleCeiling(pitchMm, padRMm, clearanceMm) {
+  if (typeof pitchMm !== 'number' || typeof padRMm !== 'number' || typeof clearanceMm !== 'number') {
+    return null;
+  }
+  if (!isFinite(pitchMm) || !isFinite(padRMm) || !isFinite(clearanceMm) || pitchMm <= 0) { return null; }
+  return 2 * (pitchMm / Math.SQRT2 - padRMm - clearanceMm);
+}
+/* RULE-HELPERS-END */
+
+// 规则里的半径（mil）-> 直径（mm）。非数值一律 null：宁可界面显示"—"，
+// 也不能把 undefined 当成 0 画成"上限 0，处处冲突"。
+function bgaRuleRadiusToDiaMm(radiusMil) {
+  if (typeof radiusMil !== 'number' || !isFinite(radiusMil)) { return null; }
+  return radiusMil * 2 * 0.0254;
+}
+
+// 给 toast 用的 mm 文本：最多 3 位小数、去掉尾随零（0.4 / 0.441 / 10）。
+function bgaMmText(v) {
+  if (typeof v !== 'number' || !isFinite(v)) { return '—'; }
+  var s = v.toFixed(3);
+  return s.replace(/\.?0+$/, '') || '0';
+}
+
+// 规则快照 + 几何上限一起算：pitch 取已识别阵列的间距、padR 取第一个焊盘的半径、
+// clearance 取当前参数。三者任一缺失就 ceilingMm=null、conflict=false。
+function bgaUpdateRuleCheck(st) {
+  var s = st || bgaState();
+  var pitch = (s.array && s.array.ok && typeof s.array.pitch === 'number') ? s.array.pitch : null;
+  var padR = (s.pads && s.pads.length && typeof s.pads[0].r === 'number') ? s.pads[0].r : null;
+  var clr = (s.params && typeof s.params.clearance === 'number') ? s.params.clearance : null;
+  var ceiling = (pitch === null || padR === null || clr === null) ? null : bgaRuleCeiling(pitch, padR, clr);
+  s.ruleCheck = {
+    ceilingMm: ceiling,
+    conflict: !!(s.viaRule && s.viaRule.ok && ceiling !== null &&
+      typeof s.viaRule.minDiaMm === 'number' && s.viaRule.minDiaMm > ceiling)
+  };
+  return s.ruleCheck;
+}
+
+/* 只读地读一次板子的过孔规则。永不抛：平台接口缺失 / 同步抛 / 结构不认识
+ * 一律落成 st.viaRule = { ok: false }，界面显示"—"且按钮禁用。
+ * 成功后 st.ruleRoot 保留根配置对象（写回时用它，保证写的是同一份结构）。 */
+function bgaReadViaRule() {
+  var st = bgaState();
+  st.ruleRoot = null;
+  st.viaRule = { ok: false };
+  try {
+    var api = (typeof eda === 'undefined') ? null : eda.pcb_Drc;
+    if (bgaFnOk(api, 'getCurrentRuleConfiguration')) {
+      var root = api.getCurrentRuleConfiguration();
+      if (root && typeof root === 'object') {
+        var hit = bgaFindViaRuleNode(root, '', 0);
+        if (hit && hit.node) {
+          var c = hit.node;
+          st.ruleRoot = root;
+          st.viaRule = {
+            ok: true,
+            minDiaMm: bgaRuleRadiusToDiaMm(c.minRadius),
+            minHoleMm: bgaRuleRadiusToDiaMm(c.minInner),
+            maxDiaMm: bgaRuleRadiusToDiaMm(c.maxRadius),
+            maxHoleMm: bgaRuleRadiusToDiaMm(c.maxInner),
+            path: hit.path
+          };
+        }
+      }
+    }
+  } catch (e) {
+    st.ruleRoot = null;
+    st.viaRule = { ok: false };
+  }
+  try { bgaUpdateRuleCheck(st); } catch (e2) { /* 忽略：上限算不出来也不影响读取结论 */ }
+  return st.viaRule;
+}
+
+/* 把规则下限降为当前参数（**只降不升**，且只由用户点按钮触发）。
+ *  - 读不到规则 -> error toast，一个字都不写；
+ *  - 半径换算：minRadius(mil) = 盘径(mm) / 0.0254 / 2，minInner 同理；
+ *  - 新值不小于旧值就跳过该字段；两个都没变 -> info toast，不调 overwrite；
+ *  - defRadius / defInner 低于新下限时抬到下限（默认值不得低于最小值）；
+ *  - 写成功 -> 重读一遍（界面显示的是平台的真实值）再 toast；
+ *    写失败 -> error toast，同样重读，绝不谎报"已改"。 */
+function bgaLowerRuleToParams() {
+  var st;
+  try { st = bgaState(); } catch (e) { return null; }
+  var rule = st.viaRule;
+  if (!rule || !rule.ok) {
+    bgaToast('读不到过孔规则，未做任何修改（请先在「设计规则」里确认 viaSize）', 'error');
+    return null;
+  }
+  // 每次重找节点：不缓存 node 引用，避免改了上一份配置里的孤立对象。
+  var node = null;
+  try {
+    var hit = bgaFindViaRuleNode(st.ruleRoot, '', 0);
+    node = hit ? hit.node : null;
+  } catch (e) { node = null; }
+  if (!node || typeof node.minRadius !== 'number' || typeof node.minInner !== 'number') {
+    bgaToast('读不到过孔规则，未做任何修改', 'error');
+    return st.viaRule;
+  }
+
+  var params = st.params || BGA_DEFAULTS;
+  var minRadiusMil = Number(params.viaDiameter) / 0.0254 / 2;
+  var minInnerMil = Number(params.viaDrill) / 0.0254 / 2;
+  var changed = false;
+  if (isFinite(minRadiusMil) && minRadiusMil < node.minRadius) {
+    node.minRadius = minRadiusMil;
+    // 默认值不允许低于最小值，否则规则自身自相矛盾（DRC 又会报另一条）。
+    if (typeof node.defRadius === 'number' && node.defRadius < minRadiusMil) {
+      node.defRadius = minRadiusMil;
+    }
+    changed = true;
+  }
+  if (isFinite(minInnerMil) && minInnerMil < node.minInner) {
+    node.minInner = minInnerMil;
+    if (typeof node.defInner === 'number' && node.defInner < minInnerMil) {
+      node.defInner = minInnerMil;
+    }
+    changed = true;
+  }
+  if (!changed) {
+    bgaToast('规则下限已满足，无需修改', 'info');
+    return st.viaRule;
+  }
+
+  var wrote;
+  var writeErr = null;
+  try {
+    wrote = eda.pcb_Drc.overwriteCurrentRuleConfiguration(st.ruleRoot);
+  } catch (e3) {
+    wrote = false;
+    writeErr = bgaErrText(e3);
+  }
+  if (wrote === false) {
+    bgaToast('修改规则失败：' + (writeErr || '平台拒绝了本次写入'), 'error');
+    bgaLogLine('[bga-fanout] 规则写入失败：' + (writeErr || 'rejected'));
+    // 重读一遍：界面必须显示"平台里现在到底是什么"，不能留着我们改过的假象。
+    try { bgaReadViaRule(); } catch (e4) { /* 忽略 */ }
+    return st.viaRule;
+  }
+
+  // 写成功：以平台回读为准（弹窗里的三个数字必须和规则面板一致）。
+  try { bgaReadViaRule(); } catch (e5) { /* 忽略：读失败也只是显示不出新值 */ }
+  var now = st.viaRule || {};
+  var msg = '规则已更新：最小盘径 ' + bgaMmText(now.minDiaMm) + ' mm / 最小孔径 ' +
+    bgaMmText(now.minHoleMm) + ' mm，请重跑 DRC';
+  bgaToast(msg, 'success');
+  bgaLogLine('[bga-fanout] ' + msg + '（规则节点 ' + (now.path || '?') + '）');
+  bgaBump();
+  return now;
 }
 
 /* ---------------- Task 7：写入图元 ----------------
@@ -973,7 +1202,8 @@ function bgaUndoLastApply() {
 
 /* iframe 只能通过 eda.__bgaFanout.actions 调用沙箱函数（顶层函数不会暴露到
  * script space 上）。每次开窗重装一遍：状态挂在 eda 上，重入后引用换成新一份即可。
- * apply 自 0.2.0 起安装（Task 7 写入图元）；undoLast 自 0.2.3 起安装。 */
+ * apply 自 0.2.0 起安装（Task 7 写入图元）；undoLast 自 0.2.3 起安装；
+ * lowerRule 自 0.2.4 起安装（只由弹窗按钮显式调用，绝不自动改规则）。 */
 function bgaInstallActions() {
   var st = bgaState();
   st.actions = {
@@ -983,7 +1213,8 @@ function bgaInstallActions() {
     highlight: bgaHighlightNets,
     cancelPick: bgaCancelPick,
     apply: bgaApply,
-    undoLast: bgaUndoLastApply
+    undoLast: bgaUndoLastApply,
+    lowerRule: bgaLowerRuleToParams
   };
   return st.actions;
 }
