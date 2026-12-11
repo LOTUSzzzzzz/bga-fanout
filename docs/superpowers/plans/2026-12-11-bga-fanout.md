@@ -515,7 +515,8 @@ git commit -m "feat(geo): 网络分类"
   - `geoPlan(pads, opts): {items: PlanItem[], conflicts: Conflict[], skipped: {power:number, none:number}}`
   - `PlanItem = {number:string, net:string, pad:{x,y}, via:{x,y}, trace:{x1,y1,x2,y2}}`
   - `Conflict = {number:string, kind:string, gap:number, required:number, detail:string}`
-  - `opts = {pitch:number, direction?:'ne'|'nw'|'se'|'sw', skipPower?:boolean, skipNC?:boolean, viaDiameter:number, trackWidth:number, clearance:number, obstacles?:{pads?:Circle[], vias?:Circle[], tracks?:Segment[]}}`
+  - `opts = {pitch:number, direction?:'ne'|'nw'|'se'|'sw', allowedNets?:{[net:string]:true}, skipPower?:boolean, skipNC?:boolean, viaDiameter:number, trackWidth:number, clearance:number, obstacles?:{pads?:Circle[], vias?:Circle[], tracks?:Segment[]}}`
+  - `allowedNets` 存在时**完全决定**哪些网络扇出（用户在弹窗里勾选的结果）；不存在时退回「自动分类 + skipPower/skipNC」的默认策略
   - `Circle = {x,y,r,net}`，`Segment = {x1,y1,x2,y2,width,net}`
 
 - [ ] **Step 1: 追加失败测试**
@@ -549,6 +550,20 @@ test('电源/地和空网络默认跳过', () => {
   assert.strictEqual(r.items.length, 1);
   assert.strictEqual(r.skipped.power, 2);
   assert.strictEqual(r.skipped.none, 1);
+});
+
+test('allowedNets 完全覆盖自动分类', () => {
+  const pads = [
+    pad(0, 0, 'GND', 'A1'),
+    pad(0.8, 0, 'SIG', 'A2'),
+    pad(1.6, 0, '+3V3', 'A3')
+  ];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15,
+    allowedNets: { GND: true, '+3V3': true }
+  });
+  assert.strictEqual(r.items.length, 2);
+  assert.ok(r.items.every((it) => it.net !== 'SIG'));
 });
 
 test('已有过孔压住计划孔 -> 报 via-via 冲突', () => {
@@ -640,11 +655,19 @@ function geoPlan(pads, opts) {
   for (var i = 0; i < pads.length; i++) {
     var p = pads[i];
     var cls = geoClassifyNet(p.net);
-    if (cls === 'power' || cls === 'ground') {
-      if (skipPower) { skipped.power++; continue; }
+    var take;
+    if (opts.allowedNets) {
+      take = !!opts.allowedNets[p.net];
+    } else if (cls === 'none') {
+      take = !skipNC;
+    } else if (cls === 'power' || cls === 'ground') {
+      take = !skipPower;
+    } else {
+      take = true;
     }
-    if (cls === 'none') {
-      if (skipNC) { skipped.none++; continue; }
+    if (!take) {
+      if (cls === 'none') { skipped.none++; } else { skipped.power++; }
+      continue;
     }
     var padR = p.r || 0.195;
     var via = { x: p.x + dir.x * half, y: p.y + dir.y * half, r: viaR, net: p.net };
@@ -1202,6 +1225,106 @@ function openFanoutDialog() {
   });
 }
 ```
+
+- [ ] **Step 2.5: 在网络选择区渲染「网络清单」（用户决定扇不扇）**
+
+在 `iframe/fanout.html` 的 `#side` 末尾追加：
+
+```html
+      <div id="netBox" style="margin-top:12px;">
+        <label style="display:flex;gap:6px;align-items:center;">
+          网络选择 <input id="netSearch" placeholder="搜索网络" style="flex:1;">
+        </label>
+        <div style="display:flex;gap:6px;margin:6px 0;">
+          <button id="netAll" type="button">全选</button>
+          <button id="netNone" type="button">全不选</button>
+        </div>
+        <div id="netList" style="max-height:260px;overflow-y:auto;font-size:12px;"></div>
+      </div>
+```
+
+在脚本里加渲染与交互（放 `render()` 之前）：
+
+```js
+  var netSelection = {};          // { net: true }
+  function buildNetList(st) {
+    var groups = { signal: [], power: [], ground: [], none: [] };
+    var byNet = {};
+    (st.pads || []).forEach(function (p) {
+      var key = p.net || '';
+      var cls = st.netClasses && st.netClasses[key] ? st.netClasses[key] : 'signal';
+      if (!byNet[key]) { byNet[key] = { net: key, cls: cls, count: 0 }; groups[cls] ? groups[cls].push(byNet[key]) : groups.signal.push(byNet[key]); }
+      byNet[key].count++;
+    });
+    return groups;
+  }
+
+  function renderNets(st) {
+    var groups = buildNetList(st);
+    var q = (el.netSearch.value || '').toLowerCase();
+    var html = '';
+    ['signal', 'power', 'ground', 'none'].forEach(function (cls) {
+      var list = groups[cls].filter(function (g) { return !q || String(g.net).toLowerCase().indexOf(q) >= 0; });
+      if (!list.length) { return; }
+      var total = groups[cls].reduce(function (a, g) { return a + g.count; }, 0);
+      html += '<div style="margin-top:6px;color:#9aa0ab;">' + cls + ' · ' + groups[cls].length + ' 网 / ' + total + ' 球</div>';
+      list.forEach(function (g) {
+        var checked = netSelection[g.net] === true;
+        html += '<label style="display:flex;gap:6px;align-items:center;padding:1px 0;">' +
+          '<input type="checkbox" data-net="' + encodeURIComponent(g.net) + '"' + (checked ? ' checked' : '') + '>' +
+          '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;">' + (g.net || '(未连接)') + '</span>' +
+          '<span style="color:#6b7280;">' + g.count + '</span></label>';
+      });
+    });
+    el.netList.innerHTML = html || '<div style="color:#6b7280;">无网络</div>';
+  }
+
+  el.netList.addEventListener('change', function (ev) {
+    var n = ev.target && ev.target.getAttribute('data-net');
+    if (!n) { return; }
+    netSelection[decodeURIComponent(n)] = ev.target.checked;
+    call('setNets', netSelection);
+  });
+  el.netSearch.addEventListener('input', function () { renderNets(state()); });
+  el.netAll.addEventListener('click', function () {
+    (state().pads || []).forEach(function (p) { netSelection[p.net || ''] = true; });
+    call('setNets', netSelection);
+    renderNets(state());
+  });
+  el.netNone.addEventListener('click', function () {
+    netSelection = {};
+    call('setNets', {});
+    renderNets(state());
+  });
+```
+
+在 `render()` 里、`draw(st)` 之前调用 `renderNets(st)`；`el` 的 id 列表追加 `'netBox','netSearch','netList','netAll','netNone'`。
+
+沙箱侧新增 `bgaSetNets(map)`：把 `map` 存进 `state.allowedNets`，调用 `bgaComputePlan()`，`bgaBump()`；并在 `bgaLoadComponent` 里用 `geoClassifyNet` 生成初始 `netClasses` 与默认勾选（signal=true，其余 false）。
+
+- [ ] **Step 2.6: 接入「高亮将扇出的网络」**
+
+在 `src/entry.js` 加：
+
+```js
+function bgaHighlightNets() {
+  var st = bgaState();
+  var used = {};
+  (st.plan && st.plan.items ? st.plan.items : []).forEach(function (it) {
+    if (it.net && !used[it.net]) { used[it.net] = true; }
+  });
+  var names = Object.keys(used);
+  if (!names.length) { bgaToast('当前没有勾选任何网络', 'warn'); return; }
+  if (eda.pcb_Net && eda.pcb_Net.highlightNet) {
+    names.forEach(function (n) { try { eda.pcb_Net.highlightNet(n); } catch (e) { /* 忽略 */ } });
+    bgaToast('已高亮 ' + names.length + ' 个网络', 'info');
+  } else {
+    bgaToast('当前版本不支持网络高亮', 'warn');
+  }
+}
+```
+
+并注册到 actions：`highlight: bgaHighlightNets`，在 iframe 顶部加一个「高亮将扇出的网络」按钮调用 `call('highlight')`。
 
 - [ ] **Step 3: 在 `bgaLoadComponent` 末尾调用一次 `bgaComputePlan()`**
 
