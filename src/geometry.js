@@ -162,6 +162,55 @@ function geoDogBoneFit(pitch, padDia, viaPad, trackWidth, clearance) {
   return { ok: shortfalls.length === 0, gaps: gaps, limiting: limiting, shortfalls: shortfalls };
 }
 
+/* 推荐参数：按"过孔从大到小、间距从大到小、线宽从大到小"找第一组五项全部达标的。
+ * 候选表是固定的，不做连续搜索：推荐值必须可复现、可写进文档。
+ * 0.8mm / 0.39 焊盘命中的第一组就是现行默认值，所以老用户的行为不变。 */
+var GEO_VIA_CANDIDATES = [
+  { pad: 0.4, hole: 0.2 },
+  { pad: 0.35, hole: 0.2 },
+  { pad: 0.3, hole: 0.15 },
+  { pad: 0.25, hole: 0.15 }
+];
+var GEO_CLEARANCE_CANDIDATES = [0.15, 0.10];
+var GEO_TRACK_CANDIDATES = [0.15, 0.09];
+
+function geoRecommend(pitch, padDia) {
+  if (typeof pitch !== 'number' || typeof padDia !== 'number' ||
+      !isFinite(pitch) || !isFinite(padDia) || pitch <= 0 || padDia <= 0) {
+    return { ok: false, params: null, gaps: null, notes: ['参数无效，无法给出推荐值'] };
+  }
+  for (var i = 0; i < GEO_VIA_CANDIDATES.length; i++) {
+    for (var j = 0; j < GEO_CLEARANCE_CANDIDATES.length; j++) {
+      for (var k = 0; k < GEO_TRACK_CANDIDATES.length; k++) {
+        var v = GEO_VIA_CANDIDATES[i];
+        var clr = GEO_CLEARANCE_CANDIDATES[j];
+        var w = GEO_TRACK_CANDIDATES[k];
+        var fit = geoDogBoneFit(pitch, padDia, v.pad, w, clr);
+        if (fit && fit.ok) {
+          return {
+            ok: true,
+            params: {
+              direction: 'ne',
+              viaDiameter: v.pad,
+              viaDrill: v.hole,
+              trackWidth: w,
+              clearance: clr
+            },
+            gaps: fit.gaps,
+            notes: []
+          };
+        }
+      }
+    }
+  }
+  return {
+    ok: false,
+    params: null,
+    gaps: null,
+    notes: ['这档 pitch 狗骨放不下，需要盘中孔（本轮不支持）']
+  };
+}
+
 function geoPlan(pads, opts) {
   opts = opts || {};
   // 'center' 不是对角狗骨：孔心与焊盘同心、不画短线，必须在方向表之外单独判。
@@ -289,6 +338,7 @@ if (typeof module !== 'undefined' && module.exports) {
     geoRadiusOf: geoRadiusOf,
     geoViaFitsPad: geoViaFitsPad,
     geoDogBoneFit: geoDogBoneFit,
+    geoRecommend: geoRecommend,
     geoPlan: geoPlan
   };
 }

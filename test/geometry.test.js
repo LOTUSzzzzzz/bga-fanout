@@ -404,4 +404,46 @@ test('非法入参返回 null', () => {
   assert.strictEqual(g.geoDogBoneFit(0.8, 0.39, 0.4, 0.15, undefined), null);
 });
 
+console.log('\ngeoRecommend');
+
+test('0.8mm / 0.39 焊盘：推荐值与现行默认逐项相同', () => {
+  const r = g.geoRecommend(0.8, 0.39);
+  assert.strictEqual(r.ok, true);
+  assert.deepStrictEqual(r.params, {
+    direction: 'ne', viaDiameter: 0.4, viaDrill: 0.2, trackWidth: 0.15, clearance: 0.15
+  });
+});
+
+test('0.65mm / 0.35 焊盘：0.35/0.2 孔、间距 0.10', () => {
+  const r = g.geoRecommend(0.65, 0.35);
+  assert.strictEqual(r.ok, true);
+  assert.deepStrictEqual(r.params, {
+    direction: 'ne', viaDiameter: 0.35, viaDrill: 0.2, trackWidth: 0.15, clearance: 0.10
+  });
+});
+
+test('0.5mm / 0.25 焊盘：0.25/0.15 孔、间距 0.10', () => {
+  const r = g.geoRecommend(0.5, 0.25);
+  assert.strictEqual(r.ok, true);
+  assert.deepStrictEqual(r.params, {
+    direction: 'ne', viaDiameter: 0.25, viaDrill: 0.15, trackWidth: 0.15, clearance: 0.10
+  });
+  assert.ok(Math.abs(r.gaps.padToVia - 0.103553) < 1e-5);
+});
+
+test('0.4mm / 0.20 焊盘：无解，提示需要盘中孔', () => {
+  const r = g.geoRecommend(0.4, 0.2);
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.params, null);
+  assert.strictEqual(r.gaps, null);
+  assert.ok(r.notes.some((n) => n.indexOf('盘中孔') >= 0));
+});
+
+test('非法入参：无解且给出原因', () => {
+  const a = g.geoRecommend(0, 0.39);
+  assert.strictEqual(a.ok, false);
+  assert.ok(a.notes.length > 0);
+  assert.strictEqual(g.geoRecommend(0.8, NaN).ok, false);
+});
+
 console.log('\n' + passed + ' passed');
