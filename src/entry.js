@@ -91,6 +91,9 @@ function bgaState() {
       // 最近一次切到盘中孔时自动收敛的说明（空数组 = 这一轮没有收敛）。
       // 与 warning 分开存：warning 每次重算，收敛说明只在"真的改了参数"时才有。
       vipNotes: [],
+      // 切进盘中孔之前的狗骨过孔参数（{ viaDiameter, viaDrill }）；切回狗骨方向时恢复。
+      // null = 还没切过盘中孔。
+      dogBoneVia: null,
       // 用户是否手动改过几何参数（孔径 / 盘径 / 线宽 / 间距 / 方向）。
       // false 时载入器件会自动套用推荐值；true 之后换器件不再自动套用。
       paramsDirty: false,
@@ -856,7 +859,8 @@ function bgaPadDiaMm(st) {
 function bgaFloor2(v) { return Math.floor(v * 100) / 100; }
 
 /* center 模式下把过孔参数压进焊盘，返回收敛说明（没收敛就是空数组）。
- *  - 只降不升：狗骨模式一个字都不改，切回狗骨也绝不把参数放大回去；
+ *  - 只降不升：狗骨模式一个字都不改；收敛值只属于盘中孔，切回狗骨时由
+ *    bgaSetParams 用 st.dogBoneVia 恢复切之前的那一组；
  *  - 没有器件（读不到焊盘）就不收敛 —— 上限算不出来时宁可不动作；
  *  - 退化焊盘（收敛结果 < 0.01mm）同样不动作：把盘径写成 0 比溢出更糟。 */
 function bgaConvergeVipParams(st) {
@@ -974,10 +978,23 @@ function bgaSetParams(params) {
   var st = bgaState();
   if (!params) { return st.params; }
   var p = st.params;
+  var prevDir = p.direction;
   // 几何参数交给 geometry.js 的纯函数合并：只有"真的变了"才置 paramsDirty。
   // 弹窗每次 change 都把八个字段全推过来（pushParams 不做差量），只勾了「跳过电源/地」
   // 不该被当成"用户手动改过参数"。
   if (geoMergeParams(p, params)) { st.paramsDirty = true; }
+  /* 盘中孔会把过孔参数压进焊盘（只降不升）。这组收敛值只属于盘中孔：
+   *   - 从狗骨切进盘中孔：记下切之前的盘径 / 孔径；
+   *   - 从盘中孔切回任何狗骨方向：恢复那一组，不让收敛值跟到别的方向上；
+   *   - 在盘中孔里改的值属于盘中孔，不会带到狗骨。 */
+  if (prevDir !== p.direction) {
+    if (p.direction === 'center') {
+      st.dogBoneVia = { viaDiameter: p.viaDiameter, viaDrill: p.viaDrill };
+    } else if (prevDir === 'center' && st.dogBoneVia) {
+      p.viaDiameter = st.dogBoneVia.viaDiameter;
+      p.viaDrill = st.dogBoneVia.viaDrill;
+    }
+  }
   var skipChanged = false;
   var powerChanged = false;
   var ncChanged = false;

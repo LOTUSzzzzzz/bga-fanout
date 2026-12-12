@@ -2092,18 +2092,81 @@ async function main() {
     assert.ok(st.warning.indexOf('POFV') >= 0, st.warning);
   });
 
-  await test('切回 ne：参数不被放大（仍是 0.29），收敛类 warning 清空', async function () {
+  await test('切回 ne：过孔参数恢复到切中心之前的那一组（0.4 / 0.2）', async function () {
     const { ctx, fake, st } = await loadPlanned();
     ctx.bgaSetParams({ direction: 'center', viaDiameter: 0.4 });
     assert.strictEqual(st.params.viaDiameter, 0.29);
+    assert.strictEqual(st.params.viaDrill, 0.19);
 
     ctx.bgaSetParams({ direction: 'ne' });
     assert.strictEqual(st.params.direction, 'ne');
-    assert.strictEqual(st.params.viaDiameter, 0.29, '切回狗骨不得把参数放大回去');
-    // 0.4.0 起狗骨模式也有软提示：这里孔径已被收敛成 0.19（< 0.2），会带一条板厂下限提示。
-    // 收敛类与 POFV 提示必须清空。
-    assert.ok(st.warning.indexOf('收敛') < 0, 'st.warning=' + String(st.warning));
-    assert.ok(st.warning.indexOf('POFV') < 0, 'st.warning=' + String(st.warning));
+    assert.strictEqual(st.params.viaDiameter, 0.4, '切回狗骨应恢复盘径');
+    assert.strictEqual(st.params.viaDrill, 0.2, '切回狗骨应恢复孔径');
+    // 恢复后参数回到默认值：没有任何软提示。
+    assert.strictEqual(st.warning, null, 'st.warning=' + String(st.warning));
+  });
+
+  await test('切到其它狗骨方向（nw / se / sw）同样恢复', async function () {
+    for (const dir of ['nw', 'se', 'sw']) {
+      const { ctx, st } = await loadPlanned();
+      ctx.bgaSetParams({ direction: 'center', viaDiameter: 0.4 });
+      ctx.bgaSetParams({ direction: dir });
+      assert.strictEqual(st.params.direction, dir);
+      assert.strictEqual(st.params.viaDiameter, 0.4, dir + ' 盘径');
+      assert.strictEqual(st.params.viaDrill, 0.2, dir + ' 孔径');
+    }
+  });
+
+  await test('盘中孔里改过的过孔值不带到狗骨', async function () {
+    const { ctx, st } = await loadPlanned();
+    ctx.bgaSetParams({ direction: 'center', viaDiameter: 0.4 });
+    ctx.bgaSetParams({ direction: 'center', viaDiameter: 0.25, viaDrill: 0.15 });
+    assert.strictEqual(st.params.viaDiameter, 0.25);
+    ctx.bgaSetParams({ direction: 'nw' });
+    assert.strictEqual(st.params.viaDiameter, 0.4);
+    assert.strictEqual(st.params.viaDrill, 0.2);
+  });
+
+  await test('狗骨里先改过孔值再切盘中孔，切回恢复改后的值', async function () {
+    const { ctx, st } = await loadPlanned();
+    ctx.bgaSetParams({ viaDiameter: 0.35, viaDrill: 0.2 });
+    ctx.bgaSetParams({ direction: 'center' });
+    assert.strictEqual(st.params.viaDiameter, 0.29);
+    ctx.bgaSetParams({ direction: 'se' });
+    assert.strictEqual(st.params.viaDiameter, 0.35);
+    assert.strictEqual(st.params.viaDrill, 0.2);
+  });
+
+  await test('0.5mm 器件：推荐 0.25 / 0.15 -> 盘中孔收敛 -> 切回恢复推荐值', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.params.viaDiameter, 0.25);
+    assert.strictEqual(st.params.viaDrill, 0.15);
+    ctx.bgaSetParams({ direction: 'center' });
+    assert.strictEqual(st.params.viaDiameter, 0.15, '盘中孔应把盘径收进 0.25 的焊盘');
+    // 孔径上限 = 盘径上限 0.15 − 0.1；bgaFloor2 向下取整，浮点下实际落在 0.04，这里只钉"不超过上限"。
+    assert.ok(st.params.viaDrill > 0 && st.params.viaDrill <= 0.05, '孔径=' + st.params.viaDrill);
+    ctx.bgaSetParams({ direction: 'ne' });
+    assert.strictEqual(st.params.viaDiameter, 0.25);
+    assert.strictEqual(st.params.viaDrill, 0.15);
+  });
+
+  await test('采用推荐参数后，切回狗骨不再恢复更早的那一组', async function () {
+    // 用 957 球的 0.8mm 器件：loadPlanned 的 3x3 小样本识别不出方阵，没有推荐值。
+    const { ctx, fake } = load({ frame: 'show', pins: makePins() });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    ctx.bgaSetParams({ viaDiameter: 0.3, viaDrill: 0.2 });
+    ctx.bgaSetParams({ direction: 'center' });
+    assert.strictEqual(st.params.viaDiameter, 0.29);
+    ctx.bgaRecommendParams();   // 回到狗骨并套推荐值 0.4 / 0.2
+    assert.strictEqual(st.params.direction, 'ne');
+    assert.strictEqual(st.params.viaDiameter, 0.4);
+    ctx.bgaSetParams({ direction: 'center' });
+    ctx.bgaSetParams({ direction: 'ne' });
+    assert.strictEqual(st.params.viaDiameter, 0.4, '不该恢复成 0.3');
+    assert.strictEqual(st.params.viaDrill, 0.2);
   });
 
   await test('盘中孔：先切中心再载入器件 -> 不偷偷改参数，改为报孔环溢出', async function () {
