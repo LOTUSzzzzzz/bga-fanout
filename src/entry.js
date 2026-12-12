@@ -8,7 +8,7 @@
 var BGA = {
   // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
   // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
-  version: '0.3.1',
+  version: '0.3.2',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
@@ -70,8 +70,9 @@ function bgaState() {
       lastApply: null,
       params: JSON.parse(JSON.stringify(BGA_DEFAULTS)),
       // 网络清单：netClasses 是分类结果（signal|power|ground|none），
-      // allowedNets 是弹窗里勾选框的真实来源（net -> boolean），
-      // netsDirty 记住"用户手动改过清单"，之后 skip* 开关不再覆盖它。
+      // allowedNets 是弹窗里勾选框的真实来源（net -> boolean）。
+      // netsDirty 只记录"用户手动改过清单"这件事本身（供诊断/后续功能用）：
+      // 0.3.2 起它**不再**挡住 skip* 开关 —— 那两个开关是整组批量操作，任何时候都生效。
       netClasses: {},
       allowedNets: null,
       netsDirty: false,
@@ -745,6 +746,50 @@ function bgaDefaultAllowedNets(netClasses, params) {
   return map;
 }
 
+/* 0.3.2（真机 bug）：两个"跳过"开关必须随时是**整组批量操作**。
+ * 旧写法只在"用户还没动过网络清单"（!netsDirty）时才重建 allowedNets，于是用户只要
+ * 手动勾过一次网络，`跳过电源/地` 与 `跳过无网络球` 就彻底失效：能点、能改 params、
+ * 但 geoPlan 只看 allowedNets，计划一动不动（看起来"点了没反应"）。
+ *
+ * 语义（与 bgaDefaultAllowedNets 一致，但作用在现有清单上）：
+ *   - power / ground -> params.skipPower（true = 全不扇）；
+ *   - none           -> params.skipNC；
+ *   - signal         -> 原样保留 allowed 里的值（缺失视为 false），手动勾选必须活下来。
+ * 电源/地/空网络里的手动勾选会被整组重置 —— 这是刻意的：开关就是这一组的
+ * "一键全选/全不选"，调用方据此给用户一条 toast 说明。
+ * 纯函数：返回新 map，绝不修改入参（allowed 可能是 null 或缺键）。 */
+function bgaApplyGroupOverride(allowed, netClasses, params) {
+  var p = params || BGA_DEFAULTS;
+  var skipPower = p.skipPower !== false;
+  var skipNC = p.skipNC !== false;
+  var src = allowed || {};
+  var map = {};
+  var net;
+  // 先原样抄一份：不在 netClasses 里的历史键不该被凭空丢掉（换器件前的残留选择）。
+  for (net in src) {
+    if (Object.prototype.hasOwnProperty.call(src, net)) { map[net] = !!src[net]; }
+  }
+  for (net in netClasses) {
+    if (!Object.prototype.hasOwnProperty.call(netClasses, net)) { continue; }
+    var cls = netClasses[net];
+    if (cls === 'none') { map[net] = !skipNC; }
+    else if (cls === 'power' || cls === 'ground') { map[net] = !skipPower; }
+    // signal 以外的未知分类按"保留"处理：宁可不动，也不能替用户取消勾选。
+    else { map[net] = !!src[net]; }
+  }
+  return map;
+}
+
+// 某一组网络有几个（只用于"已按开关重置 N 个…"的计数，不参与任何判断）。
+function bgaCountGroupNets(netClasses, kinds) {
+  var n = 0;
+  for (var net in netClasses) {
+    if (!Object.prototype.hasOwnProperty.call(netClasses, net)) { continue; }
+    if (kinds[netClasses[net]]) { n++; }
+  }
+  return n;
+}
+
 /* ---------------- 盘中孔（0.2.6） ----------------
  * 孔心与焊盘同心、不画短线（孔铜直接连焊盘）。代价是板厂必须做树脂塞孔 + 电镀填平，
  * 所以这里有三件事：① 参数按焊盘尺寸自动收敛（只降不升）；② 把工艺要求与溢出风险
@@ -877,22 +922,38 @@ function bgaSetParams(params) {
     p.direction = params.direction;
   }
   var skipChanged = false;
+  var powerChanged = false;
+  var ncChanged = false;
   // 部分更新：只有真的带上这个键才改。`p.skipPower = !!params.skipPower` 会让
   // "只改方向"的调用顺手把两个 skip 开关关掉（弹窗每次 change 只发变化的字段）。
   if (Object.prototype.hasOwnProperty.call(params, 'skipPower')) {
     var sp = !!params.skipPower;
-    if (sp !== p.skipPower) { p.skipPower = sp; skipChanged = true; }
+    if (sp !== p.skipPower) { p.skipPower = sp; skipChanged = true; powerChanged = true; }
   }
   if (Object.prototype.hasOwnProperty.call(params, 'skipNC')) {
     var sn = !!params.skipNC;
-    if (sn !== p.skipNC) { p.skipNC = sn; skipChanged = true; }
+    if (sn !== p.skipNC) { p.skipNC = sn; skipChanged = true; ncChanged = true; }
   }
   if (Object.prototype.hasOwnProperty.call(params, 'allowSkipConflict')) {
     p.allowSkipConflict = !!params.allowSkipConflict;
   }
-  // 用户还没手动改过清单时，skip* 开关仍然决定初始勾选；改过之后清单是权威。
-  if (skipChanged && !st.netsDirty && st.pads.length) {
-    st.allowedNets = bgaDefaultAllowedNets(st.netClasses, p);
+  /* 0.3.2 修复：skip* 开关是整组批量操作，任何时候都生效 —— 不再被 netsDirty 挡住。
+   * 旧写法（`skipChanged && !st.netsDirty`）在用户动过一次网络清单之后就让两个勾选框
+   * 彻底失效：params 变了、界面也重绘了，但 allowedNets 不动，geoPlan 的结果自然不动。
+   * 现在：power/ground 按 skipPower、none 按 skipNC 整组重置，signal 原样保留。
+   * 电源/地/空网络里的手动勾选被重置是刻意的，用 toast 明确告知（否则用户会以为
+   * 自己刚点的那个网络"丢"了）。 */
+  if (skipChanged && st.pads.length) {
+    var baseNets = st.allowedNets || bgaDefaultAllowedNets(st.netClasses, p);
+    st.allowedNets = bgaApplyGroupOverride(baseNets, st.netClasses, p);
+    if (powerChanged) {
+      var nPG = bgaCountGroupNets(st.netClasses, { power: true, ground: true });
+      if (nPG) { bgaToast('已按开关重置 ' + nPG + ' 个电源/地网络', 'info'); }
+    }
+    if (ncChanged) {
+      var nNC = bgaCountGroupNets(st.netClasses, { none: true });
+      if (nNC) { bgaToast('已按开关重置 ' + nNC + ' 个无网络球', 'info'); }
+    }
   }
   // 盘中孔：参数必须收进焊盘里（只降不升）。必须在 bgaComputePlan 之前跑，
   // 否则这一轮计划会按收敛前的盘径算出来，和实际写入的孔对不上。
