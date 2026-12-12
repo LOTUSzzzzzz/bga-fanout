@@ -364,36 +364,11 @@
   }
 
   /* ---------------- 拾取器件（0.4.2） ----------------
-   * 点「选择器件」后弹窗折叠成顶栏：按钮变「取消选择」，画布上右键也能取消。
-   * 平台没有右键事件，但弹窗与客户端同源，可以在父文档上挂 contextmenu 捕获监听。 */
+   * 点「选择器件」后弹窗折叠成顶栏：按钮变「取消选择」，点它取消并展开。 */
   var collapsedByPick = false;
-  var parentMenuDoc = null;
 
   function pickingNow(st) {
     return !!(st && st.phase === 'picking');
-  }
-
-  function onParentContextMenu() {
-    if (!pickingNow(state())) { detachParentMenu(); return; }
-    call('cancelPick');
-    render();
-  }
-
-  function attachParentMenu() {
-    if (parentMenuDoc) { return; }
-    try {
-      var doc = window.parent && window.parent.document;
-      if (doc && typeof doc.addEventListener === 'function') {
-        doc.addEventListener('contextmenu', onParentContextMenu, true);
-        parentMenuDoc = doc;
-      }
-    } catch (e) { parentMenuDoc = null; }
-  }
-
-  function detachParentMenu() {
-    if (!parentMenuDoc) { return; }
-    try { parentMenuDoc.removeEventListener('contextmenu', onParentContextMenu, true); } catch (e) { /* 忽略 */ }
-    parentMenuDoc = null;
   }
 
   function space() {
@@ -1158,12 +1133,11 @@
     // 拾取中改成操作提示：顶栏只剩这一条，用户不用猜怎么退出。
     var picking = pickingNow(st);
     var devName = comp ? (comp.designator || comp.primitiveId || '') : '';
-    el.barTitle.textContent = picking ? '点击画布上的 BGA（右键取消）'
+    el.barTitle.textContent = picking ? '点击画布上的 BGA（点「取消选择」退出）'
       : (devName ? ('BGA 自动扇出 · ' + devName) : 'BGA 自动扇出');
     el.pickBtn.textContent = picking ? '取消选择' : '选择器件';
     el.pickBtn.title = picking ? '取消选择器件，弹窗展开' : '在画布上点选目标 BGA';
     if (collapsedByPick && !picking) { collapsedByPick = false; expandDialog(); }
-    if (picking) { attachParentMenu(); } else { detachParentMenu(); }
 
     el.pUnit.value = unit;
     ['pDrill', 'pVia', 'pWidth', 'pClear'].forEach(function (id) {

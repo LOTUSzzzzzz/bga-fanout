@@ -585,7 +585,7 @@ function bgaCancelPick() {
   if (hadPick) { bgaBump(); }
 }
 
-// 弹窗发起的取消（右键 / 「取消选择」按钮）：除了收口，再给用户一句明确的反馈。
+// 弹窗发起的取消（「取消选择」按钮）：除了收口，再给用户一句明确的反馈。
 function bgaCancelPickFromUi() {
   bgaCancelPick();
   bgaToast('已取消选择器件', 'info');
@@ -599,8 +599,8 @@ function bgaRequestPick() {
     st.error = null;
     st.pickSeq = (st.pickSeq || 0) + 1;
     bgaBump();
-    // 拾取期间弹窗只折叠、不隐藏：顶栏留着「取消选择」，画布上右键也能取消。
-    bgaToast('请在画布上点击目标 BGA（右键取消）', 'info');
+    // 拾取期间弹窗只折叠、不隐藏：顶栏留着「取消选择」。
+    bgaToast('请在画布上点击目标 BGA', 'info');
     try {
       eda.pcb_SelectControl.clearSelected();
     } catch (e) { /* 忽略 */ }
@@ -632,7 +632,7 @@ function bgaOnCanvasPick() {
   bgaAsPromise(function () {
     return eda.pcb_SelectControl.getAllSelectedPrimitives();
   }).then(function (prims) {
-    // 期间用户已取消（右键 / 按钮）：迟到的结果直接丢弃，不载入、不报错。
+    // 期间用户已取消（「取消选择」按钮）：迟到的结果直接丢弃，不载入、不报错。
     if (st.pickSeq !== seq) { return null; }
     var comp = bgaPickComponent(prims || []);
     if (!comp) {

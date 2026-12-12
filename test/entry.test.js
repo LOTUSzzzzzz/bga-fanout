@@ -682,7 +682,7 @@ async function main() {
     assert.strictEqual(fake.calls.added[0].evt, 'selected');
     assert.strictEqual(fake.calls.added[0].once, true);
     assert.strictEqual(fake.calls.added[0].fn, ctx.bgaOnCanvasPick);
-    assert.strictEqual(fake.calls.toasts[0].msg, '请在画布上点击目标 BGA（右键取消）');
+    assert.strictEqual(fake.calls.toasts[0].msg, '请在画布上点击目标 BGA');
     assert.strictEqual(fake.calls.toasts[0].type, 'info');
   });
 
