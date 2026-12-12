@@ -8,7 +8,10 @@
   html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei", system-ui, sans-serif; background: #ffffff; color: #1f2328; }
   * { box-sizing: border-box; }
   body { display: flex; flex-direction: column; }
-  #bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: #5588ff; color: #ffffff; font-size: 13px; flex-wrap: wrap; }
+  /* 顶栏定高 52px（原来是 padding 撑出来的 45px）：标题 + 分隔线 + 统计项 + 按钮一行排开。 */
+  #bar { display: flex; gap: 8px; align-items: center; align-content: center; height: 52px; padding: 0 12px; background: #5588ff; color: #ffffff; font-size: 13px; flex-wrap: wrap; }
+  #barTitle { color: #ffffff; font-size: 13px; font-weight: 600; margin-right: 6px; white-space: nowrap; }
+  #bar .barDiv { flex: none; width: 1px; height: 18px; background: rgba(255, 255, 255, .35); }
   #bar .stat { color: rgba(255, 255, 255, .82); }
   #bar .stat b { color: #ffffff; font-weight: 600; }
   #bar button { background: rgba(255, 255, 255, .18); color: #ffffff; border: 1px solid rgba(255, 255, 255, .45); }
@@ -21,6 +24,11 @@
   #side input:focus, #side select:focus { outline: none; border-color: #5588ff; box-shadow: 0 0 0 2px rgba(85, 136, 255, .18); }
   #side .row { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
   #side .row input[type=checkbox] { width: auto; }
+  /* 数值输入 + 右侧「恢复默认」小圆钮：输入框让出 26px，剩下的宽度由 flex 摊平。 */
+  .fld { display: flex; gap: 6px; align-items: center; }
+  .fld input { flex: 1; min-width: 0; }
+  .rst { flex: none; width: 26px; height: 26px; padding: 0; line-height: 1; font-size: 14px; border-radius: 50%; background: #f6f8fa; color: #1f2328; border: 1px solid #d0d7de; }
+  .rst:hover { background: #eef1f4; }
   #canvasWrap { flex: 1; position: relative; background: #ffffff; min-width: 0; border-left: 1px solid #d0d7de; }
   canvas { display: block; width: 100%; height: 100%; }
   #empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #8c959f; font-size: 14px; text-align: center; padding: 0 24px; }
@@ -79,6 +87,8 @@
 </head>
 <body>
   <div id="bar">
+    <span id="barTitle">BGA 自动扇出</span>
+    <span class="barDiv" aria-hidden="true"></span>
     <span class="stat">器件 <b id="sDev">—</b></span>
     <span class="stat">信号球 <b id="sSig">0</b></span>
     <span class="stat">电源地 <b id="sPwr">0</b></span>
@@ -135,10 +145,26 @@
           <button id="ruleUndo" type="button" disabled>撤销修改</button>
         </div>
       </div>
-      <label>过孔孔径 <span class="u">(mm)</span></label><input id="pDrill" type="number" step="0.01" min="0.05">
-      <label>过孔盘径 <span class="u">(mm)</span></label><input id="pVia" type="number" step="0.01" min="0.05">
-      <label>线宽 <span class="u">(mm)</span></label><input id="pWidth" type="number" step="0.01" min="0.01">
-      <label>安全间距 <span class="u">(mm)</span></label><input id="pClear" type="number" step="0.01" min="0">
+      <label>过孔孔径 <span class="u">(mm)</span></label>
+      <div class="fld">
+        <input id="pDrill" type="number" step="0.01" min="0.05">
+        <button class="rst" id="rstDrill" type="button" title="恢复默认">↺</button>
+      </div>
+      <label>过孔盘径 <span class="u">(mm)</span></label>
+      <div class="fld">
+        <input id="pVia" type="number" step="0.01" min="0.05">
+        <button class="rst" id="rstVia" type="button" title="恢复默认">↺</button>
+      </div>
+      <label>线宽 <span class="u">(mm)</span></label>
+      <div class="fld">
+        <input id="pWidth" type="number" step="0.01" min="0.01">
+        <button class="rst" id="rstWidth" type="button" title="恢复默认">↺</button>
+      </div>
+      <label>安全间距 <span class="u">(mm)</span></label>
+      <div class="fld">
+        <input id="pClear" type="number" step="0.01" min="0">
+        <button class="rst" id="rstClear" type="button" title="恢复默认">↺</button>
+      </div>
       <label>出线方向</label>
       <select id="pDir">
         <option value="ne">右上</option><option value="nw">左上</option>
@@ -215,7 +241,9 @@
 
   var el = {};
   ['sDev', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'undoBtn', 'hlBtn', 'pUnit',
+   'barTitle',
    'pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip',
+   'rstDrill', 'rstVia', 'rstWidth', 'rstClear',
    'ruleTbl', 'rdDiMin', 'rdDiDef', 'rdDiMax', 'rdHoMin', 'rdHoDef', 'rdHoMax',
    'ruleCeil', 'ruleBtn', 'ruleUndo', 'ruleWarn', 'ruleErr', 'ruleHint', 'planWarn',
    'ruleBox',
@@ -711,6 +739,23 @@
     el[id].addEventListener('change', pushParams);
   });
 
+  /* ---------------- 恢复默认（0.3.5） ----------------
+   * 只重置被点的那一格，然后调用与手动编辑完全相同的 pushParams：
+   * skip / bump / 校验逻辑都留在沙箱那一条路上，这里不另抄一份。
+   * 默认值必须与 src/entry.js 的 BGA_DEFAULTS 一致（改动请两边同步）。
+   */
+  var PARAM_DEFAULT_MM = { pDrill: 0.2, pVia: 0.4, pWidth: 0.15, pClear: 0.15 };
+  var PARAM_RESET = { rstDrill: 'pDrill', rstVia: 'pVia', rstWidth: 'pWidth', rstClear: 'pClear' };
+
+  Object.keys(PARAM_RESET).forEach(function (btnId) {
+    var fieldId = PARAM_RESET[btnId];
+    // 按钮恒可用（mil 模式下也一样）：值按当前显示单位换算后再写进输入框。
+    el[btnId].addEventListener('click', function () {
+      el[fieldId].value = unitToDisplay(PARAM_DEFAULT_MM[fieldId], unit);
+      pushParams();
+    });
+  });
+
   el.pickBtn.addEventListener('click', function () { call('pick'); });
   el.hlBtn.addEventListener('click', function () {
     call('highlight');
@@ -871,6 +916,10 @@
     el.sDev.textContent = comp ? (comp.designator || comp.primitiveId || '—') : '—';
     el.empty.style.display = comp ? 'none' : 'flex';
     el.empty.textContent = EMPTY_TEXT;
+
+    // 顶栏标题带位号：选了器件才算「BGA 自动扇出 · U1」，没选就保持纯标题。
+    var devName = comp ? (comp.designator || comp.primitiveId || '') : '';
+    el.barTitle.textContent = devName ? ('BGA 自动扇出 · ' + devName) : 'BGA 自动扇出';
 
     el.pUnit.value = unit;
     ['pDrill', 'pVia', 'pWidth', 'pClear'].forEach(function (id) {

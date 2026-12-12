@@ -8,7 +8,7 @@
 var BGA = {
   // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
   // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
-  version: '0.3.4',
+  version: '0.3.5',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
