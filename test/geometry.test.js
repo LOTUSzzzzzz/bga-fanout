@@ -491,4 +491,10 @@ test('计划级：盘中孔 0.5mm + 盘径 0.45 -> 恰有一条相邻孔盘 plan
   assert.ok(Math.abs(planGaps[0].gap - 0.05) < 1e-9);
 });
 
+test('geoMinPadDia：空数组返回 null；全无半径走 fallback；混合取最小', () => {
+  assert.strictEqual(g.geoMinPadDia([], 0.195), null);
+  assert.strictEqual(g.geoMinPadDia([{ x: 0, y: 0 }, { x: 0.8, y: 0 }], 0.195), 0.39);
+  assert.ok(Math.abs(g.geoMinPadDia([{ x: 0, y: 0, r: 0.125 }, { x: 0.5, y: 0, r: 0.1 }], 0.195) - 0.2) < 1e-9);
+});
+
 console.log('\n' + passed + ' passed');

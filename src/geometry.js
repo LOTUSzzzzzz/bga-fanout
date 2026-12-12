@@ -211,8 +211,10 @@ function geoRecommend(pitch, padDia) {
   };
 }
 
-// 焊盘直径（mm）：取所有焊盘里最小的半径 ×2。缺半径的焊盘按 fallback 算，
-// 与逐球检查用同一套归一化（geoRadiusOf），避免"半径缺失"让计划级检查静默失效。
+// 焊盘直径（mm）：取所有焊盘里最小的半径 ×2，缺半径的焊盘按 fallback 算（与逐球检查
+// 同一套归一化 geoRadiusOf）。geoPlan 的计划级检查目前只保留不依赖焊盘直径的三对
+// （相邻孔盘 / 孔盘到线 / 线到线），所以这个返回值不影响任何一条 plan-gap；传它只是为了
+// 满足 geoDogBoneFit 的入参校验（入参必须是有限正数）。
 function geoMinPadDia(pads, fallbackRadius) {
   var min = null;
   for (var i = 0; i < pads.length; i++) {
@@ -346,6 +348,8 @@ function geoPlan(pads, opts) {
     } else {
       var fit = geoDogBoneFit(opts.pitch || 0.8, geoMinPadDia(pads, 0.195),
         opts.viaDiameter || 0.4, opts.trackWidth || 0.15, clearance);
+      // fit 只在入参不是有限正数时为 null；items 非空时 pads 非空、geoMinPadDia 不会返回
+      // null，所以这条分支当前不可达。写明这一点，是为了以后入参规则变化时不至于静默跳过。
       if (fit) {
         planShortfalls = fit.shortfalls.filter(function (s) {
           return s.key === 'viaToVia' || s.key === 'viaToTrack' || s.key === 'trackToTrack';
