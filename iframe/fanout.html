@@ -21,7 +21,7 @@
   #side input:focus, #side select:focus { outline: none; border-color: #5588ff; box-shadow: 0 0 0 2px rgba(85, 136, 255, .18); }
   #side .row { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
   #side .row input[type=checkbox] { width: auto; }
-  #canvasWrap { flex: 1; position: relative; background: #14151a; min-width: 0; }
+  #canvasWrap { flex: 1; position: relative; background: #ffffff; min-width: 0; border-left: 1px solid #d0d7de; }
   canvas { display: block; width: 100%; height: 100%; }
   #empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #8c959f; font-size: 14px; text-align: center; padding: 0 24px; }
   button { background: #f6f8fa; color: #1f2328; border: 1px solid #d0d7de; border-radius: 4px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
@@ -764,8 +764,11 @@
     st.pads.forEach(function (p) {
       ctx.beginPath();
       ctx.arc(tx(p.x), ty(p.y), badge, 0, Math.PI * 2);
-      ctx.fillStyle = '#4b5563';
+      ctx.fillStyle = '#ffffff';
       ctx.fill();
+      ctx.strokeStyle = '#8c959f';
+      ctx.lineWidth = 1;
+      ctx.stroke();
     });
 
     var plan = st.plan;
@@ -778,13 +781,13 @@
         ctx.beginPath();
         ctx.moveTo(tx(it.trace.x1), ty(it.trace.y1));
         ctx.lineTo(tx(it.trace.x2), ty(it.trace.y2));
-        ctx.strokeStyle = '#60a5fa';
+        ctx.strokeStyle = '#5588ff';
         ctx.lineWidth = 1;
         ctx.stroke();
       }
       ctx.beginPath();
       ctx.arc(tx(it.via.x), ty(it.via.y), Math.max(1.4, (it.via.r || 0.2) * s), 0, Math.PI * 2);
-      ctx.strokeStyle = '#93c5fd';
+      ctx.strokeStyle = '#5588ff';
       ctx.lineWidth = 1;
       ctx.stroke();
     });
@@ -797,7 +800,7 @@
         if (!bad[String(p.number)]) { return; }
         ctx.beginPath();
         ctx.arc(tx(p.x), ty(p.y), badge + 2, 0, Math.PI * 2);
-        ctx.strokeStyle = '#f87171';
+        ctx.strokeStyle = '#cf222e';
         ctx.lineWidth = 1.5;
         ctx.stroke();
       });
