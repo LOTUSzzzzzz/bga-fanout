@@ -1049,6 +1049,49 @@ function bgaHighlightNets() {
   }
 }
 
+/* ---------------- 0.4.1：点击冲突定位到画布 ----------------
+ * 高亮这颗球所在的网络，并把视图缩放到以它为中心的窗口。
+ * 返回 true = 定位成功（弹窗据此收起）；false = 只提示，不动视图。
+ * 永不抛：平台接口缺失或同步抛都只吞掉。 */
+function bgaLocateConflict(arg) {
+  var st = bgaState();
+  var number = (arg && arg.number !== undefined && arg.number !== null) ? String(arg.number) : '';
+  if (!st.component || !st.pads.length) {
+    bgaToast('请先选择器件', 'warn');
+    return false;
+  }
+  if (number === '*') {
+    bgaToast('计划级冲突没有可定位的球', 'info');
+    return false;
+  }
+  var pad = null;
+  for (var i = 0; i < st.pads.length; i++) {
+    if (String(st.pads[i].number) === number) { pad = st.pads[i]; break; }
+  }
+  if (!pad) {
+    bgaToast('找不到球 ' + number, 'warn');
+    return false;
+  }
+  var net = (typeof pad.net === 'string') ? pad.net : '';
+  if (net && eda.pcb_Net && typeof eda.pcb_Net.highlightNet === 'function') {
+    try { eda.pcb_Net.highlightNet(net); } catch (e) { /* 高亮失败不影响定位 */ }
+  }
+  var pitch = (st.array && st.array.ok && typeof st.array.pitch === 'number') ? st.array.pitch : 0.8;
+  var half = pitch * 20;
+  var toMil = function (v) { return eda.sys_Unit.mmToMil(v); };
+  try {
+    if (eda.dmt_EditorControl && typeof eda.dmt_EditorControl.zoomToRegion === 'function') {
+      eda.dmt_EditorControl.zoomToRegion(toMil(pad.x - half), toMil(pad.x + half),
+        toMil(pad.y - half), toMil(pad.y + half));
+    } else if (eda.pcb_Document && typeof eda.pcb_Document.navigateToRegion === 'function') {
+      eda.pcb_Document.navigateToRegion(toMil(pad.x - half), toMil(pad.x + half),
+        toMil(pad.y - half), toMil(pad.y + half));
+    }
+  } catch (e2) { /* 视图移动失败不影响高亮 */ }
+  bgaToast(net ? '已定位到球 ' + number + '（网络 ' + net + '）' : '已定位到球 ' + number, 'info');
+  return true;
+}
+
 /* ---------------- Task 10 / 13：设计规则（过孔） ----------------
  * 真机证据：0.8 mm pitch BGA 上扇出后 DRC 报
  *   过孔外径为 15.7mil，应该在 19.7mil ~ 393.7mil
@@ -1909,6 +1952,7 @@ function bgaInstallActions() {
     lowerRule: bgaLowerRuleToParams,
     writeRule: bgaWriteViaRule,
     recommend: bgaRecommendParams,
+    locate: bgaLocateConflict,
     resize: bgaResizeFrame
   };
   return st.actions;

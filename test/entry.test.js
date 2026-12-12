@@ -2524,6 +2524,110 @@ async function main() {
     assert.strictEqual(last.type, 'error');
   });
 
+  // ============ 0.4.1：点击冲突定位 ============
+
+  // 给假 eda 装上视图接口并记账。
+  // noEditorControl：没有 dmt_EditorControl；withNavigate：有 pcb_Document.navigateToRegion。
+  function attachViewApis(fake, opts) {
+    opts = opts || {};
+    const rec = { zoom: [], nav: [] };
+    if (!opts.noEditorControl) {
+      fake.eda.dmt_EditorControl = {
+        zoomToRegion: function (l, r, t, b) { rec.zoom.push([l, r, t, b]); return Promise.resolve(true); }
+      };
+    }
+    if (opts.withNavigate) {
+      fake.eda.pcb_Document = {
+        navigateToRegion: function (l, r, t, b) { rec.nav.push([l, r, t, b]); return Promise.resolve(true); }
+      };
+    }
+    return rec;
+  }
+
+  await test('locate：有网络的球 -> 高亮该网络 + 视图缩放到以它为中心 ±20 pitch', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    const rec = attachViewApis(fake);
+    const pad = st.pads[7];
+    assert.strictEqual(ctx.bgaInstallActions().locate, ctx.bgaLocateConflict, 'actions.locate 没装上');
+    assert.strictEqual(ctx.bgaLocateConflict({ number: pad.number }), true);
+    assert.deepStrictEqual(fake.calls.highlighted, [pad.net]);
+    assert.strictEqual(rec.zoom.length, 1);
+    const half = st.array.pitch * 20;
+    const mil = function (v) { return v / MIL2MM; };
+    const z = rec.zoom[0];
+    assert.ok(Math.abs(z[0] - mil(pad.x - half)) < 1e-6, 'left=' + z[0]);
+    assert.ok(Math.abs(z[1] - mil(pad.x + half)) < 1e-6, 'right=' + z[1]);
+    assert.ok(Math.abs(z[2] - mil(pad.y - half)) < 1e-6, 'top=' + z[2]);
+    assert.ok(Math.abs(z[3] - mil(pad.y + half)) < 1e-6, 'bottom=' + z[3]);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('已定位到球 ' + pad.number) >= 0, last.msg);
+    assert.ok(last.msg.indexOf(pad.net) >= 0, last.msg);
+  });
+
+  await test('locate：没有 dmt_EditorControl 时退回 pcb_Document.navigateToRegion', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    const rec = attachViewApis(fake, { noEditorControl: true, withNavigate: true });
+    assert.strictEqual(ctx.bgaLocateConflict({ number: st.pads[3].number }), true);
+    assert.strictEqual(rec.zoom.length, 0);
+    assert.strictEqual(rec.nav.length, 1);
+  });
+
+  await test('locate：无网络的球 -> 不高亮，仍移动视图，toast 不带网络名', async function () {
+    const { ctx, fake } = load({
+      frame: 'show',
+      pins: makeFinePins(14, {
+        netOf: function (row, col) { return (row === 0 && col === 0) ? '' : 'SIG_' + row + '_' + col; }
+      })
+    });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    const rec = attachViewApis(fake);
+    const pad = st.pads[0];
+    assert.strictEqual(pad.net, '');
+    assert.strictEqual(ctx.bgaLocateConflict({ number: pad.number }), true);
+    assert.strictEqual(fake.calls.highlighted.length, 0);
+    assert.strictEqual(rec.zoom.length, 1);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg, '已定位到球 ' + pad.number);
+  });
+
+  await test('locate：找不到球号 -> 只提示，不动视图，返回 false', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const rec = attachViewApis(fake);
+    assert.strictEqual(ctx.bgaLocateConflict({ number: 'ZZ99' }), false);
+    assert.strictEqual(rec.zoom.length, 0);
+    assert.strictEqual(rec.nav.length, 0);
+    assert.strictEqual(fake.calls.highlighted.length, 0);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('找不到球 ZZ99') >= 0, last.msg);
+  });
+
+  await test("locate：计划级冲突（'*'）-> 只提示，返回 false", async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const rec = attachViewApis(fake);
+    assert.strictEqual(ctx.bgaLocateConflict({ number: '*' }), false);
+    assert.strictEqual(rec.zoom.length, 0);
+    assert.strictEqual(fake.calls.highlighted.length, 0);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('计划级冲突') >= 0, last.msg);
+  });
+
+  await test('locate：没有器件 -> 提示请先选择器件，返回 false', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    ctx.bgaState();
+    const rec = attachViewApis(fake);
+    assert.strictEqual(ctx.bgaLocateConflict({ number: 'P0' }), false);
+    assert.strictEqual(rec.zoom.length, 0);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('请先选择器件') >= 0, last.msg);
+  });
+
   console.log('\n' + passed + ' passed');
 }
 
