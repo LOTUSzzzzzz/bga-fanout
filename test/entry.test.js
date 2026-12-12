@@ -138,7 +138,7 @@ function newEda(cfg) {
     // 用来证明"先把窗口改回 660，再 show"。
     frameMods: [], order: [],
     // ECO：modify 线段收到的 (id, prop)、读板时每一类图元被读了几次。
-    lineMods: [], boardReads: [], lineGets: []
+    lineMods: [], boardReads: [], lineGets: [], viaGets: []
   };
   const listeners = {};
   // 0.4.2：按 ID 选中的"板子状态"。cfg.selectByIdNoop = 返回 true 但什么也没选中（假成功）；
@@ -394,6 +394,9 @@ function newEda(cfg) {
   (cfg.boardLines || []).forEach(function (l) { liveLines[l.id] = Object.assign({}, l); });
   const liveVias = {};
   (cfg.boardVias || []).forEach(function (v) { liveVias[v.id] = Object.assign({}, v); });
+  // cfg.ecoIdsRejectAfter：前 N 次读 ID 列表正常，之后一律拒绝（模拟"删完才读不回"）
+  let lineIdReads = 0;
+  let viaIdReads = 0;
 
   eda.pcb_PrimitiveVia = {
     getAll: function () {
@@ -403,8 +406,16 @@ function newEda(cfg) {
     },
     getAllPrimitiveId: cfg.noIdsApi ? undefined : function () {
       calls.boardReads.push('viaIds');
-      if (cfg.ecoIdsReject) { return Promise.reject(new Error('via ids failed')); }
+      viaIdReads++;
+      if (cfg.ecoIdsReject || (cfg.ecoIdsRejectAfter !== undefined && viaIdReads > cfg.ecoIdsRejectAfter)) {
+        return Promise.reject(new Error('via ids failed'));
+      }
       return Promise.resolve(Object.keys(liveVias));
+    },
+    get: function (id) {
+      calls.viaGets.push(id);
+      const v = liveVias[id];
+      return Promise.resolve(v ? fakeVia(v) : undefined);
     },
     create: function (net, x, y, drill, dia) {
       calls.vias.push({ net: net, x: x, y: y, drill: drill, dia: dia });
@@ -441,12 +452,19 @@ function newEda(cfg) {
     },
     getAllPrimitiveId: cfg.noIdsApi ? undefined : function () {
       calls.boardReads.push('lineIds');
-      if (cfg.ecoIdsReject) { return Promise.reject(new Error('line ids failed')); }
+      lineIdReads++;
+      if (cfg.ecoIdsReject || (cfg.ecoIdsRejectAfter !== undefined && lineIdReads > cfg.ecoIdsRejectAfter)) {
+        return Promise.reject(new Error('line ids failed'));
+      }
       return Promise.resolve(Object.keys(liveLines));
     },
     get: function (id) {
       calls.lineGets.push(id);
+      // cfg.ecoLineGetFailAfter：前 N 次读回正常，之后返回 undefined（模拟"写完才读不回"）
       if (cfg.ecoLineGetMissing) { return Promise.resolve(undefined); }
+      if (cfg.ecoLineGetFailAfter !== undefined && calls.lineGets.length > cfg.ecoLineGetFailAfter) {
+        return Promise.resolve(undefined);
+      }
       const ln = liveLines[id];
       return Promise.resolve(ln ? fakeLine(ln) : undefined);
     },
@@ -485,6 +503,10 @@ function newEda(cfg) {
       return Promise.resolve(true);
     }
   };
+
+  // cfg.noLineApi：老客户端没有“读全部走线”的接口
+  // （ECO 读板时必须拒绝，而不是当成板上没有走线）
+  if (cfg.noLineApi) { eda.pcb_PrimitiveLine.getAll = undefined; }
 
   if (!cfg.noNetApi) {
     eda.pcb_Net = {
@@ -3271,19 +3293,21 @@ async function main() {
     assert.strictEqual(st.ecoUndo, null);
   });
 
-  await test('ECO 应用：改短失败 -> 停手，板子未改动，撤销无事可做', async function () {
+  await test('ECO 应用：改短失败 -> 停手；账在改之前就记了，撤销把线改回原端点（幂等）', async function () {
     const { ctx, fake, st } = await loadEcoBoard({ ecoModifyFail: ['bus1'] });
     await ctx.bgaEcoPreview();
     await ctx.bgaEcoApply();
     assert.strictEqual(fake.calls.vias.length, 0);
     assert.strictEqual(fake.calls.lines.length, 0);
-    assert.strictEqual(st.ecoUndo, null, '什么都没改就不留账');
+    assert.strictEqual(st.ecoUndo.cuts.length, 1, '写前落账：modify 发出之前就记了');
+    assert.ok(st.ecoUndo.aborted && st.ecoUndo.aborted.indexOf('改短失败') >= 0, String(st.ecoUndo.aborted));
     assert.strictEqual(lastToast(fake).type, 'error');
-    assert.ok(lastToast(fake).msg.indexOf('改短失败') >= 0 && lastToast(fake).msg.indexOf('未改动') >= 0, lastToast(fake).msg);
-    assert.strictEqual(fake.live.lines.bus1.y1, 1771.65);
+    assert.ok(lastToast(fake).msg.indexOf('撤销') >= 0, lastToast(fake).msg);
+    assert.strictEqual(fake.live.lines.bus1.y2, 2322.83, '板子未改动');
     await ctx.bgaEcoUndo();
     assert.strictEqual(st.ecoUndo, null);
     assert.strictEqual(fake.live.lines.bus1.y1, 1771.65);
+    assert.strictEqual(fake.live.lines.bus1.y2, 2322.83);
   });
 
   await test('ECO 应用：改短 resolve undefined -> 读回端点核对通过才算成功', async function () {
@@ -3293,13 +3317,30 @@ async function main() {
     assert.strictEqual(ok.st.ecoUndo.aborted, null);
     assert.strictEqual(ok.fake.calls.vias.length, 9);
     assert.ok(ok.fake.calls.lineGets.indexOf('bus1') >= 0, '必须读回核对');
-    // 读不回来核对 + 返回值不是对象：按"无法核对"停手
-    const blind = await loadEcoBoard({ ecoModifyUndefined: true, ecoLineGetMissing: true });
+    // 动手之前就读不回来：无法确认板子是不是还是预览时的样子 -> 不动手，要求重新预览
+    const noRead = await loadEcoBoard({ ecoModifyUndefined: true, ecoLineGetMissing: true });
+    await noRead.ctx.bgaEcoPreview();
+    await noRead.ctx.bgaEcoApply();
+    assert.strictEqual(noRead.st.ecoUndo, null, '没动手就不留账');
+    assert.strictEqual(noRead.fake.calls.lineMods.length, 0);
+    assert.ok(lastToast(noRead.fake).msg.indexOf('重新预览') >= 0, lastToast(noRead.fake).msg);
+
+    // 改短已发出、结果读不回来：账必须还在，不能说"板子未改动"
+    const blind = await loadEcoBoard({ ecoModifyUndefined: true, ecoLineGetFailAfter: 1 });
     await blind.ctx.bgaEcoPreview();
     await blind.ctx.bgaEcoApply();
-    assert.strictEqual(blind.st.ecoUndo, null);
+    assert.ok(blind.st.ecoUndo && blind.st.ecoUndo.cuts.length === 1, '账本不能丢');
+    assert.strictEqual(blind.st.ecoUndo.uncertain, true);
     assert.ok(lastToast(blind.fake).msg.indexOf('无法核对') >= 0, lastToast(blind.fake).msg);
+    assert.ok(lastToast(blind.fake).msg.indexOf('撤销') >= 0, lastToast(blind.fake).msg);
     assert.strictEqual(blind.fake.calls.vias.length, 0);
+    assert.notStrictEqual(blind.fake.live.lines.bus1.y2, 2322.83, '线确实被改短了');
+    // 平台恢复正常后撤销：改回原端点，账本清掉
+    blind.cfg.ecoModifyUndefined = null;
+    blind.cfg.ecoLineGetFailAfter = null;
+    await blind.ctx.bgaEcoUndo();
+    assert.strictEqual(blind.st.ecoUndo, null);
+    assert.strictEqual(blind.fake.live.lines.bus1.y2, 2322.83, '撤销把线改回了原端点');
   });
 
   await test('ECO 应用：窗口内线段删不掉 -> 停手，不改短、不新建', async function () {
@@ -3322,6 +3363,76 @@ async function main() {
     assert.strictEqual(fake.live.lines.bus1.y2, 2322.83);
     await ctx.bgaEcoUndo();
     assert.strictEqual(st.ecoUndo, null);
+  });
+
+  await test('ECO 应用：删线已发出后读不回 ID 列表 -> 停手，账本保留（不能说"未改动"），撤销能恢复', async function () {
+    const { ctx, fake, st } = await loadEcoBoard({
+      boardLines: [
+        { id: 'bus1', net: 'BUS', layer: 1, x1: 1088.58, y1: 1771.65, x2: 1088.58, y2: 2322.83, w: 3.937 },
+        { id: 'stub', net: 'BUS', layer: 1, x1: 1080, y1: 2100, x2: 1088.58, y2: 2100, w: 3.937 }
+      ],
+      ecoIdsRejectAfter: 1          // 快照读得到；删完线之后再读就拒绝
+    });
+    await ctx.bgaEcoPreview();
+    assert.strictEqual(st.eco.result.ok, true, st.eco.reasonText);
+    await ctx.bgaEcoApply();
+    assert.strictEqual(st.ecoUndo.delLines.length, 1, '删除已发出，账本里必须有它');
+    assert.strictEqual(st.ecoUndo.uncertain, true);
+    assert.strictEqual(fake.calls.lineMods.length, 0, '不确定时不再往下做');
+    assert.strictEqual(fake.calls.vias.length, 0);
+    assert.ok(lastToast(fake).msg.indexOf('撤销') >= 0, lastToast(fake).msg);
+    assert.strictEqual(fake.live.lines.stub, undefined, '线确实已被删');
+    await ctx.bgaEcoUndo();
+    // 重建出来的线是新图元（新 id），按几何找回来
+    const rebuilt = Object.keys(fake.live.lines).map(function (id) { return fake.live.lines[id]; }).filter(function (ln) { return ln.x1 === 1080 && ln.y2 === 2100 && ln.net === 'BUS'; });
+    assert.strictEqual(rebuilt.length, 1, '撤销重建了被删的线：' + JSON.stringify(Object.keys(fake.live.lines)));
+    assert.strictEqual(st.ecoUndo, null);
+  });
+
+  await test('ECO 应用：预览后板子被改过（要动的线被挪了）-> 写前核对不一致，停手要求重新预览', async function () {
+    const { ctx, fake, st } = await loadEcoBoard();
+    await ctx.bgaEcoPreview();
+    assert.strictEqual(st.eco.result.ok, true);
+    // 用户在画布上把这条总线挪了 0.5 mil
+    fake.live.lines.bus1.y2 = 2323.33;
+    await ctx.bgaEcoApply();
+    assert.strictEqual(fake.calls.lineMods.length, 0, '不该动它');
+    assert.strictEqual(fake.calls.vias.length, 0);
+    assert.ok(lastToast(fake).msg.indexOf('重新预览') >= 0, lastToast(fake).msg);
+    assert.strictEqual(st.ecoUndo, null, '什么都没写，不留账');
+    assert.strictEqual(fake.live.lines.bus1.y2, 2323.33);
+  });
+
+  await test('ECO：撤销卡住时可以「放弃撤销」清掉账本，之后普通「应用」恢复可用', async function () {
+    const { ctx, fake, st, cfg } = await loadEcoBoard();
+    await ctx.bgaEcoPreview();
+    await ctx.bgaEcoApply();
+    cfg.ecoDeleteFail = ['line1'];
+    await ctx.bgaEcoUndo();
+    assert.ok(st.ecoUndo && st.ecoUndo.stuck, '撤销未完成时标记 stuck');
+    await ctx.bgaApply();
+    assert.ok(lastToast(fake).msg.indexOf('ECO') >= 0, '账本在时普通「应用」仍被拦');
+    await ctx.bgaEcoForget();
+    assert.strictEqual(st.ecoUndo, null);
+    assert.strictEqual(st.eco, null);
+    cfg.ecoDeleteFail = null;
+    const before = fake.calls.vias.length;
+    await ctx.bgaApply();
+    assert.ok(fake.calls.vias.length > before, '放弃账本后普通「应用」可以写');
+  });
+
+  await test('读板：铜皮类接口缺失 -> 拒绝；铺铜读不到 -> 只标记 blind（面板提示）', async function () {
+    const noLine = await loadEcoBoard({ noLineApi: true });
+    await noLine.ctx.bgaEcoPreview();
+    assert.strictEqual(noLine.st.eco.result.ok, false);
+    assert.strictEqual(noLine.st.eco.result.reason, 'read-failed');
+    assert.ok(noLine.st.eco.reasonText.indexOf('读板失败') >= 0, noLine.st.eco.reasonText);
+    assert.strictEqual(noLine.st.eco.blind, false);
+
+    const blindPour = await loadEcoBoard({ noPourApi: true });
+    await blindPour.ctx.bgaEcoPreview();
+    assert.strictEqual(blindPour.st.eco.blind, true);
+    assert.ok(blindPour.st.eco.board.notes.some(function (n) { return n.indexOf('覆铜') >= 0; }), blindPour.st.eco.board.notes.join('|'));
   });
 
   await test('ECO 应用：读不到图元 ID 列表 -> 不动板子', async function () {

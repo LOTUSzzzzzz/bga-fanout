@@ -286,4 +286,33 @@ test('ecoTuneGroups：不在 newSegsByNet 里的网络不会被改动', () => {
   ]);
 });
 
+test('ecoTuneGroups：同一个网络出现在两个组里，前一组补的长度对后一组可见（网络名叫 __proto__ 也一样）', () => {
+  const mine = seg('__proto__', 0, 0, 10, 0);     // 可改，10 mm
+  const x = seg('X', 0, 5, 15, 5);               // 冻结，15 mm
+  const y = seg('Y', 0, 9, 20, 9);               // 冻结，20 mm
+  // 网络名叫 __proto__ 的表必须用 Object.create(null) 建（对象字面量里的 __proto__ 是设原型，不是自有属性）
+  const segsByNet = Object.create(null);
+  segsByNet.__proto__ = [mine]; segsByNet.X = [x]; segsByNet.Y = [y];
+  const newSegsByNet = Object.create(null);
+  newSegsByNet.__proto__ = [mine];
+  const candByNet = Object.create(null);
+  candByNet.__proto__ = [];
+  const res = r.ecoTuneGroups([
+    { name: 'A', nets: ['__proto__', 'X'], tolerance: 0.1 },
+    { name: 'B', nets: ['__proto__', 'Y'], tolerance: 0.1 }
+  ], segsByNet, newSegsByNet, candByNet, { clearance: 0.15 });
+  assert.strictEqual(res.ok, true);
+  // 组 A 补到 15，组 B 看到 15 再补到 20：总共只补 10，不是 15
+  const total = r.ecoNetLen(newSegsByNet['__proto__']);
+  assert.ok(Math.abs(total - 20) <= 0.1, '补后的总长 ' + total);
+  assert.deepStrictEqual(plain(res.groups[0].entries), [
+    { net: '__proto__', len: 10, added: 5, residual: 0 },
+    { net: 'X', len: 15, added: 0, residual: 0 }
+  ]);
+  assert.deepStrictEqual(plain(res.groups[1].entries), [
+    { net: '__proto__', len: 15, added: 5, residual: 0 },
+    { net: 'Y', len: 20, added: 0, residual: 0 }
+  ]);
+});
+
 console.log('\n' + passed + ' passed');

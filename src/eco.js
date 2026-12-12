@@ -591,28 +591,9 @@ function ecoRun(board, fanout, opts) {
   var after = ecoApplyChanges(board, removed, routeSegs, fanout, topLayer);
   res.removed = removed;
   res.added = after.added;
-  // 间距校验只看"这次 ECO 新造成的违例"：
-  //  - 板上原有的违例（改动前后都在）不算我们的账；
-  //  - 跨窗口线段的保留段（id 带 #）几何没动，涉及它们的违例也是原有的；
-  //  - 铺铜不拆：只有"计划铜皮（扇出孔 fv / 短线 ft）压在铺铜上"可以豁免 —— 由用户重新铺铜，
-  //    冲突检测已经把它记进 pourTouch；重布线段（n…）压到铺铜必须判失败。
-  var drcAll = ecoVerifyDrc(after.board, window, rules, perNet);
-  var drcBefore = Object.create(null);
-  var beforeList = ecoVerifyDrc(board, window, rules, perNet);
-  for (i = 0; i < beforeList.length; i++) { drcBefore[beforeList[i].a + '|' + beforeList[i].b] = true; }
-  res.drc = [];
-  for (i = 0; i < drcAll.length; i++) {
-    var dv = drcAll[i];
-    if (drcBefore[dv.a + '|' + dv.b]) { continue; }
-    if (dv.a.indexOf('#') >= 0 || dv.b.indexOf('#') >= 0) { continue; }
-    var pourKey = (dv.a.charAt(0) === 'g') ? dv.a : ((dv.b.charAt(0) === 'g') ? dv.b : null);
-    if (pourKey) {
-      // 图元 key 的首字母是类别（s 线 / v 孔），其后才是图元 id：扇出孔 fv…、扇出短线 ft…
-      var otherId = ((pourKey === dv.a) ? dv.b : dv.a).slice(1);
-      if (otherId.indexOf('fv') === 0 || otherId.indexOf('ft') === 0) { continue; }
-    }
-    res.drc.push(dv);
-  }
+  res.drc = ecoFilterNewDrc(
+    ecoVerifyDrc(after.board, window, rules, perNet),
+    ecoVerifyDrc(board, window, rules, perNet));
   res.outside = ecoOutsideDiff(board, after.board, window, removed);
   res.broken = ecoVerifyConnectivity(board, after.board, conf.victims, ecoNetGroups);
   res.contain = ecoVerifyContainment(after.added, window);
@@ -630,6 +611,41 @@ function ecoRun(board, fanout, opts) {
   if (!lengthReport.ok) { res.reason = 'length'; return res; }
   res.ok = true;
   return res;
+}
+
+// 间距校验只看"这次 ECO 新造成的违例"：
+//  - 板上原有的违例（改动前后都在）不算我们的账；
+//  - 跨窗口线段的保留段（id 带 #）几何没动：它与某个图元违例 ⇔ 原线段与那个图元在改动前就违例，
+//    所以查"原有违例"时把带 # 的 key 还原成原线段的 key；还原后查不到才是这次新造成的；
+//  - 铺铜不拆：只有"计划铜皮（扇出孔 fv / 短线 ft）压在铺铜上"可以豁免 —— 由用户重新铺铜，
+//    冲突检测已经把它记进 pourTouch；重布线段（n…）压到铺铜必须判失败。
+function ecoFilterNewDrc(drcAll, beforeList) {
+  var drcBefore = Object.create(null);
+  var i;
+  for (i = 0; i < beforeList.length; i++) { drcBefore[beforeList[i].a + '|' + beforeList[i].b] = true; }
+  var baseOf = function (key) { var h = key.indexOf('#'); return h >= 0 ? key.slice(0, h) : key; };
+  var seenBefore = function (a, b) {
+    var as = [a, baseOf(a)], bs = [b, baseOf(b)];
+    for (var x = 0; x < as.length; x++) {
+      for (var y = 0; y < bs.length; y++) {
+        if (drcBefore[as[x] + '|' + bs[y]] || drcBefore[bs[y] + '|' + as[x]]) { return true; }
+      }
+    }
+    return false;
+  };
+  var out = [];
+  for (i = 0; i < drcAll.length; i++) {
+    var dv = drcAll[i];
+    if (seenBefore(dv.a, dv.b)) { continue; }
+    var pourKey = (dv.a.charAt(0) === 'g') ? dv.a : ((dv.b.charAt(0) === 'g') ? dv.b : null);
+    if (pourKey) {
+      // 图元 key 的首字母是类别（s 线 / v 孔），其后才是图元 id：扇出孔 fv…、扇出短线 ft…
+      var otherId = ((pourKey === dv.a) ? dv.b : dv.a).slice(1);
+      if (otherId.indexOf('fv') === 0 || otherId.indexOf('ft') === 0) { continue; }
+    }
+    out.push(dv);
+  }
+  return out;
 }
 
 // 端子分布的跨度（mm）：两个端子时就是它们之间的距离。
@@ -743,6 +759,7 @@ if (typeof ECO_EXPORT === 'function') {
     ecoApplyChanges: ecoApplyChanges,
     ecoNetSegsAfter: ecoNetSegsAfter,
     ecoNetLenBefore: ecoNetLenBefore,
+    ecoFilterNewDrc: ecoFilterNewDrc,
     ecoRun: ecoRun
   });
 }

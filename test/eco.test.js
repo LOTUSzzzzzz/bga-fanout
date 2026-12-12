@@ -522,6 +522,36 @@ test('等长组只含一部分牺牲者：组外牺牲者的重布线段必须�
   assert.ok(bus1.length >= 2, 'BUS_1 的重布线段丢了：' + bus1.length);
 });
 
+test('只报新造成的违例：保留段（#）按原线段的 key 查改动前；计划铜皮压铺铜豁免、重布线段压铺铜判失败', () => {
+  const before = [
+    { a: 'p1', b: 'sbus', layer: 1, gap: 0.05, required: 0.1 },
+    { a: 'p2', b: 'sbus', layer: 1, gap: 0.05, required: 0.1 }
+  ];
+  const after = [
+    { a: 'p1', b: 'sbus#1', layer: 1, gap: 0.05, required: 0.1 },    // 原有：保留段 vs 既有焊盘
+    { a: 'p2', b: 'sbus#0', layer: 1, gap: 0.05, required: 0.1 },    // 原有：另一段保留段 vs 既有焊盘
+    { a: 'vfv3', b: 'sbus#1', layer: 1, gap: 0.05, required: 0.1 },  // 新孔 vs 保留段：改动前没有
+    { a: 'g1', b: 'vfv2', layer: 1, gap: -0.1, required: 0.1 },      // 计划孔压铺铜：豁免（pourTouch）
+    { a: 'g1', b: 'sn1', layer: 1, gap: 0.05, required: 0.1 }        // 重布线段压铺铜：判失败
+  ];
+  const out = eco.ecoFilterNewDrc(after, before);
+  assert.deepStrictEqual(plain(out.map((d) => d.a + '|' + d.b)), ['vfv3|sbus#1', 'g1|sn1']);
+});
+
+test('牺牲者网络的端子在另一层（底层贴片焊盘经通孔接到顶层线）：multi-layer', () => {
+  const fanout = makeFanout(4);
+  const board = makeBoard(fanout);
+  board.pads.push({ id: 'pa', x: -5, y: 0.4, r: 0.1, net: 'XL', comp: 'J', layer: 1, shape: 'circle' });
+  board.pads.push({ id: 'p2', x: 0.2, y: 0.4, r: 0.1, net: 'XL', comp: 'J', layer: 2, shape: 'circle' });
+  board.segs.push({ id: 'a', net: 'XL', layer: 1, w: 0.1, x1: -5, y1: 0.4, x2: 0, y2: 0.4 });
+  board.vias.push({ id: 'v', x: 0, y: 0.4, r: 0.2, drill: 0.1, net: 'XL' });
+  const res = eco.ecoRun(board, fanout, OPTS);
+  assert.strictEqual(res.ok, false);
+  assert.strictEqual(res.reason, 'multi-layer');
+  assert.deepStrictEqual(plain(res.multiLayerNets), ['XL']);
+  assert.deepStrictEqual(plain(res.removed), []);
+});
+
 test('跨层换线的牺牲者（窗口内被拆线段在多层）：multi-layer，不带任何改动', () => {
   const fanout = makeFanout(4);
   const board = makeBoard(fanout);

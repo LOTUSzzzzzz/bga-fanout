@@ -228,6 +228,7 @@
           <button id="ecoUndo" type="button" disabled>撤销</button>
         </div>
         <div class="row"><input id="ecoDiff" type="checkbox" checked><span>差分对不拆（按网络名识别）</span></div>
+        <div class="row"><button id="ecoForget" type="button" style="display:none">放弃撤销（手动清理）</button></div>
         <div id="ecoInfo"></div>
       </div>
       <div id="planWarn"></div>
@@ -303,7 +304,7 @@
    'ruleTbl', 'rdDiMin', 'rdDiDef', 'rdDiMax', 'rdHoMin', 'rdHoDef', 'rdHoMax',
    'ruleCeil', 'ruleBtn', 'ruleUndo', 'ruleWarn', 'ruleErr', 'ruleHint', 'planWarn',
    'ruleBox', 'recBtn', 'stats',
-   'ecoBox', 'ecoPrev', 'ecoApply', 'ecoUndo', 'ecoInfo', 'ecoDiff',
+   'ecoBox', 'ecoPrev', 'ecoApply', 'ecoUndo', 'ecoInfo', 'ecoDiff', 'ecoForget',
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
@@ -916,6 +917,7 @@
   el.ecoApply.addEventListener('click', function () { call('ecoApply'); render(); });
   el.ecoUndo.addEventListener('click', function () { call('ecoUndo'); render(); });
   el.ecoDiff.addEventListener('change', function () { call('ecoOption', { protectDiff: el.ecoDiff.checked }); render(); });
+  el.ecoForget.addEventListener('click', function () { call('ecoForget'); render(); });
   el.hlBtn.addEventListener('click', function () {
     call('highlight');
     render();
@@ -1121,6 +1123,9 @@
       var nets = res.pourTouch.map(function (p) { return (p.net || '无网络') + '×' + p.hits; }).join('、');
       lines.push('新铜皮落在铺铜边框内：' + nets + '。应用后必须重新铺铜，否则可能与这些网络短路。');
     }
+    if (eco.blind) {
+      lines.push('有铺铜 / 禁布区没读进模型：重布线可能压在铜皮上，应用后必须重新铺铜并跑 DRC。');
+    }
     var notes = (eco.board && eco.board.notes) || [];
     if (notes.length) { lines.push('读板备注：' + notes.join('；')); }
     return lines.join('\n');
@@ -1321,9 +1326,15 @@
       st.actions && typeof st.actions.ecoApply === 'function') || ecoBusy;
     el.ecoApply.title = ecoRes && !ecoRes.ok ? '校验未通过，没有改动可应用' : '把拆线重连与扇出写入 PCB（可撤销）';
     el.ecoUndo.disabled = !(st.ecoUndo && st.actions && typeof st.actions.ecoUndo === 'function') || ecoBusy;
-    el.ecoInfo.className = (ecoRes && !ecoRes.ok) ? 'bad' : '';
+    el.ecoInfo.className = (ecoRes && (!ecoRes.ok || st.eco.blind)) ? 'bad' : '';
     el.ecoInfo.textContent = ecoRes ? ecoText(ecoRes, st.eco, !!st.ecoUndo)
       : '读板上图元，看新扇出会压到哪些已有走线；只在窗口内让路。';
+    // 撤销卡住（中断过 / 有失败项 / 账本不完整）时给一个出口：放弃账本，板子上的残留手动清理
+    var ledger = st.ecoUndo || null;
+    var stuck = !!(ledger && (ledger.stuck || ledger.aborted || ledger.uncertain || ledger.incomplete));
+    el.ecoForget.style.display = stuck ? '' : 'none';
+    el.ecoForget.disabled = !stuck || ecoBusy || !(st.actions && typeof st.actions.ecoForget === 'function');
+    el.ecoForget.title = '不再尝试恢复：清掉撤销账本，板子上可能残留 ECO 写出的图元，请手动检查';
     el.ecoDiff.checked = st.ecoProtectDiff !== false;
     el.ecoDiff.disabled = ecoBusy || !(st.actions && typeof st.actions.ecoOption === 'function');
     el.ecoDiff.title = '取消后差分对会按单端重布：连通性不变，但耦合与阻抗会变';

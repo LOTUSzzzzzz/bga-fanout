@@ -205,15 +205,15 @@ ecoRouteTree(obstacles, tree, dst, o) → 同上（多源：tree 是已连通的
 ## 7. 测试
 
 - `test/eco-harness.js`：按顺序加载 `src/eco-*.js` 与 `src/eco.js`，收集导出。`loadEco` 在 vm 上下文里跑（隔离；那里的类型化数组访问慢一个量级，**不能用来量耗时**）；`loadEcoMain` 在主 realm 跑，只给性能试跑用。
-- `test/eco-geom.test.js`（17）、`eco-route.test.js`（28）、`eco-length.test.js`（17）、`eco-window.test.js`（35）、`eco-verify.test.js`（36）、`eco.test.js`（26，含 60 个随机种子的性质测试）。
+- `test/eco-geom.test.js`（17）、`eco-route.test.js`（28）、`eco-length.test.js`（18）、`eco-window.test.js`（37）、`eco-verify.test.js`（36）、`eco.test.js`（28，含 60 个随机种子的性质测试）。
 - 端到端测试里的间距 / 连通 / 窗口外不变用测试文件自己写的几何与重建逻辑独立重算，不调用引擎的 `ecoGap` / `ecoApplyChanges`。
-- `test/entry.test.js`：接入层 22 条 ECO 用例（读板、预览、应用、撤销、各失败路径）。
+- `test/entry.test.js`：接入层 27 条 ECO 用例（读板、预览、应用、撤销、各失败路径）。测试优先加载 `js/index.js`，**跑之前必须先 `.\pack.ps1`**，否则测的是旧产物。
 - `.superpowers/sdd/eco-iframe-smoke.cjs`：弹窗 ECO 面板冒烟（不提交，`.superpowers/` 已 ignore）。
 
 ## 8. 接入扩展
 
 - `pack.ps1` 按 §5 的顺序拼入六个 `eco-*.js`（缺失的文件跳过并提示）。
-- 入口动作 `ecoPreview` / `ecoApply` / `ecoUndo` / `ecoOption`（差分对是否受保护，改了选项旧的预览结果失效）；面板在弹窗左下角，叠加层画窗口、已有走线 / 过孔 / 焊盘、铺铜、被拆图元、保留段、新线段。
+- 入口动作 `ecoPreview` / `ecoApply` / `ecoUndo` / `ecoOption`（差分对是否受保护，改了选项旧的预览结果失效）/ `ecoForget`（放弃撤销账本）；面板在弹窗左下角，叠加层画窗口、已有走线 / 过孔 / 焊盘、铺铜、被拆图元、保留段、新线段。
 - **读板**（`bgaReadBoardModel`）：走线、过孔、覆铜边框、折线、弧线、填充、区域、焊盘（`pcb_PrimitivePad.getAll`，老客户端退回逐器件读引脚）。弧线按弦 + 弓高加粗当锁定线段；折线拆成锁定线段；填充与"禁止走线 / 禁止内电层 / 跟随区域规则"的区域当锁定多边形；`primitiveLock` 为真的走线 / 过孔标 `locked`。
   - 铜皮类图元读不到（超时 / 抛错 / 返回值不是数组 / 坐标或层读不到）→ `read-failed`，整个 ECO 拒绝；
   - 读不到外形的焊盘：离窗口 5 mm 以内 → 拒绝；更远 → 只记备注。
@@ -242,7 +242,7 @@ ecoRouteTree(obstacles, tree, dst, o) → 同上（多源：tree 是已连通的
 
 ## 10. 实现状态（2026-12-12）
 
-- 提交：`afe5319` 规格 v1 → `f80ac8d` 几何 → `f704dec` 路由 → `e2f6062` 等长 → `46f9674` 校验 → `db0aa07` 窗口 → `6bf3238` 编排与接入 → `959f430` 按两轮评审收紧 → 性能与预算（可达性预检、加权 A*、搜索预算）。
-- 测试：386 条（geometry 60、rule 14、units 13、entry 140、eco 六套 159）+ 弹窗冒烟，全绿。
+- 提交：`afe5319` 规格 v1 → `f80ac8d` 几何 → `f704dec` 路由 → `e2f6062` 等长 → `46f9674` 校验 → `db0aa07` 窗口 → `6bf3238` 编排与接入 → `959f430` 按两轮评审收紧 → `7e85884` 性能与预算 → `cbba569` 差分对开关 → 复核评审后的修复（真正的写前落账、写前核对板子、端子过孔下标错配、跨层判据、保留段违例过滤）。
+- 测试：396 条（geometry 60、rule 14、units 13、entry 145、eco 六套 164）+ 弹窗冒烟，全绿。
 - 规模试跑（主 realm，`.superpowers/sdd/eco-scale-run.cjs`，不提交）：20×20 0.8 mm BGA + 4 条穿阵总线 0.4 s 通过；8 条横线 0.7 s 报 `unroutable`（单层上只有最外侧两条能绕行）；同层横竖交叉 0.9 s 报 `budget`；30×30 + 8 条 0.9 s 报 `budget`；20×20 0.5 mm + 4 条 0.17 s 通过。搜索预算把最坏情况压在 1 s 左右。
 - 未经真机验证：平台写入接口的真实返回形状、`getAllPinsByPrimitiveId` / `pcb_PrimitivePad.getAll` 的字段、`IPCB_Polygon.discretize()` 在运行时的可用性、沙箱里的 TypedArray 与整体速度、弧线角度单位。

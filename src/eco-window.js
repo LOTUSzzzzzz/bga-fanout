@@ -339,7 +339,9 @@ function ecoWinGraphOfNet(net, prims, cls, window) {
     items.push({ net: net, shape: ecoShapeOfPad(padIn[i]), layers: ecoWinLayersOf(padIn[i].layer), term: pads[i], segLayer: null });
   }
   for (i = 0; i < vias.length; i++) {
-    items.push({ net: net, shape: ecoShapeOfVia(prims.vias[i]), layers: null, term: vias[i], segLayer: null });
+    // 形状取自端子本身：vias 是"端子过孔"子集，与 prims.vias（全量）下标不对齐，
+    // 用 prims.vias[i] 会把别的过孔的形状配到这个端子上（连通图与悬空判定都会错）。
+    items.push({ net: net, shape: ecoShapeOfVia(vias[i]), layers: null, term: vias[i], segLayer: null });
   }
   for (i = 0; i < removedSegs.length; i++) {
     var rs = ecoWinItemOf('s', removedSegs[i]);
@@ -382,9 +384,9 @@ function ecoWinGraphOfNet(net, prims, cls, window) {
   var found = [];
   for (i = 0; i < order.length; i++) {
     if (order[i].terminals.length < 2) { continue; }
-    // 层：优先用被拆线段原来的层（重布不换层）；没有线段时用端子层。
-    var layers = ecoWinUniqueSorted(order[i].segLayers);
-    if (!layers.length) { layers = ecoWinUniqueSorted(order[i].termLayers); }
+    // 层：被拆线段原来的层 + 非通孔端子的层（重布不换层）。跨层的块由编排层报 multi-layer 拒绝：
+    // 只按被拆线段的层判会漏掉"线在一层、端子在另一层"的块 —— 在一层上重布会拉出一条够不到端子的废线。
+    var layers = ecoWinUniqueSorted(order[i].segLayers.concat(order[i].termLayers.filter(function (l) { return l != null; })));
     found.push({ terminals: order[i].terminals, layers: layers, first: order[i].first });
   }
   found.sort(function (a, b) { return a.first - b.first; });

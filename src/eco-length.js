@@ -135,7 +135,7 @@ function ecoTuneGroups(groups, segsByNet, newSegsByNet, candByNet, o) {
   var opts = o || {};
   // 同一个网络出现在多个组里时，后面的组要看到前面的组已经补上的长度；
   // segsByNet 是调用方给的快照（不会跟着新段数组变），所以补上的长度单独记在这里。
-  var tuned = {};
+  var tuned = Object.create(null);
   for (var g = 0; g < list.length; g++) {
     var grp = list[g];
     var nets = grp.nets || [];

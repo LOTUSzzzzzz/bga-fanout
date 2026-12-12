@@ -444,6 +444,32 @@ test('ecoInsideGraph：不足 2 个端子的被拆图元进 dangling（编排层
   assert.deepStrictEqual(ok.dangling, []);
 });
 
+test('ecoInsideGraph：被拆过孔与端子过孔混排时，悬空判定不受板上顺序影响（形状取自端子本身）', () => {
+  const s = seg('s', 'A', 1, -0.9, -0.9, 0.7, 0.5);          // 窗口内
+  const vR = via('vR', 0.7, 0.5, 'A', 0.2);                   // 只碰 s -> 被拆
+  const vT1 = via('vT1', -0.9, -0.9, 'A', 0.2);               // 伸到窗口外 -> 端子，碰 s
+  const vT2 = via('vT2', 1.15, 1.15, 'A', 0.2);               // 伸到窗口外 -> 端子，谁也不碰
+  for (const order of [[vR, vT1, vT2], [vT1, vT2, vR], [vT2, vR, vT1]]) {
+    const g = plain(w.ecoInsideGraph(board({ segs: [s], vias: order }), WIN, ['A'])).A;
+    assert.deepStrictEqual(g.dangling.slice().sort(), ['ss', 'vvR'], 'order ' + order.map((v) => v.id).join(','));
+    assert.deepStrictEqual(g.vias.map((v) => v.id).sort(), ['vT1', 'vT2']);
+    assert.strictEqual(g.blocks.length, 0, '两个互不相连的端子不成块');
+  }
+});
+
+test('ecoInsideGraph：块的层 = 被拆线段的层 ∪ 非通孔端子的层', () => {
+  const port = seg('1', 'A', 1, -2, 0, 0, 0);       // 跨窗口：端口 (-1, 0)，被拆段在顶层
+  const v = via('1', 0, 0, 'A', 0.2);               // 通孔端子
+  const p2 = pad('2', 0.2, 0, 'A', 2);              // 底层贴片焊盘，贴着过孔
+  const g = plain(w.ecoInsideGraph(board({ segs: [port], vias: [v], pads: [p2] }), WIN, ['A'])).A;
+  assert.strictEqual(g.blocks.length, 1);
+  assert.deepStrictEqual(g.blocks[0].layers, [1, 2], '顶层线 + 底层焊盘：跨层');
+  // 只有通孔端子时层不变
+  const thru = pad('3', 0.2, 0, 'A', null);
+  const g2 = plain(w.ecoInsideGraph(board({ segs: [port], vias: [v], pads: [thru] }), WIN, ['A'])).A;
+  assert.deepStrictEqual(g2.blocks[0].layers, [1]);
+});
+
 test('ecoInsideGraph：锁定的过孔是端子；窗口外的锁定线段不进 lockedSegs', () => {
   const far = seg('1', 'A', 1, 5, 5, 6, 5);
   far.locked = true;

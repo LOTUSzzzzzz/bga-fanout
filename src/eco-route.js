@@ -433,14 +433,18 @@ function ecoBlockAlong(mask, seg, keep) {
 /* ---------------- 对外接口 ---------------- */
 
 // 把障碍列表装进空间哈希；条目上带着 layers / net / clearance，精确校验时要靠它们。
+// h.maxClearance：这些障碍里最大的自带间距（候选查询框要按它外扩，否则可能漏候选）。
 function ecoHashOf(obstacles, cell) {
   var h = ecoHashNew(cell || 0.5);
+  var maxClr = 0;
   for (var i = 0; i < obstacles.length; i++) {
     var e = h.insert('o' + i, obstacles[i].shape);
     e.layers = obstacles[i].layers;
     e.net = obstacles[i].net;
     e.clearance = obstacles[i].clearance;
+    if (typeof e.clearance === 'number' && e.clearance > maxClr) { maxClr = e.clearance; }
   }
+  h.maxClearance = maxClr;
   return h;
 }
 
@@ -489,6 +493,9 @@ function ecoRouteCore(obstacles, sources, dst, o) {
   var retries = 0;
   // 候选查询框按"最大的障碍间距"外扩；端点格不能被重试屏蔽掉。
   var maxClr = clearance;
+  if (staticHash && typeof staticHash.maxClearance === 'number' && staticHash.maxClearance > maxClr) {
+    maxClr = staticHash.maxClearance;
+  }
   for (i = 0; i < obs.length; i++) {
     if (typeof obs[i].clearance === 'number' && obs[i].clearance > maxClr) { maxClr = obs[i].clearance; }
   }

@@ -73,6 +73,7 @@ function bgaState() {
       eco: null,
       ecoUndo: null,
       ecoBusy: false,
+      applyBusy: false,
       // 差分对默认不拆（规格 §2.2）。用户可以在 ECO 面板取消勾选：取消后差分对按单端重布
       //（连通性不变，但耦合与阻抗会变），结果里照常校验间距与连通。
       ecoProtectDiff: true,
@@ -1900,6 +1901,10 @@ function bgaApply() {
     bgaToast('板子上已有 ECO 写出的扇出：请先在 ECO 面板点「撤销」', 'warn');
     return Promise.resolve();
   }
+  if (st.ecoBusy || st.applyBusy) {
+    bgaToast('正在执行其它写入，请稍候', 'warn');
+    return Promise.resolve();
+  }
   var plan = st.plan;
   var items = (plan && plan.items) ? plan.items : [];
   if (!items.length) {
@@ -1932,7 +1937,9 @@ function bgaApply() {
 
   var toMil = function (v) { return eda.sys_Unit.mmToMil(v); };
   var acc = { viaOk: 0, lineOk: 0, viaFail: 0, lineFail: 0, viaIds: [], lineIds: [] };
+  st.applyBusy = true;
   return bgaWriteBatch(st, list, toMil, acc).then(function () {
+    st.applyBusy = false;
     var failed = acc.viaFail + acc.lineFail;
     var msg = '已生成 ' + acc.viaOk + ' 个过孔、' + acc.lineOk + ' 段短线' + (failed ? '，失败 ' + failed : '');
     bgaToast(msg, failed ? 'warn' : 'success');
@@ -1947,6 +1954,7 @@ function bgaApply() {
   }, function (e) {
     // 单条从不 reject，走到这里只能是批次机制自身出错：兜住它，调用方永远拿不到 rejection。
     var text = bgaErrText(e);
+    st.applyBusy = false;
     bgaLogLine('[bga-fanout] 写入异常：' + text);
     bgaToast('写入失败：' + text, 'error');
   });
@@ -2067,7 +2075,7 @@ function bgaEcoIdMap(getIds) {
   if (typeof getIds !== 'function') { return Promise.resolve(null); }
   return bgaEcoCall(getIds).then(function (list) {
     if (!Array.isArray(list)) { return null; }
-    var map = {};
+    var map = Object.create(null);
     for (var i = 0; i < list.length; i++) { map[String(list[i])] = true; }
     return map;
   });
@@ -2200,16 +2208,28 @@ function bgaReadBoardModel(window) {
   };
   // 读一类图元。copper = true 表示这一类是铜皮：读不到就不能判断间距，整次 ECO 拒绝。
   // each 可以返回 promise（逐器件读引脚），由这里串进同一条链。
-  var read = function (name, fn, each, copper) {
+  // soft：读不到不拒绝整个 ECO，但标记 board.blind（面板红字提示）。
+  // 铜皮类（走线 / 过孔 / 折线 / 弧线 / 填充 / 焊盘）接口缺失或读失败一律 fatal：
+  // 看不见板子却去改板子比不做危险。
+  var softFail = function (key, msg) {
+    board.blind = true;
+    noteOnce(key, msg + '（未纳入判断）');
+  };
+  var read = function (name, fn, each, copper, soft) {
     chain = chain.then(function () {
       if (typeof fn !== 'function') {
-        noteOnce('noapi:' + name, '当前版本没有' + name + '接口，未纳入判断');
+        var noapi = '当前版本没有' + name + '接口';
+        if (copper) { fatal(noapi + '，无法判断间距'); }
+        else if (soft) { softFail('noapi:' + name, noapi); }
+        else { noteOnce('noapi:' + name, noapi + '，未纳入判断'); }
         return null;
       }
       return bgaEcoCall(fn).then(function (list) {
         if (!Array.isArray(list)) {
           var msg = (list === BGA_ECO_TIMEOUT) ? ('读' + name + '超时') : ('读' + name + '的返回值不是数组');
-          if (copper) { fatal(msg + '，无法判断间距'); } else { noteOnce('read:' + name, msg); }
+          if (copper) { fatal(msg + '，无法判断间距'); }
+          else if (soft) { softFail('read:' + name, msg); }
+          else { noteOnce('read:' + name, msg); }
           return null;
         }
         var seqChain = Promise.resolve();
@@ -2217,8 +2237,10 @@ function bgaReadBoardModel(window) {
           (function (item) {
             seqChain = seqChain.then(function () {
               return bgaAsPromise(function () { return each(item); }).then(null, function (e) {
-                var msg = '读' + name + '时出错：' + bgaErrText(e);
-                if (copper) { fatal(msg); } else { noteOnce('err:' + name, msg); }
+                var emsg = '读' + name + '时出错：' + bgaErrText(e);
+                if (copper) { fatal(emsg); }
+                else if (soft) { softFail('err:' + name, emsg); }
+                else { noteOnce('err:' + name, emsg); }
               });
             });
           })(list[k]);
@@ -2274,9 +2296,9 @@ function bgaReadBoardModel(window) {
   read('覆铜边框', pourApi && pourApi.getAll ? function () { return pourApi.getAll(); } : null, function (p) {
     var pts = bgaEcoPoints(bgaEcoState(p, 'getState_ComplexPolygon', 'complexPolygon'), mm);
     var layerRaw = bgaEcoState(p, 'getState_Layer', 'layer');
-    if (!pts || pts.length < 3 || !bgaEcoIsNum(layerRaw)) { noteOnce('pour', '有覆铜读不到轮廓或所在层，已跳过'); return; }
+    if (!pts || pts.length < 3 || !bgaEcoIsNum(layerRaw)) { softFail('pour', '有覆铜读不到轮廓或所在层'); return; }
     board.pours.push({ id: idOf(p, 'G'), net: netOf(p), layer: layerRaw, pts: pts, kind: 'pour' });
-  }, false);
+  }, false, true);
 
   var polyApi = eda.pcb_PrimitivePolyline;
   read('折线', polyApi && polyApi.getAll ? function () { return polyApi.getAll(); } : null, function (pl) {
@@ -2311,7 +2333,7 @@ function bgaReadBoardModel(window) {
     if (chord > 1e-9 && ang > 1e-9) {
       var aDeg = Math.min(ang, 360) * Math.PI / 180;
       var aRad = Math.min(ang, 2 * Math.PI - 0.01);
-      inflate = Math.max((chord / 2) * Math.tan(aDeg / 4), (chord / 2) * Math.tan(aRad / 4));
+      inflate = Math.min(chord / 2, Math.max((chord / 2) * Math.tan(aDeg / 4), (chord / 2) * Math.tan(aRad / 4)));
     }
     board.segs.push({
       id: idOf(arc, 'AR') + '_0', net: netOf(arc), layer: layerRaw,
@@ -2337,7 +2359,7 @@ function bgaReadBoardModel(window) {
     if (list.indexOf(5) < 0 && list.indexOf(8) < 0 && list.indexOf(9) < 0) { return; }
     var pts = bgaEcoPoints(bgaEcoState(rg, 'getState_ComplexPolygon', 'complexPolygon'), mm);
     var layerRaw = bgaEcoState(rg, 'getState_Layer', 'layer');
-    if (!pts || pts.length < 3 || !bgaEcoIsNum(layerRaw)) { noteOnce('region', '有禁止走线的区域读不到轮廓，已跳过'); return; }
+    if (!pts || pts.length < 3 || !bgaEcoIsNum(layerRaw)) { softFail('region', '有禁止走线的区域读不到轮廓或所在层'); return; }
     board.pours.push({ id: 'region_' + idOf(rg, 'RG'), net: '', layer: layerRaw, pts: pts, kind: 'region', locked: true });
   }, false);
 
@@ -2503,7 +2525,7 @@ function bgaEcoPreview() {
         });
       }
       st.eco = {
-        board: board, result: result, window: win.window,
+        board: board, result: result, window: win.window, blind: !!board.blind,
         reasonText: result.ok ? '通过' : bgaEcoReasonText(result)
       };
       if (result.ok) {
@@ -2516,6 +2538,7 @@ function bgaEcoPreview() {
       return st.eco;
     })
     .catch(function (e) {
+      st.eco = null;   // 异常时不能留着上一份 ok=true 的结果继续应用
       bgaLogLine('[bga-fanout] ECO 预览异常：' + bgaErrText(e));
       bgaToast('ECO 预览失败：' + bgaErrText(e), 'error');
       return null;
@@ -2546,52 +2569,88 @@ function bgaEcoEndsMatch(a, b) {
     Math.abs(a.x2 - b.x2) <= BGA_ECO_COORD_TOL && Math.abs(a.y2 - b.y2) <= BGA_ECO_COORD_TOL;
 }
 
-// 跨窗口线段逐条处理（不能并行：每条都要读回核对）：改短到第一段保留段，再补建其余保留段。
-// 改短一核对上就立刻记账 —— 后面补建失败时，撤销必须能把这条线改回去。
+// 读回一个过孔的位置与尺寸（mil）。读不到返回 null。
+function bgaEcoViaState(viaApi, id) {
+  if (typeof viaApi.get !== 'function') { return Promise.resolve(null); }
+  return bgaEcoCall(function () { return viaApi.get(id); }).then(function (v) {
+    if (!v || v === BGA_ECO_TIMEOUT) { return null; }
+    var s = {
+      x: bgaEcoState(v, 'getState_X', 'x'), y: bgaEcoState(v, 'getState_Y', 'y'),
+      diameter: bgaEcoState(v, 'getState_Diameter', 'diameter'),
+      hole: bgaEcoState(v, 'getState_HoleDiameter', 'holeDiameter')
+    };
+    if (!bgaEcoIsNum(s.x) || !bgaEcoIsNum(s.y) || !bgaEcoIsNum(s.diameter)) { return null; }
+    return s;
+  });
+}
+
+// 逐条核对（任何一条不一致就抛 ecoAbort）。check 返回 promise。
+function bgaEcoVerifyEach(list, check) {
+  var i = 0;
+  var next = function () {
+    if (i >= list.length) { return Promise.resolve(); }
+    return check(list[i++]).then(next);
+  };
+  return next();
+}
+
+// 跨窗口线段逐条处理（不能并行：每条都要读回核对）：
+//   核对线段还是预览时的样子 -> 写前落账 -> 改短到第一段保留段 -> 读回端点核对 -> 补建其余保留段。
+// 账在 modify 发出之前就记：之后无论核对不上、补建失败还是超时，撤销都能把它改回原始端点（幂等）。
 function bgaEcoCuts(cuts, lineApi, rawSeg, toMil, log) {
   var i = 0;
   var next = function () {
     if (i >= cuts.length) { return Promise.resolve(); }
     var r = cuts[i++];
     var keep = r.keep;
+    var raw = rawSeg[r.id] || null;
     var want = { x1: toMil(keep[0].x1), y1: toMil(keep[0].y1), x2: toMil(keep[0].x2), y2: toMil(keep[0].y2) };
-    var ret = null;
-    return bgaEcoCall(function () {
-      return lineApi.modify(r.id, { startX: want.x1, startY: want.y1, endX: want.x2, endY: want.y2 });
+    return bgaEcoLineEnds(lineApi, r.id).then(function (before) {
+      if (!raw || !before || !bgaEcoEndsMatch(before, raw)) {
+        throw { ecoAbort: '跨窗口线段 ' + r.id + ' 与预览时不一致（板子已变化），请重新预览' };
+      }
+      log.cuts.push({ id: r.id, raw: raw, done: false });   // 写前落账
+      return bgaEcoCall(function () {
+        return lineApi.modify(r.id, { startX: want.x1, startY: want.y1, endX: want.x2, endY: want.y2 });
+      });
     }).then(function (v) {
-      ret = v;
       if (v === false) { throw { ecoAbort: '跨窗口线段 ' + r.id + ' 改短失败' }; }
-      return bgaEcoLineEnds(lineApi, r.id);
-    }).then(function (ends) {
-      if (ends && !bgaEcoEndsMatch(ends, want)) { throw { ecoAbort: '跨窗口线段 ' + r.id + ' 改短后端点核对不上' }; }
-      var blind = (ends === null) && (ret === undefined || ret === null || ret === BGA_ECO_TIMEOUT);
-      if (blind) { throw { ecoAbort: '跨窗口线段 ' + r.id + ' 改短结果无法核对' }; }
-      if (ends === null) { log.unknown++; }
-      log.cuts.push({ id: r.id, raw: rawSeg[r.id] || null, done: false });
-      var k = 1;
-      var addNext = function () {
-        if (k >= keep.length) { return Promise.resolve(); }
-        var kp = keep[k++];
-        return bgaEcoCall(function () {
-          return lineApi.create(r.net, r.layer, toMil(kp.x1), toMil(kp.y1), toMil(kp.x2), toMil(kp.y2), toMil(r.w));
-        }).then(function (cv) {
-          if (cv === false) { throw { ecoAbort: '跨窗口线段 ' + r.id + ' 的保留段补建失败' }; }
-          if (cv === undefined || cv === null || cv === BGA_ECO_TIMEOUT) { log.unknown++; }
-          return addNext();
-        });
-      };
-      return addNext();
+      return bgaEcoLineEnds(lineApi, r.id).then(function (ends) {
+        if (ends && !bgaEcoEndsMatch(ends, want)) { throw { ecoAbort: '跨窗口线段 ' + r.id + ' 改短后端点核对不上' }; }
+        if (!ends) {
+          // 读不回来核对：不知道改没改成。账已经记了，撤销会把它改回原样；这里停手。
+          log.uncertain = true;
+          throw { ecoAbort: '跨窗口线段 ' + r.id + ' 改短结果无法核对' };
+        }
+        var k = 1;
+        var addNext = function () {
+          if (k >= keep.length) { return Promise.resolve(); }
+          var kp = keep[k++];
+          return bgaEcoCall(function () {
+            return lineApi.create(r.net, r.layer, toMil(kp.x1), toMil(kp.y1), toMil(kp.x2), toMil(kp.y2), toMil(r.w));
+          }).then(function (cv) {
+            if (cv === false) { throw { ecoAbort: '跨窗口线段 ' + r.id + ' 的保留段补建失败' }; }
+            if (cv === undefined || cv === null || cv === BGA_ECO_TIMEOUT) { log.unknown++; }
+            return addNext();
+          });
+        };
+        return addNext();
+      });
     }).then(next);
   };
   return next();
 }
 
 // 「ECO 应用」：只有校验通过的结果才写板子。顺序：删窗口内线段 -> 删窗口内过孔
-// -> 跨窗口线段改短 -> 新建过孔 -> 新建线段。前三步任何一条没核对上就停手。
-// 账本在第一次删除之前就挂到 st.ecoUndo，撤销时照账回放。
+// -> 跨窗口线段改短 -> 新建过孔 -> 新建线段。
+//  - 每一步动手之前先核对要动的图元还是预览时的样子（板子变了就停手，要求重新预览）；
+//  - 账在每一次破坏性写入发出之前就记（写前落账），结果核对不上时也留着；
+//  - 前三步任何一条没核对上就停手，不再新建铜皮；新建两步尽力而为；
+//  - 新建了哪些图元按图元 ID 的前后差集确定（中断后也尽量补记，撤销才不会留下孤儿图元）。
 function bgaEcoApply() {
   var st = bgaState();
   if (st.ecoBusy) { bgaToast('ECO 正在执行，请稍候', 'warn'); return Promise.resolve(); }
+  if (st.applyBusy) { bgaToast('普通「应用」正在执行，请稍候', 'warn'); return Promise.resolve(); }
   var eco = st.eco;
   if (!eco || !eco.result) { bgaToast('请先点「ECO 预览」', 'warn'); return Promise.resolve(); }
   var res = eco.result;
@@ -2606,10 +2665,11 @@ function bgaEcoApply() {
   var viaApi = eda.pcb_PrimitiveVia;
   var missing = !lineApi || !viaApi ||
     typeof lineApi.getAllPrimitiveId !== 'function' || typeof viaApi.getAllPrimitiveId !== 'function' ||
+    typeof lineApi.get !== 'function' || typeof viaApi.get !== 'function' ||
     typeof lineApi.delete !== 'function' || typeof viaApi.delete !== 'function' ||
     typeof lineApi.modify !== 'function' || typeof lineApi.create !== 'function' || typeof viaApi.create !== 'function';
   if (missing) {
-    bgaToast('当前版本缺少 ECO 需要的写入 / 图元 ID 接口，未修改板子', 'error');
+    bgaToast('当前版本缺少 ECO 需要的写入 / 读回 / 图元 ID 接口，未修改板子', 'error');
     return Promise.resolve();
   }
 
@@ -2618,7 +2678,7 @@ function bgaEcoApply() {
   var rawVia = (eco.board && eco.board.rawVia) || {};
   var log = {
     delLines: [], delVias: [], cuts: [], newLines: [], newVias: [],
-    failed: 0, unknown: 0, aborted: null, incomplete: false, at: bgaNow()
+    failed: 0, unknown: 0, uncertain: false, aborted: null, incomplete: false, stuck: false, at: bgaNow()
   };
   var delLines = [], delVias = [], cuts = [];
   res.removed.forEach(function (r) {
@@ -2630,21 +2690,68 @@ function bgaEcoApply() {
   var snapVia = null;
   var lineIds = function () { return bgaEcoIdMap(function () { return lineApi.getAllPrimitiveId(); }); };
   var viaIds = function () { return bgaEcoIdMap(function () { return viaApi.getAllPrimitiveId(); }); };
+  // 删窗口内线段：先核对还是预览时的样子，写前落账，再删。
+  var deleteLine = function (r) {
+    var raw = rawSeg[r.id] || null;
+    return bgaEcoLineEnds(lineApi, r.id).then(function (ends) {
+      if (!raw || !ends || !bgaEcoEndsMatch(ends, raw)) {
+        throw { ecoAbort: '线 ' + r.id + ' 与预览时不一致（板子已变化），请重新预览' };
+      }
+      log.delLines.push({ id: r.id, raw: raw, removed: undefined, done: false });
+      return bgaEcoCall(function () { return lineApi.delete([r.id]); });
+    });
+  };
+  var deleteVia = function (r) {
+    var raw = rawVia[r.id] || null;
+    return bgaEcoViaState(viaApi, r.id).then(function (s) {
+      if (!raw || !s || Math.abs(s.x - raw.x) > BGA_ECO_COORD_TOL || Math.abs(s.y - raw.y) > BGA_ECO_COORD_TOL ||
+          Math.abs(s.diameter - raw.diameter) > BGA_ECO_COORD_TOL) {
+        throw { ecoAbort: '过孔 ' + r.id + ' 与预览时不一致（板子已变化），请重新预览' };
+      }
+      log.delVias.push({ id: r.id, raw: raw, removed: undefined, done: false });
+      return bgaEcoCall(function () { return viaApi.delete([r.id]); });
+    });
+  };
+  // 删完按图元 ID 列表核对：还在的说明没删掉（从账本里去掉并停手）；读不回列表就标"不确定"并停手。
+  var settleDeletes = function (entries, readIds, what) {
+    return readIds().then(function (now) {
+      if (!now) {
+        log.uncertain = true;
+        throw { ecoAbort: '删' + what + '后读不回图元 ID 列表' };
+      }
+      var still = 0;
+      for (var i = 0; i < entries.length; i++) {
+        if (now[entries[i].id]) { entries[i].removed = false; still++; } else { entries[i].removed = true; }
+      }
+      for (var k = entries.length - 1; k >= 0; k--) {
+        if (entries[k].removed === false) { entries.splice(k, 1); }
+      }
+      if (still) { throw { ecoAbort: '有 ' + still + ' 个窗口内' + what + '没能删掉' }; }
+    });
+  };
+  // 账本收尾：按图元 ID 的前后差集确定"这次新建了哪些图元"（不看 create 的返回值）。
+  var diffStep = function () {
+    if (!snapLine || !snapVia) { return Promise.resolve(); }
+    return Promise.all([lineIds(), viaIds()]).then(function (now) {
+      var nl = bgaEcoDiffIds(snapLine, now[0]);
+      var nv = bgaEcoDiffIds(snapVia, now[1]);
+      if (!nl || !nv) { log.incomplete = true; }
+      else { log.newLines = nl; log.newVias = nv; }
+    });
+  };
 
   st.ecoBusy = true;
   bgaBump();
 
   var finish = function (abortReason) {
     st.ecoBusy = false;
-    // 是否真的动过板子：只看账本里记下的写入。失败计数不算 —— 一条线没删掉、其它也都没动，
-    // 板子就没变，不该留一个空账本、更不该提示"请撤销"。
     var touched = log.delLines.length || log.delVias.length || log.cuts.length ||
-      log.newLines.length || log.newVias.length || log.incomplete;
+      log.newLines.length || log.newVias.length || log.incomplete || log.uncertain;
     if (!touched) { st.ecoUndo = null; }
     if (abortReason) {
       log.aborted = abortReason;
       bgaToast(touched
-        ? ('ECO 应用中断：' + abortReason + '。板子处于中间状态，请点「撤销」恢复')
+        ? ('ECO 应用中断：' + abortReason + '。板子可能已被改动，请点「撤销」恢复')
         : ('ECO 没有应用：' + abortReason + '。板子未改动'), 'error');
     } else if (!touched) {
       bgaToast('ECO 没有任何改动', 'info');
@@ -2658,7 +2765,7 @@ function bgaEcoApply() {
     bgaLogLine('[bga-fanout] ECO apply ' + JSON.stringify({
       aborted: abortReason || null, delLines: log.delLines.length, delVias: log.delVias.length,
       cuts: log.cuts.length, newLines: log.newLines.length, newVias: log.newVias.length,
-      failed: log.failed, unknown: log.unknown, incomplete: log.incomplete
+      failed: log.failed, unknown: log.unknown, uncertain: log.uncertain, incomplete: log.incomplete
     }));
     bgaBump();
   };
@@ -2669,36 +2776,17 @@ function bgaEcoApply() {
     if (!snapLine || !snapVia) { throw { ecoAbort: '读不到图元 ID 列表，无法建立可撤销的账本' }; }
     st.ecoUndo = log;   // 写前落账：之后的每一步失败都能靠它恢复
     bgaBump();
-    // 1. 删窗口内的线段（删完按图元 ID 列表核对谁真的没了）
-    return bgaEcoEach(delLines, function (r) {
-      return bgaEcoCall(function () { return lineApi.delete([r.id]); });
-    });
+    return bgaEcoVerifyEach(delLines, deleteLine);
   }).then(function () {
-    return lineIds().then(function (now) {
-      if (!now) { throw { ecoAbort: '删线后读不回图元 ID 列表' }; }
-      for (var i = 0; i < delLines.length; i++) {
-        if (now[delLines[i].id]) { log.failed++; }
-        else { log.delLines.push({ id: delLines[i].id, raw: rawSeg[delLines[i].id] || null, done: false }); }
-      }
-      if (log.failed) { throw { ecoAbort: '有 ' + log.failed + ' 段窗口内线段没能删掉' }; }
-      // 2. 删窗口内的过孔
-      return bgaEcoEach(delVias, function (r) {
-        return bgaEcoCall(function () { return viaApi.delete([r.id]); });
-      });
-    });
+    return settleDeletes(log.delLines, lineIds, '线段');
   }).then(function () {
-    return viaIds().then(function (now) {
-      if (!now) { throw { ecoAbort: '删孔后读不回图元 ID 列表' }; }
-      for (var i = 0; i < delVias.length; i++) {
-        if (now[delVias[i].id]) { log.failed++; }
-        else { log.delVias.push({ id: delVias[i].id, raw: rawVia[delVias[i].id] || null, done: false }); }
-      }
-      if (log.failed) { throw { ecoAbort: '有 ' + log.failed + ' 个窗口内过孔没能删掉' }; }
-      // 3. 跨窗口线段改短 + 补建
-      return bgaEcoCuts(cuts, lineApi, rawSeg, toMil, log);
-    });
+    return bgaEcoVerifyEach(delVias, deleteVia);
   }).then(function () {
-    // 4. 新建扇出孔（尽力而为：失败只计数，不停手）
+    return settleDeletes(log.delVias, viaIds, '过孔');
+  }).then(function () {
+    return bgaEcoCuts(cuts, lineApi, rawSeg, toMil, log);
+  }).then(function () {
+    // 新建扇出孔（尽力而为：失败只计数，不停手）
     var vias = res.added.filter(function (a) { return a.kind === 'via'; });
     return bgaEcoEach(vias, function (a) {
       return bgaEcoCall(function () {
@@ -2709,7 +2797,7 @@ function bgaEcoApply() {
       });
     });
   }).then(function () {
-    // 5. 新建线段（扇出短线 + 重布线）
+    // 新建线段（扇出短线 + 重布线）
     var segs = res.added.filter(function (a) { return a.kind === 'seg'; });
     return bgaEcoEach(segs, function (a) {
       return bgaEcoCall(function () {
@@ -2720,22 +2808,18 @@ function bgaEcoApply() {
       });
     });
   }).then(function () {
-    // 6. 账本收尾：按图元 ID 的前后差集确定"这次新建了哪些图元"（不看 create 的返回值）
-    return Promise.all([lineIds(), viaIds()]).then(function (now) {
-      var nl = bgaEcoDiffIds(snapLine, now[0]);
-      var nv = bgaEcoDiffIds(snapVia, now[1]);
-      if (!nl || !nv) { log.incomplete = true; }
-      else { log.newLines = nl; log.newVias = nv; }
-    });
+    return diffStep();
   }).then(function () {
     finish(null);
   }, function (e) {
-    finish((e && e.ecoAbort) ? e.ecoAbort : ('写入异常：' + bgaErrText(e)));
+    var why = (e && e.ecoAbort) ? e.ecoAbort : ('写入异常：' + bgaErrText(e));
+    // 中断后也尽量把"新建了哪些图元"补记进账本，否则撤销会留下孤儿图元。
+    return diffStep().then(function () { finish(why); }, function () { finish(why); });
   });
 }
 
 // 「ECO 撤销」：删掉新建的、把跨窗口线段改回原始端点、重建删掉的。
-// 失败项留在账本里，用户可以再点一次。
+// 失败项留在账本里，用户可以再点一次；实在撤不干净时可以「放弃撤销」。
 function bgaEcoUndo() {
   var st = bgaState();
   if (st.ecoBusy) { bgaToast('ECO 正在执行，请稍候', 'warn'); return Promise.resolve(); }
@@ -2764,9 +2848,40 @@ function bgaEcoUndo() {
     });
   };
 
+  // 重建删掉的线 / 孔：用读板时记下的 mil 原值。
+  // create 返回对象 = 成功；false / 超时 = 失败；undefined / null = 不知道 —— 用图元 ID 列表的前后
+  // 数量差来判：多了就当建成了（从账本移除），没多就留着下次再试。
+  var rebuild = function (list, create, readIds, key, leftKey) {
+    var todo = list.filter(function (d) { return d.removed !== false && !!d.raw; });
+    if (!todo.length) { log[key] = []; left[leftKey] = 0; return Promise.resolve(); }
+    return readIds().then(function (before) {
+      var states = [];
+      return bgaEcoEach(todo, function (d) {
+        return bgaEcoCall(function () { return create(d.raw); }).then(function (v) {
+          states.push(v === false || v === BGA_ECO_TIMEOUT ? 'fail' : (v === undefined || v === null ? 'unknown' : 'ok'));
+        });
+      }).then(function () { return readIds(); }).then(function (after) {
+        var okCount = 0, unknownCount = 0, i;
+        for (i = 0; i < states.length; i++) {
+          if (states[i] === 'ok') { okCount++; }
+          else if (states[i] === 'unknown') { unknownCount++; }
+        }
+        var created = (before && after) ? (Object.keys(after).length - Object.keys(before).length) : null;
+        var unknownLeft = (created === null) ? unknownCount : Math.max(0, unknownCount - Math.max(0, created - okCount));
+        var keep = [];
+        for (i = 0; i < todo.length; i++) {
+          if (states[i] === 'fail') { keep.push(todo[i]); }
+          else if (states[i] === 'unknown' && unknownLeft > 0) { keep.push(todo[i]); unknownLeft--; }
+        }
+        log[key] = keep;
+        left[leftKey] = keep.length;
+      });
+    });
+  };
+
   var chain = dropNew(lineApi, lineIds, 'newLines', 'lines');
   chain = chain.then(function () { return dropNew(viaApi, viaIds, 'newVias', 'vias'); });
-  // 跨窗口线段改回原始端点（读回核对）
+  // 跨窗口线段改回原始端点（幂等：改没改成过都改一遍，再读回核对）
   chain = chain.then(function () {
     var list = log.cuts.slice();
     return bgaEcoEach(list, function (c) {
@@ -2778,8 +2893,8 @@ function bgaEcoUndo() {
         ret = v;
         if (v === false) { return false; }
         return bgaEcoLineEnds(lineApi, c.id).then(function (ends) {
-          if (ends && !bgaEcoEndsMatch(ends, c.raw)) { return false; }
-          return !(ends === null && (ret === undefined || ret === null || ret === BGA_ECO_TIMEOUT));
+          if (ends) { return bgaEcoEndsMatch(ends, c.raw); }
+          return !(ret === undefined || ret === null || ret === BGA_ECO_TIMEOUT);
         });
       });
     }).then(function (oks) {
@@ -2787,32 +2902,15 @@ function bgaEcoUndo() {
       left.cuts = log.cuts.length;
     });
   });
-  // 重建删掉的线段 / 过孔：用读板时记下的 mil 原值，逐位还原
   chain = chain.then(function () {
-    var list = log.delLines.slice();
-    return bgaEcoEach(list, function (d) {
-      var raw = d.raw;
-      if (!raw) { return Promise.resolve(false); }
-      return bgaEcoCall(function () {
-        return lineApi.create(raw.net, raw.layer, raw.x1, raw.y1, raw.x2, raw.y2, raw.w, raw.lock);
-      }).then(function (v) { return v !== false; });
-    }).then(function (oks) {
-      log.delLines = list.filter(function (d, i) { return !oks[i]; });
-      left.delLines = log.delLines.length;
-    });
+    return rebuild(log.delLines, function (raw) {
+      return lineApi.create(raw.net, raw.layer, raw.x1, raw.y1, raw.x2, raw.y2, raw.w, raw.lock);
+    }, lineIds, 'delLines', 'delLines');
   });
   chain = chain.then(function () {
-    var list = log.delVias.slice();
-    return bgaEcoEach(list, function (d) {
-      var raw = d.raw;
-      if (!raw) { return Promise.resolve(false); }
-      return bgaEcoCall(function () {
-        return viaApi.create(raw.net, raw.x, raw.y, raw.hole, raw.diameter, raw.viaType, raw.blindName, raw.mask, raw.lock);
-      }).then(function (v) { return v !== false; });
-    }).then(function (oks) {
-      log.delVias = list.filter(function (d, i) { return !oks[i]; });
-      left.delVias = log.delVias.length;
-    });
+    return rebuild(log.delVias, function (raw) {
+      return viaApi.create(raw.net, raw.x, raw.y, raw.hole, raw.diameter, raw.viaType, raw.blindName, raw.mask, raw.lock);
+    }, viaIds, 'delVias', 'delVias');
   });
 
   return chain.then(function () {
@@ -2820,9 +2918,12 @@ function bgaEcoUndo() {
     st.eco = null;
     var leftCount = left.lines + left.vias + left.cuts + left.delLines + left.delVias;
     if (log.incomplete) {
-      // 新建图元的 ID 没记下来：撤销删不掉它们，只能提醒用户手动清理
-      bgaToast('撤销不完整：这次新建的图元没能记下 ID，请手动检查并删除', 'warn');
+      // 新建图元的 ID 没记下来：撤销删不掉它们。账本留着只会把 ECO 与普通「应用」永久锁死，
+      // 所以放弃这份账本，并明确告诉用户要手动检查。
+      st.ecoUndo = null;
+      bgaToast('撤销不完整：这次新建的图元没能记下 ID，请手动检查并删除。已放弃这份撤销账本', 'warn');
     } else if (leftCount) {
+      log.stuck = true;
       bgaToast('撤销未完成：还有 ' + leftCount + ' 项失败，可再点一次「撤销」重试', 'warn');
     } else {
       st.ecoUndo = null;
@@ -2832,10 +2933,23 @@ function bgaEcoUndo() {
     bgaBump();
   }, function (e) {
     st.ecoBusy = false;
+    log.stuck = true;
     bgaBump();
     bgaLogLine('[bga-fanout] ECO 撤销异常：' + bgaErrText(e));
-    bgaToast('撤销异常：' + bgaErrText(e), 'error');
+    bgaToast('撤销异常：' + bgaErrText(e) + '。可再点一次「撤销」', 'error');
   });
+}
+
+// 「放弃撤销」：不再尝试恢复，清掉账本。板子上可能残留 ECO 写出的图元，由用户手动检查。
+function bgaEcoForget() {
+  var st = bgaState();
+  if (st.ecoBusy) { bgaToast('ECO 正在执行，请稍候', 'warn'); return Promise.resolve(); }
+  if (!st.ecoUndo) { bgaToast('没有可放弃的撤销账本', 'info'); return Promise.resolve(); }
+  st.ecoUndo = null;
+  st.eco = null;
+  bgaBump();
+  bgaToast('已放弃撤销账本：板子上可能残留 ECO 写出的图元，请手动检查', 'warn');
+  return Promise.resolve();
 }
 
 // 「ECO 选项」：差分对是否受保护。改了选项旧的预览结果就不对应了，置空重算。
@@ -2867,6 +2981,7 @@ function bgaInstallActions() {
     ecoApply: bgaEcoApply,
     ecoUndo: bgaEcoUndo,
     ecoOption: bgaEcoOption,
+    ecoForget: bgaEcoForget,
     resize: bgaResizeFrame
   };
   return st.actions;
