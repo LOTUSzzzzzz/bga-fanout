@@ -446,4 +446,49 @@ test('非法入参：无解且给出原因', () => {
   assert.strictEqual(g.geoRecommend(0.8, NaN).ok, false);
 });
 
+console.log('\ngeoPlan 计划级冲突');
+
+function finePad(x, y, net, number) {
+  return { x: x, y: y, net: net, number: number, r: 0.125 };
+}
+
+test('计划级：0.5mm 阵列 + 盘径 0.45 -> 相邻孔盘与孔盘到线两条 plan-gap', () => {
+  const pads = makeGrid(4, 4, 0.5).map((p, i) => finePad(p.x, p.y, 'SIG' + i, 'A' + i));
+  const r = g.geoPlan(pads, { pitch: 0.5, viaDiameter: 0.45, trackWidth: 0.15, clearance: 0.10 });
+  const planGaps = r.conflicts.filter((c) => c.kind === 'plan-gap');
+  assert.strictEqual(planGaps.length, 2);
+  assert.deepStrictEqual(planGaps.map((c) => c.detail), ['相邻孔盘', '孔盘到线']);
+  assert.ok(Math.abs(planGaps[0].gap - 0.05) < 1e-9);
+  assert.ok(Math.abs(planGaps[1].gap - 0.053553) < 1e-5);
+  assert.ok(planGaps.every((c) => c.number === '*' && c.required === 0.10));
+  // 逐球检查照常报 via-pad（孔盘压到相邻焊盘）
+  assert.ok(r.conflicts.some((c) => c.kind === 'via-pad'));
+});
+
+test('计划级：0.8mm 默认参数不新增任何冲突', () => {
+  const pads = makeGrid(5, 5, 0.8).map((p, i) => pad(p.x, p.y, 'SIG' + i, 'A' + i));
+  const r = g.geoPlan(pads, { pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15 });
+  assert.strictEqual(r.conflicts.length, 0);
+});
+
+test('计划级：没有任何球被选中时不检查', () => {
+  const pads = makeGrid(5, 5, 0.5).map((p, i) => finePad(p.x, p.y, 'SIG' + i, 'A' + i));
+  const r = g.geoPlan(pads, {
+    pitch: 0.5, viaDiameter: 0.45, trackWidth: 0.15, clearance: 0.10, allowedNets: {}
+  });
+  assert.strictEqual(r.items.length, 0);
+  assert.strictEqual(r.conflicts.length, 0);
+});
+
+test('计划级：盘中孔 0.5mm + 盘径 0.45 -> 恰有一条相邻孔盘 plan-gap', () => {
+  const pads = makeGrid(4, 4, 0.5).map((p, i) => finePad(p.x, p.y, 'SIG' + i, 'A' + i));
+  const r = g.geoPlan(pads, {
+    pitch: 0.5, direction: 'center', viaDiameter: 0.45, trackWidth: 0.15, clearance: 0.10
+  });
+  const planGaps = r.conflicts.filter((c) => c.kind === 'plan-gap');
+  assert.strictEqual(planGaps.length, 1);
+  assert.strictEqual(planGaps[0].detail, '相邻孔盘');
+  assert.ok(Math.abs(planGaps[0].gap - 0.05) < 1e-9);
+});
+
 console.log('\n' + passed + ' passed');

@@ -211,6 +211,17 @@ function geoRecommend(pitch, padDia) {
   };
 }
 
+// 焊盘直径（mm）：取所有焊盘里最小的半径 ×2。缺半径的焊盘按 fallback 算，
+// 与逐球检查用同一套归一化（geoRadiusOf），避免"半径缺失"让计划级检查静默失效。
+function geoMinPadDia(pads, fallbackRadius) {
+  var min = null;
+  for (var i = 0; i < pads.length; i++) {
+    var r = geoRadiusOf(pads[i], fallbackRadius);
+    if (r > 0 && (min === null || r < min)) { min = r; }
+  }
+  return min === null ? null : min * 2;
+}
+
 function geoPlan(pads, opts) {
   opts = opts || {};
   // 'center' 不是对角狗骨：孔心与焊盘同心、不画短线，必须在方向表之外单独判。
@@ -324,6 +335,34 @@ function geoPlan(pads, opts) {
     }
   }
 
+  /* 计划级冲突：同一方向扇出时"计划图元之间"的间隙对所有球都一样，算一次即可。
+   * 只查逐球检查覆盖不到的三对 —— 焊盘到孔盘、焊盘到线已由 via-pad / trace-pad 报，
+   * 这里再报会重复。number 用 '*' 表示"全部"，kind 固定为 plan-gap。 */
+  if (items.length) {
+    var planShortfalls = [];
+    if (isCenter) {
+      var gapViaVia = (opts.pitch || 0.8) - (opts.viaDiameter || 0.4);
+      if (gapViaVia < clearance) { planShortfalls.push({ pair: '相邻孔盘', gap: gapViaVia }); }
+    } else {
+      var fit = geoDogBoneFit(opts.pitch || 0.8, geoMinPadDia(pads, 0.195),
+        opts.viaDiameter || 0.4, opts.trackWidth || 0.15, clearance);
+      if (fit) {
+        planShortfalls = fit.shortfalls.filter(function (s) {
+          return s.key === 'viaToVia' || s.key === 'viaToTrack' || s.key === 'trackToTrack';
+        });
+      }
+    }
+    for (var ps = 0; ps < planShortfalls.length; ps++) {
+      conflicts.push({
+        number: '*',
+        kind: 'plan-gap',
+        gap: planShortfalls[ps].gap,
+        required: clearance,
+        detail: planShortfalls[ps].pair
+      });
+    }
+  }
+
   return { items: items, conflicts: conflicts, skipped: skipped };
 }
 
@@ -339,6 +378,7 @@ if (typeof module !== 'undefined' && module.exports) {
     geoViaFitsPad: geoViaFitsPad,
     geoDogBoneFit: geoDogBoneFit,
     geoRecommend: geoRecommend,
+    geoMinPadDia: geoMinPadDia,
     geoPlan: geoPlan
   };
 }
