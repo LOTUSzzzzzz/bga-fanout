@@ -18,9 +18,16 @@ var ECO_WIN_CELL = 1;           // 空间哈希格宽（mm）：与焊盘 / 过�
 
 /* ---------------- 窗口 ---------------- */
 
-// 取整到 0.01 mm。Math.round(-0.5) 得到 -0，逐位比较时 -0 与 0 不相等，统一成 0。
-function ecoWinRound2(v) {
-  var r = Math.round(v * 100) / 100;
+// 取整到 0.01 mm，方向向外（下界向下、上界向上）：窗口必须包住计划铜皮的包围盒，
+// 向内取整在 margin 很小时会让边缘的孔 / 焊盘伸出窗口（越界检查误报）。
+// Math.floor(-0.5) 得到 -0，逐位比较时 -0 与 0 不相等，统一成 0。
+function ecoWinFloor2(v) {
+  var r = Math.floor(v * 100) / 100;
+  return r === 0 ? 0 : r;
+}
+
+function ecoWinCeil2(v) {
+  var r = Math.ceil(v * 100) / 100;
   return r === 0 ? 0 : r;
 }
 
@@ -35,7 +42,7 @@ function ecoWindowOf(shapes, margin) {
     if (bb.x1 > x1) { x1 = bb.x1; }
     if (bb.y1 > y1) { y1 = bb.y1; }
   }
-  return { x0: ecoWinRound2(x0 - m), y0: ecoWinRound2(y0 - m), x1: ecoWinRound2(x1 + m), y1: ecoWinRound2(y1 + m) };
+  return { x0: ecoWinFloor2(x0 - m), y0: ecoWinFloor2(y0 - m), x1: ecoWinCeil2(x1 + m), y1: ecoWinCeil2(y1 + m) };
 }
 
 /* ---------------- 分类 ---------------- */
@@ -271,7 +278,7 @@ function ecoWinUniqueSorted(list) {
 // 一个牺牲者网络在窗口里的端子、被拆图元与要重新连通的块。
 // prims = { pads: 该网络全部焊盘, vias: 窗口内（inside / crossing）的过孔, segs: 该网络全部线段 }。
 function ecoWinGraphOfNet(net, prims, cls, window) {
-  var ports = [], pads = [], vias = [], removedSegs = [], removedVias = [], cuts = [];
+  var ports = [], pads = [], vias = [], removedSegs = [], removedVias = [], cuts = [], lockedSegs = [];
   var padIn = [];
   var kept = [];
   var i, k;
@@ -284,6 +291,13 @@ function ecoWinGraphOfNet(net, prims, cls, window) {
   for (i = 0; i < prims.segs.length; i++) {
     var seg = prims.segs[i];
     var where = cls['s' + seg.id];
+    // 锁定的线段（弧线 / 折线的离散段、用户锁定的走线）既不能拆也不能按窗口切：
+    // 整条按"保留"处理并记进 lockedSegs，由编排层决定是否因此拒绝整个 ECO。
+    if (seg.locked) {
+      kept.push(ecoWinItemOf('s', seg));
+      if (where !== 'outside') { lockedSegs.push(seg); }
+      continue;
+    }
     if (where === 'inside') { removedSegs.push(seg); continue; }
     kept.push(ecoWinItemOf('s', seg));
     if (where !== 'crossing') { continue; }
@@ -309,7 +323,7 @@ function ecoWinGraphOfNet(net, prims, cls, window) {
   for (i = 0; i < kept.length; i++) { keptHash.insert(String(i), kept[i].shape); }
   for (i = 0; i < prims.vias.length; i++) {
     var via = prims.vias[i];
-    if (cls['v' + via.id] === 'crossing' || ecoWinTouchesAny(keptHash, kept, ecoShapeOfVia(via), null)) {
+    if (via.locked || cls['v' + via.id] === 'crossing' || ecoWinTouchesAny(keptHash, kept, ecoShapeOfVia(via), null)) {
       vias.push(ecoWinTerminalOfVia(via));
     } else {
       removedVias.push(via);
@@ -377,9 +391,19 @@ function ecoWinGraphOfNet(net, prims, cls, window) {
   var blocks = [];
   for (i = 0; i < found.length; i++) { blocks.push({ terminals: found[i].terminals, layers: found[i].layers }); }
 
+  // 悬空的被拆图元：所在连通块不足 2 个端子（没有第二个端子可接），重布不会管它们。
+  // 编排层据此拒绝整个 ECO —— 悄悄删掉用户的一段悬空铜皮（测试点引线、调谐枝……）不可接受。
+  var dangling = [];
+  for (i = 0; i < items.length; i++) {
+    if (items[i].term) { continue; }
+    var dgrp = groups[roots[i]];
+    if (dgrp && dgrp.terminals.length < 2) { dangling.push(items[i].key); }
+  }
+
   return {
     ports: ports, pads: pads, vias: vias,
-    removedSegs: removedSegs, removedVias: removedVias, cuts: cuts, blocks: blocks
+    removedSegs: removedSegs, removedVias: removedVias, cuts: cuts, blocks: blocks,
+    lockedSegs: lockedSegs, dangling: dangling
   };
 }
 

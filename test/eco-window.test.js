@@ -35,7 +35,7 @@ function via(id, x, y, net, r) {
   return { id: id, x: x, y: y, r: r === undefined ? 0.3 : r, drill: 0.15, net: net };
 }
 function emptyGraph() {
-  return { ports: [], pads: [], vias: [], removedSegs: [], removedVias: [], cuts: [], blocks: [] };
+  return { ports: [], pads: [], vias: [], removedSegs: [], removedVias: [], cuts: [], blocks: [], lockedSegs: [], dangling: [] };
 }
 
 const W = { x0: 0, y0: 0, x1: 2, y1: 2 };          // 分类与切割用例的窗口
@@ -43,7 +43,7 @@ const WIN = { x0: -1, y0: -1, x1: 1, y1: 1 };     // 连通图用例的窗口
 
 console.log('窗口');
 
-test('ecoWindowOf：包围盒外扩 margin，四个值各自取整到 0.01 mm', () => {
+test('ecoWindowOf：包围盒外扩 margin，四个值取整到 0.01 mm 且方向向外', () => {
   const shapes = [
     { t: 'c', x: 1, y: 2, r: 0.5 },
     { t: 's', x1: 0, y1: 0, x2: 3, y2: 1, r: 0.1 },
@@ -51,17 +51,24 @@ test('ecoWindowOf：包围盒外扩 margin，四个值各自取整到 0.01 mm', 
   ];
   // 包围盒 x: -0.1..5.25，y: -0.1..5.5；外扩 0.3
   assert.deepStrictEqual(plain(w.ecoWindowOf(shapes, 0.3)), { x0: -0.4, y0: -0.4, x1: 5.55, y1: 5.8 });
-  // 0.124 -> 0.12；外扩 0.004 后 0.128 -> 0.13
-  assert.deepStrictEqual(plain(w.ecoWindowOf([{ t: 'c', x: 0, y: 0, r: 0.124 }], 0)), { x0: -0.12, y0: -0.12, x1: 0.12, y1: 0.12 });
+  // 向外取整：0.124 的下界 -0.124 -> -0.13（向内取整会得到 -0.12，窗口比铜皮还小）
+  assert.deepStrictEqual(plain(w.ecoWindowOf([{ t: 'c', x: 0, y: 0, r: 0.124 }], 0)), { x0: -0.13, y0: -0.13, x1: 0.13, y1: 0.13 });
   assert.deepStrictEqual(plain(w.ecoWindowOf([{ t: 'c', x: 0, y: 0, r: 0.124 }], 0.004)), { x0: -0.13, y0: -0.13, x1: 0.13, y1: 0.13 });
   assert.deepStrictEqual(plain(w.ecoWindowOf([{ t: 'p', pts: [[0, 0], [2, 0], [1, 3]] }], 1)), { x0: -1, y0: -1, x1: 3, y1: 4 });
+  // 窗口必须包住计划铜皮：任意 margin 下窗口都不小于包围盒
+  for (const margin of [0, 0.001, 0.004, 0.3, 3]) {
+    const win = w.ecoWindowOf([{ t: 'c', x: 0.1234, y: -0.5678, r: 0.124 }], margin);
+    assert.ok(win.x0 <= 0.1234 - 0.124 - margin + 1e-12 && win.x1 >= 0.1234 + 0.124 + margin - 1e-12, 'margin=' + margin);
+    assert.ok(win.y0 <= -0.5678 - 0.124 - margin + 1e-12 && win.y1 >= -0.5678 + 0.124 + margin - 1e-12, 'margin=' + margin);
+  }
 });
 
 test('ecoWindowOf：空数组返回 null；取整后落在 -0 的值归一成 0', () => {
   assert.strictEqual(w.ecoWindowOf([], 3), null);
   assert.strictEqual(w.ecoWindowOf(null, 3), null);
-  const win = w.ecoWindowOf([{ t: 'c', x: 0, y: 0, r: 0.004 }], 0);
-  assert.ok(Object.is(win.x0, 0) && Object.is(win.y0, 0), 'x0=' + win.x0 + ' y0=' + win.y0);
+  const win = w.ecoWindowOf([{ t: 'c', x: -0, y: -0, r: 0 }], 0);
+  assert.ok(Object.is(win.x0, 0) && Object.is(win.y0, 0) && Object.is(win.x1, 0) && Object.is(win.y1, 0),
+    'x0=' + win.x0 + ' y0=' + win.y0);
 });
 
 console.log('\n分类');
@@ -407,6 +414,45 @@ test('ecoInsideGraph：被拆的过孔不算端子，但仍然把块里的端子
   assert.strictEqual(g.blocks.length, 1);
   assert.deepStrictEqual(g.blocks[0].terminals.map((t) => t.kind), ['pad', 'pad']);
   assert.deepStrictEqual(g.blocks[0].layers, [1]);
+});
+
+test('ecoInsideGraph：锁定的线段不拆也不切，进 lockedSegs；碰到它的过孔是端子', () => {
+  const s = seg('1', 'A', 1, -2, 0, 2, 0);            // 跨窗口
+  s.locked = true;
+  const inside = seg('2', 'A', 1, -0.5, 0, 0.5, 0);   // 整段在窗口内
+  inside.locked = true;
+  const free = seg('3', 'A', 1, 0.5, 0.5, 0.9, 0.5);  // 窗口内、会被拆
+  const v = via('1', -0.5, 0, 'A', 0.2);              // 只碰锁定线段
+  const g = plain(w.ecoInsideGraph(board({ segs: [s, inside, free], vias: [v] }), WIN, ['A'])).A;
+  assert.deepStrictEqual(g.lockedSegs.map((x) => x.id), ['1', '2']);
+  assert.deepStrictEqual(g.removedSegs.map((x) => x.id), ['3']);
+  assert.deepStrictEqual(g.cuts, []);
+  assert.deepStrictEqual(g.ports, []);
+  assert.deepStrictEqual(g.vias.map((x) => x.id), ['1']);
+});
+
+test('ecoInsideGraph：不足 2 个端子的被拆图元进 dangling（编排层据此拒绝）', () => {
+  const cross = seg('1', 'A', 1, -2, 0, 2, 0);            // 两个端口 -> 一个块
+  const stub = seg('2', 'A', 1, 0.5, 0.5, 0.9, 0.5);       // 窗口内、谁也不碰
+  const hanging = seg('3', 'A', 1, -0.5, -0.5, 0.5, -0.5); // 挂在过孔上，过孔只碰它
+  const v = via('1', 0.5, -0.5, 'A', 0.2);
+  const g = plain(w.ecoInsideGraph(board({ segs: [cross, stub, hanging], vias: [v] }), WIN, ['A'])).A;
+  assert.deepStrictEqual(g.dangling.slice().sort(), ['s2', 's3', 'v1']);
+  assert.strictEqual(g.blocks.length, 1, '只有跨窗口那条线成块');
+  // 正常网络没有悬空图元
+  const ok = plain(w.ecoInsideGraph(board({ segs: [cross] }), WIN, ['A'])).A;
+  assert.deepStrictEqual(ok.dangling, []);
+});
+
+test('ecoInsideGraph：锁定的过孔是端子；窗口外的锁定线段不进 lockedSegs', () => {
+  const far = seg('1', 'A', 1, 5, 5, 6, 5);
+  far.locked = true;
+  const v = via('1', 0.5, 0.5, 'A', 0.2);
+  v.locked = true;
+  const g = plain(w.ecoInsideGraph(board({ segs: [far], vias: [v] }), WIN, ['A'])).A;
+  assert.deepStrictEqual(g.lockedSegs, []);
+  assert.deepStrictEqual(g.vias.map((x) => x.id), ['1']);
+  assert.deepStrictEqual(g.removedVias, []);
 });
 
 test('ecoInsideGraph：端子层 —— 通孔焊盘为 null；没有被拆线段的块 layers 取端子层', () => {

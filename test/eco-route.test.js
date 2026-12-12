@@ -288,6 +288,45 @@ test('o.fixed：预建屏蔽图 + 哈希与现建的结果一致', () => {
   assertClear(withDyn.segs, obs.concat(dyn), o);
 });
 
+test('精确校验失败后的重试不会把终点格屏蔽掉（否则永远 no-path）', () => {
+  // 障碍落在两个格点之间：格心判定放行直线，逐段精确校验差 0.0005 mm 判违例。
+  // 重试时不能把终点格堵死 —— 堵死的话 A* 永远进不了终点，只能 no-path。
+  const obs = [circle(4.55, 1.049, 0.0045)];
+  const o = { window: WIN, grid: 0.1, layer: 1, width: 0.05, clearance: 0.02 };
+  const res = r.ecoRoute(obs, term(1, 1, 'A', 0), term(5, 1, 'A', 0), o);
+  assert.strictEqual(res.ok, true, 'reason=' + res.reason);
+  assert.ok(res.retries >= 1, '应经过重试');
+  assertClear(res.segs, obs, o);
+  const last = res.segs[res.segs.length - 1];
+  assert.strictEqual(last.x2, 5);
+  assert.strictEqual(last.y2, 1);
+});
+
+test('ecoBlockAlong：keep 里的格点不被屏蔽', () => {
+  const m = r.ecoGridNew(WIN, 0.1);
+  const keep = {};
+  keep[10 * m.nx + 20] = true;       // (2, 1)
+  r.ecoBlockAlong(m, { x1: 1, y1: 1, x2: 3, y2: 1 }, keep);
+  assert.strictEqual(m.data[10 * m.nx + 20], 0, 'keep 的格点仍为空');
+  assert.strictEqual(m.data[10 * m.nx + 10], 1);
+  assert.strictEqual(m.data[10 * m.nx + 30], 1);
+});
+
+test('障碍自带更大的 clearance：屏蔽图与精确校验都按较大者', () => {
+  // 圆离直线 0.2：默认间距 0.1 够，障碍自带 0.3 不够
+  const obs = [{ shape: { t: 'c', x: 3, y: 1.2, r: 0.05 }, layers: [1], net: 'X', clearance: 0.3 }];
+  const o = opts();
+  const res = r.ecoRoute(obs, term(1, 1), term(5, 1), o);
+  assert.strictEqual(res.ok, true);
+  assertClear(res.segs, obs, o);
+  const straight = { layer: 1, x1: 1, y1: 1, x2: 5, y2: 1 };
+  assert.strictEqual(r.ecoSegClear(straight, o.width, o.clearance, o.layer, '', obs), false, '直线按 0.3 判违例');
+  const plain2 = [{ shape: obs[0].shape, layers: [1], net: 'X' }];
+  assert.strictEqual(r.ecoSegClear(straight, o.width, o.clearance, o.layer, '', plain2), true,
+    '不带 clearance 时直线按 0.1 判通过');
+  assert.ok(res.segs.length >= 3, '应绕行');
+});
+
 console.log('\n多源路由');
 
 test('ecoRouteTree：连到离目标最近的树节点，起点是那个节点的精确坐标', () => {

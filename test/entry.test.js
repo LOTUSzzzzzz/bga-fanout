@@ -20,7 +20,11 @@ function loadBundleText() {
   }
   const geo = fs.readFileSync(path.join(ROOT, 'src', 'geometry.js'), 'utf8');
   const entry = fs.readFileSync(path.join(ROOT, 'src', 'entry.js'), 'utf8');
-  return { text: geo + '\r\n' + entry, from: 'src/geometry.js + src/entry.js (NOT packed)' };
+  // ECO 引擎与 entry.js 在同一个作用域里互相直接调用：回退拼接必须带上它们，
+  // 否则 ECO 用例会因为 ecoRun 未定义而失败。
+  const eco = ['eco-geom.js', 'eco-window.js', 'eco-route.js', 'eco-length.js', 'eco-verify.js', 'eco.js']
+    .map(function (f) { return fs.readFileSync(path.join(ROOT, 'src', f), 'utf8'); }).join('\r\n');
+  return { text: geo + '\r\n' + eco + '\r\n' + entry, from: 'src/geometry.js + src/eco*.js + src/entry.js (NOT packed)' };
 }
 
 const bundle = loadBundleText();
@@ -134,7 +138,7 @@ function newEda(cfg) {
     // 用来证明"先把窗口改回 660，再 show"。
     frameMods: [], order: [],
     // ECO：modify 线段收到的 (id, prop)、读板时每一类图元被读了几次。
-    lineMods: [], boardReads: []
+    lineMods: [], boardReads: [], lineGets: []
   };
   const listeners = {};
   // 0.4.2：按 ID 选中的"板子状态"。cfg.selectByIdNoop = 返回 true 但什么也没选中（假成功）；
@@ -240,7 +244,8 @@ function newEda(cfg) {
       getState_StartY: function () { return o.y1; },
       getState_EndX: function () { return o.x2; },
       getState_EndY: function () { return o.y2; },
-      getState_LineWidth: function () { return o.w; }
+      getState_LineWidth: function () { return o.w; },
+      getState_PrimitiveLock: function () { return !!o.lock; }
     };
   }
   function fakeVia(o) {
@@ -250,7 +255,11 @@ function newEda(cfg) {
       getState_X: function () { return o.x; },
       getState_Y: function () { return o.y; },
       getState_Diameter: function () { return o.diameter; },
-      getState_HoleDiameter: function () { return o.hole; }
+      getState_HoleDiameter: function () { return o.hole; },
+      getState_ViaType: function () { return o.viaType; },
+      getState_DesignRuleBlindViaName: function () { return o.blindName || null; },
+      getState_SolderMaskExpansion: function () { return o.mask || null; },
+      getState_PrimitiveLock: function () { return !!o.lock; }
     };
   }
   function fakePoly(pts) {
@@ -297,16 +306,105 @@ function newEda(cfg) {
       }
     };
   }
+  if (!cfg.noPadApi) {
+    eda.pcb_PrimitivePad = {
+      getAll: function () {
+        calls.boardReads.push('pads');
+        if (cfg.padsReject) { return Promise.reject(new Error('pads read failed')); }
+        return Promise.resolve((cfg.boardPads || []).map(function (p) {
+          return {
+            getState_PrimitiveId: function () { return p.id; },
+            getState_ParentComponentPrimitiveId: function () { return p.parent; },
+            getState_X: function () { return p.x; },
+            getState_Y: function () { return p.y; },
+            getState_Rotation: function () { return p.rotation || 0; },
+            getState_Pad: function () { return p.pad; },
+            getState_Net: function () { return p.net; },
+            getState_Hole: function () { return p.hole || null; },
+            getState_Layer: function () { return p.layer; }
+          };
+        }));
+      }
+    };
+  }
+  if (!cfg.noArcApi) {
+    eda.pcb_PrimitiveArc = {
+      getAll: function () {
+        calls.boardReads.push('arcs');
+        return Promise.resolve((cfg.boardArcs || []).map(function (a) {
+          return {
+            getState_PrimitiveId: function () { return a.id; },
+            getState_Net: function () { return a.net; },
+            getState_Layer: function () { return a.layer; },
+            getState_StartX: function () { return a.x1; },
+            getState_StartY: function () { return a.y1; },
+            getState_EndX: function () { return a.x2; },
+            getState_EndY: function () { return a.y2; },
+            getState_ArcAngle: function () { return a.angle; },
+            getState_LineWidth: function () { return a.w; }
+          };
+        }));
+      }
+    };
+  }
+  if (!cfg.noFillApi) {
+    eda.pcb_PrimitiveFill = {
+      getAll: function () {
+        calls.boardReads.push('fills');
+        return Promise.resolve((cfg.boardFills || []).map(function (f) {
+          return {
+            getState_PrimitiveId: function () { return f.id; },
+            getState_Net: function () { return f.net; },
+            getState_Layer: function () { return f.layer; },
+            getState_ComplexPolygon: function () { return fakePoly(f.pts); }
+          };
+        }));
+      }
+    };
+  }
+  if (!cfg.noRegionApi) {
+    eda.pcb_PrimitiveRegion = {
+      getAll: function () {
+        calls.boardReads.push('regions');
+        return Promise.resolve((cfg.boardRegions || []).map(function (g) {
+          return {
+            getState_PrimitiveId: function () { return g.id; },
+            getState_Layer: function () { return g.layer; },
+            getState_RuleType: function () { return g.ruleType; },
+            getState_ComplexPolygon: function () { return fakePoly(g.pts); }
+          };
+        }));
+      }
+    };
+  }
 
   // ===== Task 7：图元写入接口 =====
   // 形状照官方文档：create 返回 promise（也可能同步抛）。假桩一律异步 resolve，
   // 这样"同时在飞"的条数才有意义（同步 resolve 会让并发度永远等于批大小）。
   // cfg.viaFailNets / cfg.lineFailNets：命中这些网络的 create 直接 reject，模拟单条失败。
+  // ECO：桩里维护一份"板上现有图元"（liveLines / liveVias），让 getAllPrimitiveId / get /
+  // delete / modify / create 的效果能互相看见 —— ECO 的账本靠"操作前后的 ID 差集"和
+  // "读回端点"核对，而不是相信写入接口的返回值。
+  //   cfg.ecoDeleteFail：这些 id 的 delete 返回 false（不删）
+  //   cfg.ecoModifyFail：这些 id 的 modify 返回 false（不改）；cfg.ecoModifyUndefined：改成功但 resolve undefined
+  //   cfg.ecoCreateUndefined：create 成功但 resolve undefined（真机形状）
+  //   cfg.ecoCreateFail：{ lines: n, vias: n } 前 n 次 create 返回 false
+  //   cfg.ecoIdsReject：getAllPrimitiveId 拒绝；cfg.ecoLineGetMissing：pcb_PrimitiveLine.get 返回 undefined
+  const liveLines = {};
+  (cfg.boardLines || []).forEach(function (l) { liveLines[l.id] = Object.assign({}, l); });
+  const liveVias = {};
+  (cfg.boardVias || []).forEach(function (v) { liveVias[v.id] = Object.assign({}, v); });
+
   eda.pcb_PrimitiveVia = {
     getAll: function () {
       calls.boardReads.push('vias');
       if (cfg.viasReject) { return Promise.reject(new Error('vias read failed')); }
       return Promise.resolve((cfg.boardVias || []).map(fakeVia));
+    },
+    getAllPrimitiveId: cfg.noIdsApi ? undefined : function () {
+      calls.boardReads.push('viaIds');
+      if (cfg.ecoIdsReject) { return Promise.reject(new Error('via ids failed')); }
+      return Promise.resolve(Object.keys(liveVias));
     },
     create: function (net, x, y, drill, dia) {
       calls.vias.push({ net: net, x: x, y: y, drill: drill, dia: dia });
@@ -318,6 +416,9 @@ function newEda(cfg) {
         if (cfg.viaFailNets && cfg.viaFailNets.indexOf(net) >= 0) {
           throw new Error('via create failed: ' + net);
         }
+        if (cfg.ecoCreateFail && cfg.ecoCreateFail.vias > 0) { cfg.ecoCreateFail.vias--; return false; }
+        liveVias['via' + seq] = { id: 'via' + seq, net: net, x: x, y: y, diameter: dia, hole: drill };
+        if (cfg.ecoCreateUndefined) { return undefined; }
         return { id: 'via' + seq };
       });
     },
@@ -325,6 +426,11 @@ function newEda(cfg) {
     delete: function (ids) {
       calls.viaDeletes.push(ids);
       if (cfg.viaDeleteReject) { return Promise.reject(new Error('via delete failed')); }
+      const arr = Array.isArray(ids) ? ids : [ids];
+      if (cfg.ecoDeleteFail && arr.some(function (id) { return cfg.ecoDeleteFail.indexOf(id) >= 0; })) {
+        return Promise.resolve(false);
+      }
+      arr.forEach(function (id) { delete liveVias[id]; });
       return Promise.resolve(true);
     }
   };
@@ -333,8 +439,28 @@ function newEda(cfg) {
       calls.boardReads.push('lines');
       return Promise.resolve((cfg.boardLines || []).map(fakeLine));
     },
+    getAllPrimitiveId: cfg.noIdsApi ? undefined : function () {
+      calls.boardReads.push('lineIds');
+      if (cfg.ecoIdsReject) { return Promise.reject(new Error('line ids failed')); }
+      return Promise.resolve(Object.keys(liveLines));
+    },
+    get: function (id) {
+      calls.lineGets.push(id);
+      if (cfg.ecoLineGetMissing) { return Promise.resolve(undefined); }
+      const ln = liveLines[id];
+      return Promise.resolve(ln ? fakeLine(ln) : undefined);
+    },
     modify: function (id, prop) {
       calls.lineMods.push({ id: id, prop: prop });
+      if (cfg.ecoModifyFail && cfg.ecoModifyFail.indexOf(id) >= 0) { return Promise.resolve(false); }
+      const ln = liveLines[id];
+      if (ln) {
+        if (prop.startX !== undefined) { ln.x1 = prop.startX; }
+        if (prop.startY !== undefined) { ln.y1 = prop.startY; }
+        if (prop.endX !== undefined) { ln.x2 = prop.endX; }
+        if (prop.endY !== undefined) { ln.y2 = prop.endY; }
+      }
+      if (cfg.ecoModifyUndefined) { return Promise.resolve(undefined); }
       return Promise.resolve({ getState_PrimitiveId: function () { return id; } });
     },
     create: function (net, layer, x1, y1, x2, y2, width) {
@@ -342,11 +468,20 @@ function newEda(cfg) {
       if (cfg.lineFailNets && cfg.lineFailNets.indexOf(net) >= 0) {
         return Promise.reject(new Error('line create failed: ' + net));
       }
-      return Promise.resolve({ id: 'line' + calls.lines.length });
+      if (cfg.ecoCreateFail && cfg.ecoCreateFail.lines > 0) { cfg.ecoCreateFail.lines--; return Promise.resolve(false); }
+      const id = 'line' + calls.lines.length;
+      liveLines[id] = { id: id, net: net, layer: layer, x1: x1, y1: y1, x2: x2, y2: y2, w: width };
+      if (cfg.ecoCreateUndefined) { return Promise.resolve(undefined); }
+      return Promise.resolve({ id: id });
     },
     delete: function (ids) {
       calls.lineDeletes.push(ids);
       if (cfg.lineDeleteReject) { return Promise.reject(new Error('line delete failed')); }
+      const arr = Array.isArray(ids) ? ids : [ids];
+      if (cfg.ecoDeleteFail && arr.some(function (id) { return cfg.ecoDeleteFail.indexOf(id) >= 0; })) {
+        return Promise.resolve(false);
+      }
+      arr.forEach(function (id) { delete liveLines[id]; });
       return Promise.resolve(true);
     }
   };
@@ -444,6 +579,7 @@ function newEda(cfg) {
     listeners: listeners,
     // 写入并发度读数：.max 是整轮 create 的峰值同时在飞条数。
     viaPeak: viaPeak,
+    live: { lines: liveLines, vias: liveVias },
     // frameTimeout 的定时器只入队、不自动执行：若也"立即执行"，超时会抢在平台
     // promise settle 之前触发，把每一次正常调用都误判成超时。
     pendingTimers: new Map(),
@@ -2917,49 +3053,124 @@ async function main() {
 
   // ============ ECO 局部重布线（实验分支）============
 
-  await test('bgaReadBoardModel：线 / 过孔 / 覆铜 / 折线 / 器件焊盘都转成 mm，折线标 locked，远处的器件不读', async function () {
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  const lastToast = (fake) => fake.calls.toasts[fake.calls.toasts.length - 1];
+
+  await test('bgaReadBoardModel：线 / 过孔 / 覆铜 / 折线 / 弧线 / 填充 / 区域 / 焊盘都转成 mm，锁定与形状如实', async function () {
     const { ctx, fake } = load({
       frame: 'show',
       byId: {
         comp_1: { designator: 'U1', xMil: 1000, yMil: 2000, rotation: 0, pins: makeGridPins(3) },
         near: { pins: [{ padNumber: '1', x: 1100, y: 2100, diameter: 10, net: 'N4', layerId: 1 }] }
       },
-      boardLines: [{ id: 'l1', net: 'N1', layer: 1, x1: 100, y1: 200, x2: 300, y2: 200, w: 4 }],
+      boardLines: [
+        { id: 'l1', net: 'N1', layer: 1, x1: 100, y1: 200, x2: 300, y2: 200, w: 4 },
+        { id: 'l2', net: 'N1', layer: 1, x1: 100, y1: 260, x2: 300, y2: 260, w: 4, lock: true }
+      ],
       boardVias: [{ id: 'v1', net: 'N2', x: 150, y: 250, diameter: 16, hole: 8 }],
       boardPours: [{ id: 'g1', net: 'GND', layer: 2, pts: [[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]] }],
       boardPolylines: [{ id: 'pl1', net: 'N3', layer: 1, w: 6, pts: [[0, 0], [40, 0], [40, 40]] }],
+      boardArcs: [{ id: 'ar1', net: 'N5', layer: 1, x1: 0, y1: 0, x2: 40, y2: 0, angle: 90, w: 6 }],
+      boardFills: [{ id: 'f1', net: 'N6', layer: 1, pts: [[0, 0], [50, 0], [50, 50]] }],
+      boardRegions: [
+        { id: 'rg1', layer: 1, ruleType: [5], pts: [[0, 0], [60, 0], [60, 60]] },   // 禁止走线
+        { id: 'rg2', layer: 1, ruleType: [2], pts: [[0, 0], [60, 0], [60, 60]] }    // 禁止器件：与走线无关
+      ],
+      boardPads: [
+        { id: 'rp1', parent: 'other', x: 1200, y: 2100, rotation: 0, pad: ['RECT', 40, 12, 0], net: 'N7', layer: 1 },
+        { id: 'rp2', parent: 'other', x: 1300, y: 2100, rotation: 90, pad: ['RECT', 40, 12, 0], net: 'N7', layer: 1 },
+        { id: 'rp3', parent: 'other', x: 1400, y: 2100, rotation: 30, pad: ['RECT', 40, 12, 0], net: 'N7', layer: 1 },
+        { id: 'ep1', parent: 'other', x: 1500, y: 2100, pad: ['ELLIPSE', 20, 10], net: 'N7', layer: 1 },
+        { id: 'th1', parent: 'other', x: 1600, y: 2100, pad: ['ELLIPSE', 20, 20], net: 'N7', layer: 2, hole: { type: 'ROUND' } },
+        { id: 'sel', parent: 'comp_1', x: 1000, y: 2000, pad: ['ELLIPSE', 15.3543, 15.3543], net: 'SIG_0_0', layer: 1 }
+      ],
       boardComponents: [{ id: 'near', x: 1100, y: 2100 }, { id: 'far', x: 5000, y: 5000 }]
     });
     await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
-    const board = await ctx.bgaReadBoardModel();
-    assert.deepStrictEqual(fake.calls.boardReads.slice().sort(), ['components', 'lines', 'polylines', 'pours', 'vias']);
-    assert.strictEqual(board.segs.length, 3, '1 条线 + 折线的 2 段');
-    const line = board.segs.filter(function (s) { return s.id === 'l1'; })[0];
-    assert.ok(Math.abs(line.x1 - 100 * MIL2MM) < 1e-9 && Math.abs(line.w - 4 * MIL2MM) < 1e-9);
-    assert.strictEqual(line.layer, 1);
-    assert.strictEqual(line.net, 'N1');
-    const locked = board.segs.filter(function (s) { return s.locked; });
-    assert.strictEqual(locked.length, 2);
-    assert.strictEqual(locked[0].id, 'pl1_0');
+    const board = await ctx.bgaReadBoardModel(null);
+    const reads = fake.calls.boardReads.slice().sort();
+    assert.deepStrictEqual(reads, ['arcs', 'fills', 'lines', 'pads', 'polylines', 'pours', 'regions', 'vias']);
+
+    // 走线：普通 1 条 + 锁定 1 条 + 折线 2 段 + 弧线 1 段
+    assert.strictEqual(board.segs.length, 5);
+    const byId = {};
+    board.segs.forEach(function (s) { byId[s.id] = s; });
+    assert.ok(Math.abs(byId.l1.x1 - 100 * MIL2MM) < 1e-9 && Math.abs(byId.l1.w - 4 * MIL2MM) < 1e-9);
+    assert.strictEqual(byId.l1.locked, false);
+    assert.strictEqual(byId.l2.locked, true, '平台锁定的走线');
+    assert.strictEqual(byId.pl1_0.locked, true);
+    assert.strictEqual(byId.pl1_1.locked, true);
+    assert.strictEqual(byId.ar1_0.locked, true);
+    assert.ok(byId.ar1_0.w > 6 * MIL2MM + 1e-6, '弧线按弓高加粗：' + byId.ar1_0.w);
+    // mil 原值留着，撤销时逐位还原
+    assert.strictEqual(board.rawSeg.l1.y1, 200);
+    assert.strictEqual(board.rawSeg.l1.w, 4);
+
     assert.strictEqual(board.vias.length, 1);
     assert.ok(Math.abs(board.vias[0].r - 8 * MIL2MM) < 1e-9);
     assert.ok(Math.abs(board.vias[0].drill - 8 * MIL2MM) < 1e-9);
-    assert.strictEqual(board.pours.length, 1);
-    assert.strictEqual(board.pours[0].pts.length, 4, '首尾重复点被去掉');
-    const compPads = board.pads.filter(function (p) { return p.comp === 'near'; });
-    assert.strictEqual(compPads.length, 1);
-    assert.ok(Math.abs(compPads[0].r - 5 * MIL2MM) < 1e-9);
-    assert.strictEqual(board.pads.filter(function (p) { return p.comp === 'far'; }).length, 0);
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(board.notes)), []);
+
+    // 多边形：覆铜（只报告）+ 填充（锁定）+ 禁止走线的区域（锁定）；禁止器件的区域被忽略
+    const pours = {};
+    board.pours.forEach(function (g) { pours[g.id] = g; });
+    assert.deepStrictEqual(Object.keys(pours).sort(), ['f1', 'g1', 'region_rg1']);
+    assert.strictEqual(pours.g1.pts.length, 4, '首尾重复点被去掉');
+    assert.strictEqual(pours.g1.locked, undefined);
+    assert.strictEqual(pours.f1.locked, true);
+    assert.strictEqual(pours.region_rg1.locked, true);
+    assert.strictEqual(pours.region_rg1.net, '');
+
+    // 焊盘：矩形按宽高与旋转；任意旋转与椭圆用外接圆；通孔焊盘 layer 为 null；选中器件的焊盘不重复建模
+    const pads = {};
+    board.pads.forEach(function (p) { pads[p.id] = p; });
+    assert.deepStrictEqual(Object.keys(pads).sort(), ['ep1', 'rp1', 'rp2', 'rp3', 'th1']);
+    assert.strictEqual(pads.rp1.shape, 'rect');
+    assert.ok(Math.abs(pads.rp1.hw - 20 * MIL2MM) < 1e-9 && Math.abs(pads.rp1.hh - 6 * MIL2MM) < 1e-9);
+    assert.ok(Math.abs(pads.rp2.hw - 6 * MIL2MM) < 1e-9 && Math.abs(pads.rp2.hh - 20 * MIL2MM) < 1e-9, '旋转 90°：宽高交换');
+    assert.strictEqual(pads.rp3.shape, 'circle');
+    assert.ok(Math.abs(pads.rp3.r - Math.sqrt(20 * 20 + 6 * 6) * MIL2MM) < 1e-9, '任意旋转：外接圆');
+    assert.strictEqual(pads.ep1.shape, 'circle');
+    assert.ok(Math.abs(pads.ep1.r - 10 * MIL2MM) < 1e-9, '椭圆取长边');
+    assert.strictEqual(pads.th1.layer, null, '通孔焊盘存在于所有层');
+    assert.strictEqual(pads.rp1.layer, 1);
+    assert.deepStrictEqual(plain(board.notes), []);
   });
 
-  await test('bgaReadBoardModel：某类接口缺失或读取失败只记备注，其余照读', async function () {
-    const { ctx } = load({ frame: 'show', pins: makeGridPins(3), noPourApi: true, noPolylineApi: true, viasReject: true });
+  await test('bgaReadBoardModel：没有"读全部焊盘"接口时退回逐器件读引脚', async function () {
+    const { ctx, fake } = load({
+      frame: 'show',
+      noPadApi: true,
+      byId: {
+        comp_1: { designator: 'U1', xMil: 1000, yMil: 2000, rotation: 0, pins: makeGridPins(3) },
+        near: { pins: [{ padNumber: '1', x: 1100, y: 2100, diameter: 10, net: 'N4', layerId: 1 }] }
+      },
+      boardComponents: [{ id: 'near', x: 1100, y: 2100 }]
+    });
     await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
-    const board = await ctx.bgaReadBoardModel();
-    assert.strictEqual(board.notes.length, 3, board.notes.join(' | '));
-    assert.ok(board.notes.some(function (n) { return n.indexOf('过孔') >= 0; }));
-    assert.strictEqual(board.vias.length, 0);
+    const board = await ctx.bgaReadBoardModel(null);
+    assert.ok(fake.calls.boardReads.indexOf('components') >= 0);
+    const near = board.pads.filter(function (p) { return p.comp === 'near'; });
+    assert.strictEqual(near.length, 1);
+    assert.ok(Math.abs(near[0].r - 5 * MIL2MM) < 1e-9);
+    assert.strictEqual(board.fatal, null);
+  });
+
+  await test('bgaReadBoardModel：铜皮读不到 -> fatal；读不到外形的焊盘离窗口近则 fatal、远则只记备注', async function () {
+    const a = load({ frame: 'show', pins: makeGridPins(3), padsReject: true });
+    await a.ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const bad = await a.ctx.bgaReadBoardModel(null);
+    assert.ok(bad.fatal && bad.fatal.indexOf('焊盘') >= 0, String(bad.fatal));
+
+    const b = load({
+      frame: 'show', pins: makeGridPins(3),
+      boardPads: [{ id: 'bad', x: 1050, y: 2050, net: 'X', layer: 1 }]   // 没有外形数组
+    });
+    await b.ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const nearBoard = await b.ctx.bgaReadBoardModel({ x0: 20, y0: 45, x1: 32, y1: 58 });
+    assert.ok(nearBoard.fatal && nearBoard.fatal.indexOf('读不到外形') >= 0, String(nearBoard.fatal));
+    const farBoard = await b.ctx.bgaReadBoardModel({ x0: 100, y0: 100, x1: 110, y1: 110 });
+    assert.strictEqual(farBoard.fatal, null);
+    assert.ok(farBoard.notes.some(function (n) { return n.indexOf('读不到外形') >= 0; }));
   });
 
   // 3x3 的 0.8mm BGA（原点 1000,2000 mil）+ 一条紧贴最右孔列的纵向总线（x = 27.65mm）。
@@ -2975,25 +3186,28 @@ async function main() {
     const st = fake.eda.__bgaFanout;
     st.array = ctx.geoDetectArray(st.pads, { minPads: 9 });
     ctx.bgaComputePlan();
-    return { ctx: ctx, fake: fake, st: st };
+    return { ctx: ctx, fake: fake, st: st, cfg: cfg };
   }
 
-  await test('ECO 预览：压在孔列旁的总线被让路，窗口外零改动', async function () {
-    const { ctx, st } = await loadEcoBoard();
+  await test('ECO 预览：压在孔列旁的总线被让路，窗口外零改动，不写板子', async function () {
+    const { ctx, fake, st } = await loadEcoBoard();
     const eco = await ctx.bgaEcoPreview();
     const res = eco.result;
     assert.strictEqual(res.ok, true, 'reason=' + res.reason + ' ' + JSON.stringify(res.unroutable || []));
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(res.victims)), ['BUS']);
+    assert.deepStrictEqual(plain(res.victims), ['BUS']);
     assert.strictEqual(res.removed.length, 1);
     assert.strictEqual(res.removed[0].keep.length, 2, '两端都在窗口外：保留两段');
     assert.strictEqual(res.outside.changed, 0);
     assert.strictEqual(res.drc.length, 0);
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(res.broken)), []);
+    assert.deepStrictEqual(plain(res.broken), []);
     assert.strictEqual(st.ecoUndo, null, '预览不写板子');
-    assert.strictEqual(st.eco.board.segs.length, 1);
+    assert.strictEqual(st.ecoBusy, false);
+    assert.strictEqual(eco.reasonText, '通过');
+    assert.strictEqual(Object.keys(fake.live.vias).length, 0);
+    assert.strictEqual(fake.live.lines.bus1.y1, 1771.65);
   });
 
-  await test('ECO 应用：跨窗口线段改短 + 补建第二段保留段，扇出孔与重布线段写入，撤销账目齐全', async function () {
+  await test('ECO 应用：跨窗口线段改短 + 补建第二段保留段，扇出孔与重布线段写入，撤销账本齐全', async function () {
     const { ctx, fake, st } = await loadEcoBoard();
     await ctx.bgaEcoPreview();
     assert.strictEqual(st.eco.result.ok, true);
@@ -3006,51 +3220,291 @@ async function main() {
     assert.strictEqual(log.delLines.length, 0);
     assert.strictEqual(log.delVias.length, 0);
     assert.strictEqual(log.cuts.length, 1);
-    assert.ok(log.cuts[0].extraId, '第二段保留段是新建的');
     assert.strictEqual(log.newVias.length, 9);
-    // 写板子的线 = 重布 / 扇出的新线 + 每条跨窗口线段补建的第二段保留段
-    assert.strictEqual(log.newLines.length + log.cuts.length, fake.calls.lines.length);
+    // 新建的线 = 补建的保留段 + 扇出短线 + 重布线（按图元 ID 前后差集确定）
+    assert.strictEqual(log.newLines.length, fake.calls.lines.length);
     assert.strictEqual(log.failed, 0);
+    assert.strictEqual(log.aborted, null);
+    assert.strictEqual(st.ecoBusy, false);
+    // 板子：bus1 已被改短，9 个孔在板上
+    // 保留段含原始起点，所以起点不变、终点被改到窗口边界上的端口
+    assert.strictEqual(fake.live.lines.bus1.y1, 1771.65);
+    assert.notStrictEqual(fake.live.lines.bus1.y2, 2322.83);
+    assert.strictEqual(Object.keys(fake.live.vias).length, 9);
   });
 
-  await test('ECO 撤销：删掉新建的、把跨窗口线段改回原始端点', async function () {
+  await test('ECO 撤销：删掉新建的、把跨窗口线段改回 mil 原值，板子回到应用前', async function () {
+    const { ctx, fake, st } = await loadEcoBoard();
+    await ctx.bgaEcoPreview();
+    await ctx.bgaEcoApply();
+    const linesBefore = fake.calls.lines.length;
+    await ctx.bgaEcoUndo();
+    assert.strictEqual(Object.keys(fake.live.vias).length, 0, '扇出孔全部删掉');
+    assert.deepStrictEqual(Object.keys(fake.live.lines), ['bus1'], '只剩原来那条总线');
+    assert.strictEqual(fake.live.lines.bus1.y1, 1771.65);
+    assert.strictEqual(fake.live.lines.bus1.y2, 2322.83);
+    assert.strictEqual(fake.calls.lines.length, linesBefore, '撤销不该再新建线');
+    const last = fake.calls.lineMods[fake.calls.lineMods.length - 1];
+    assert.strictEqual(last.id, 'bus1');
+    assert.strictEqual(last.prop.startY, 1771.65);
+    assert.strictEqual(last.prop.endY, 2322.83);
+    assert.strictEqual(st.ecoUndo, null);
+    assert.strictEqual(st.eco, null);
+    assert.strictEqual(lastToast(fake).type, 'success');
+  });
+
+  await test('ECO 应用：补建保留段失败 -> 立刻停手、不再建扇出，改短已记账，撤销能改回去', async function () {
+    const { ctx, fake, st } = await loadEcoBoard({ ecoCreateFail: { lines: 1 } });
+    await ctx.bgaEcoPreview();
+    assert.strictEqual(st.eco.result.ok, true);
+    await ctx.bgaEcoApply();
+    assert.strictEqual(fake.calls.vias.length, 0, '中断后不再新建扇出孔');
+    assert.strictEqual(st.ecoUndo.cuts.length, 1, '改短已记账');
+    assert.strictEqual(st.ecoUndo.newLines.length, 0);
+    assert.ok(st.ecoUndo.aborted && st.ecoUndo.aborted.indexOf('补建失败') >= 0, String(st.ecoUndo.aborted));
+    assert.strictEqual(lastToast(fake).type, 'error');
+    assert.ok(lastToast(fake).msg.indexOf('撤销') >= 0, lastToast(fake).msg);
+    assert.notStrictEqual(fake.live.lines.bus1.y2, 2322.83, '板子处于改短状态');
+    await ctx.bgaEcoUndo();
+    assert.strictEqual(fake.live.lines.bus1.y1, 1771.65);
+    assert.strictEqual(fake.live.lines.bus1.y2, 2322.83);
+    assert.strictEqual(st.ecoUndo, null);
+  });
+
+  await test('ECO 应用：改短失败 -> 停手，板子未改动，撤销无事可做', async function () {
+    const { ctx, fake, st } = await loadEcoBoard({ ecoModifyFail: ['bus1'] });
+    await ctx.bgaEcoPreview();
+    await ctx.bgaEcoApply();
+    assert.strictEqual(fake.calls.vias.length, 0);
+    assert.strictEqual(fake.calls.lines.length, 0);
+    assert.strictEqual(st.ecoUndo, null, '什么都没改就不留账');
+    assert.strictEqual(lastToast(fake).type, 'error');
+    assert.ok(lastToast(fake).msg.indexOf('改短失败') >= 0 && lastToast(fake).msg.indexOf('未改动') >= 0, lastToast(fake).msg);
+    assert.strictEqual(fake.live.lines.bus1.y1, 1771.65);
+    await ctx.bgaEcoUndo();
+    assert.strictEqual(st.ecoUndo, null);
+    assert.strictEqual(fake.live.lines.bus1.y1, 1771.65);
+  });
+
+  await test('ECO 应用：改短 resolve undefined -> 读回端点核对通过才算成功', async function () {
+    const ok = await loadEcoBoard({ ecoModifyUndefined: true });
+    await ok.ctx.bgaEcoPreview();
+    await ok.ctx.bgaEcoApply();
+    assert.strictEqual(ok.st.ecoUndo.aborted, null);
+    assert.strictEqual(ok.fake.calls.vias.length, 9);
+    assert.ok(ok.fake.calls.lineGets.indexOf('bus1') >= 0, '必须读回核对');
+    // 读不回来核对 + 返回值不是对象：按"无法核对"停手
+    const blind = await loadEcoBoard({ ecoModifyUndefined: true, ecoLineGetMissing: true });
+    await blind.ctx.bgaEcoPreview();
+    await blind.ctx.bgaEcoApply();
+    assert.strictEqual(blind.st.ecoUndo, null);
+    assert.ok(lastToast(blind.fake).msg.indexOf('无法核对') >= 0, lastToast(blind.fake).msg);
+    assert.strictEqual(blind.fake.calls.vias.length, 0);
+  });
+
+  await test('ECO 应用：窗口内线段删不掉 -> 停手，不改短、不新建', async function () {
+    const { ctx, fake, st } = await loadEcoBoard({
+      boardLines: [
+        { id: 'bus1', net: 'BUS', layer: 1, x1: 1088.58, y1: 1771.65, x2: 1088.58, y2: 2322.83, w: 3.937 },
+        { id: 'stub', net: 'BUS', layer: 1, x1: 1080, y1: 2100, x2: 1088.58, y2: 2100, w: 3.937 }
+      ],
+      ecoDeleteFail: ['stub']
+    });
+    await ctx.bgaEcoPreview();
+    assert.strictEqual(st.eco.result.ok, true, st.eco.reasonText);
+    assert.strictEqual(st.eco.result.removed.length, 2);
+    await ctx.bgaEcoApply();
+    assert.strictEqual(fake.calls.lineMods.length, 0, '不该改短总线');
+    assert.strictEqual(fake.calls.vias.length, 0);
+    assert.strictEqual(st.ecoUndo, null, '什么都没改就不留账');
+    assert.ok(lastToast(fake).msg.indexOf('没能删掉') >= 0 && lastToast(fake).msg.indexOf('未改动') >= 0, lastToast(fake).msg);
+    assert.ok(fake.live.lines.stub, '板子未改动');
+    assert.strictEqual(fake.live.lines.bus1.y2, 2322.83);
+    await ctx.bgaEcoUndo();
+    assert.strictEqual(st.ecoUndo, null);
+  });
+
+  await test('ECO 应用：读不到图元 ID 列表 -> 不动板子', async function () {
+    const noApi = await loadEcoBoard({ noIdsApi: true });
+    await noApi.ctx.bgaEcoPreview();
+    await noApi.ctx.bgaEcoApply();
+    assert.strictEqual(noApi.fake.calls.lineMods.length, 0);
+    assert.strictEqual(noApi.fake.calls.vias.length, 0);
+    assert.strictEqual(noApi.st.ecoUndo, null);
+    assert.strictEqual(lastToast(noApi.fake).type, 'error');
+
+    const reject = await loadEcoBoard({ ecoIdsReject: true });
+    await reject.ctx.bgaEcoPreview();
+    await reject.ctx.bgaEcoApply();
+    assert.strictEqual(reject.fake.calls.lineMods.length, 0);
+    assert.strictEqual(reject.fake.calls.vias.length, 0);
+    assert.strictEqual(reject.st.ecoUndo, null);
+    assert.ok(lastToast(reject.fake).msg.indexOf('未改动') >= 0, lastToast(reject.fake).msg);
+  });
+
+  await test('ECO 应用：create 成功但 resolve undefined（真机形状）-> 账本按 ID 差集仍然齐全，撤销干净', async function () {
+    const { ctx, fake, st } = await loadEcoBoard({ ecoCreateUndefined: true });
+    await ctx.bgaEcoPreview();
+    await ctx.bgaEcoApply();
+    const log = st.ecoUndo;
+    assert.strictEqual(log.aborted, null);
+    assert.ok(log.unknown > 0, '返回值未知要计数');
+    assert.strictEqual(log.newVias.length, 9);
+    assert.strictEqual(log.newLines.length, fake.calls.lines.length);
+    await ctx.bgaEcoUndo();
+    assert.strictEqual(Object.keys(fake.live.vias).length, 0);
+    assert.deepStrictEqual(Object.keys(fake.live.lines), ['bus1']);
+    assert.strictEqual(fake.live.lines.bus1.y1, 1771.65);
+    assert.strictEqual(st.ecoUndo, null);
+  });
+
+  await test('ECO 撤销：某条新建线删不掉 -> 账本留着失败项，再点一次可重试', async function () {
+    const { ctx, fake, st, cfg } = await loadEcoBoard();
+    await ctx.bgaEcoPreview();
+    await ctx.bgaEcoApply();
+    cfg.ecoDeleteFail = ['line1'];
+    await ctx.bgaEcoUndo();
+    assert.ok(st.ecoUndo, '撤销未完成时账本必须留着');
+    assert.ok(st.ecoUndo.newLines.indexOf('line1') >= 0);
+    assert.strictEqual(lastToast(fake).type, 'warn');
+    assert.ok(lastToast(fake).msg.indexOf('撤销未完成') >= 0, lastToast(fake).msg);
+    cfg.ecoDeleteFail = null;
+    await ctx.bgaEcoUndo();
+    assert.strictEqual(st.ecoUndo, null);
+    assert.deepStrictEqual(Object.keys(fake.live.lines), ['bus1']);
+    assert.strictEqual(fake.live.lines.bus1.y1, 1771.65);
+  });
+
+  await test('ECO：重复应用被拒；重新预览不冲掉撤销账本；账本在时不能再应用', async function () {
     const { ctx, fake, st } = await loadEcoBoard();
     await ctx.bgaEcoPreview();
     await ctx.bgaEcoApply();
     const log = st.ecoUndo;
-    const linesBefore = fake.calls.lines.length;
+    const vias = fake.calls.vias.length;
+    await ctx.bgaEcoApply();
+    assert.strictEqual(fake.calls.vias.length, vias, '不该写第二份');
+    assert.strictEqual(lastToast(fake).type, 'warn');
+    const again = await ctx.bgaEcoPreview();
+    assert.ok(again && again.result);
+    assert.strictEqual(st.ecoUndo, log, '重新预览不冲掉撤销账本');
+    await ctx.bgaEcoApply();
+    assert.strictEqual(fake.calls.vias.length, vias);
     await ctx.bgaEcoUndo();
-    assert.ok(fake.calls.lineDeletes.length >= log.newLines.length, '新建的线都要删');
-    assert.ok(fake.calls.viaDeletes.length >= log.newVias.length, '新建的孔都要删');
-    const last = fake.calls.lineMods[fake.calls.lineMods.length - 1];
-    assert.strictEqual(last.id, 'bus1');
-    assert.ok(Math.abs(last.prop.startY - 1771.65) < 1e-6 && Math.abs(last.prop.endY - 2322.83) < 1e-6, JSON.stringify(last.prop));
-    assert.strictEqual(fake.calls.lines.length, linesBefore, '撤销不该再新建线');
     assert.strictEqual(st.ecoUndo, null);
-    assert.strictEqual(st.eco, null);
   });
 
-  await test('ECO 应用：校验没过（锁定的折线挡路）时一个图元都不写', async function () {
-    const { ctx, fake, st } = await loadEcoBoard({
-      boardPolylines: [{ id: 'pl1', net: 'PL', layer: 1, w: 4, pts: [[1088.58, 1900], [1088.58, 2200]] }]
+  await test('ECO：计划一变（改参数）旧的预览结果立即失效', async function () {
+    const { ctx, fake, st } = await loadEcoBoard();
+    await ctx.bgaEcoPreview();
+    assert.ok(st.eco);
+    ctx.bgaSetParams({ trackWidth: 0.12 });
+    assert.strictEqual(st.eco, null);
+    await ctx.bgaEcoApply();
+    assert.strictEqual(fake.calls.vias.length, 0);
+    assert.ok(lastToast(fake).msg.indexOf('ECO 预览') >= 0, lastToast(fake).msg);
+  });
+
+  await test('ECO 与普通「应用」互斥：ECO 之后不能再「应用」；普通「应用」之后要先撤销才能 ECO', async function () {
+    const a = await loadEcoBoard();
+    await a.ctx.bgaEcoPreview();
+    await a.ctx.bgaEcoApply();
+    const vias = a.fake.calls.vias.length;
+    await a.ctx.bgaApply();
+    assert.strictEqual(a.fake.calls.vias.length, vias, '普通「应用」不该再写一份扇出');
+    assert.strictEqual(lastToast(a.fake).type, 'warn');
+
+    const b = await loadEcoBoard();
+    await b.ctx.bgaApply();
+    assert.ok(b.st.lastApply, '普通「应用」已写出扇出');
+    const viasB = b.fake.calls.vias.length;
+    const res = await b.ctx.bgaEcoPreview();
+    assert.strictEqual(res, null);
+    assert.strictEqual(b.fake.calls.vias.length, viasB);
+    assert.ok(lastToast(b.fake).msg.indexOf('撤销') >= 0, lastToast(b.fake).msg);
+  });
+
+  await test('ECO 预览：差分对（按网络名识别）默认不拆 -> protected-net', async function () {
+    const { ctx, st } = await loadEcoBoard({
+      boardLines: [
+        { id: 'bus1', net: 'CLK_P', layer: 1, x1: 1088.58, y1: 1771.65, x2: 1088.58, y2: 2322.83, w: 3.937 },
+        { id: 'mate', net: 'CLK_N', layer: 1, x1: 1500, y1: 1771.65, x2: 1500, y2: 2322.83, w: 3.937 }
+      ]
     });
     await ctx.bgaEcoPreview();
     assert.strictEqual(st.eco.result.ok, false);
-    assert.strictEqual(st.eco.result.reason, 'locked');
+    assert.strictEqual(st.eco.result.reason, 'protected-net');
+    assert.ok(st.eco.reasonText.indexOf('CLK_P') >= 0, st.eco.reasonText);
+    assert.deepStrictEqual(plain(st.eco.result.removed), []);
+  });
+
+  await test('ECO 预览：锁定的折线挡路 / 牺牲者网络里有锁定走线 -> locked', async function () {
+    const poly = await loadEcoBoard({
+      boardPolylines: [{ id: 'pl1', net: 'PL', layer: 1, w: 4, pts: [[1088.58, 1900], [1088.58, 2200]] }]
+    });
+    await poly.ctx.bgaEcoPreview();
+    assert.strictEqual(poly.st.eco.result.ok, false);
+    assert.strictEqual(poly.st.eco.result.reason, 'locked');
+
+    const lk = await loadEcoBoard({
+      boardLines: [
+        { id: 'bus1', net: 'BUS', layer: 1, x1: 1088.58, y1: 1771.65, x2: 1088.58, y2: 2322.83, w: 3.937 },
+        // 同网络、跨窗口、平台锁定：自己没压到计划铜皮，但不能按窗口切
+        { id: 'lk', net: 'BUS', layer: 1, x1: 1200, y1: 1800, x2: 1200, y2: 2300, w: 3.937, lock: true }
+      ]
+    });
+    await lk.ctx.bgaEcoPreview();
+    assert.strictEqual(lk.st.eco.result.ok, false);
+    assert.strictEqual(lk.st.eco.result.reason, 'locked');
+    assert.deepStrictEqual(plain(lk.st.eco.result.lockedNets), ['BUS']);
+    assert.deepStrictEqual(plain(lk.st.eco.result.removed), []);
+  });
+
+  await test('ECO 预览：矩形焊盘按真实外形判间距（内切圆会漏报的那一档）', async function () {
+    // 焊盘长边朝向孔：左缘离孔缘 0.05mm（< 0.15mm 间距）；按内切圆算则是 0.4mm，会漏报
+    const base = { id: 'rp1', parent: 'other', x: 1108.59, y: 2078.75, pad: ['RECT', 40, 12, 0], net: 'OTHER', layer: 1 };
+    const flat = await loadEcoBoard({ boardPads: [Object.assign({}, base, { rotation: 0 })] });
+    await flat.ctx.bgaEcoPreview();
+    assert.strictEqual(flat.st.eco.result.ok, false);
+    assert.strictEqual(flat.st.eco.result.reason, 'drc');
+
+    const skew = await loadEcoBoard({ boardPads: [Object.assign({}, base, { rotation: 30 })] });
+    await skew.ctx.bgaEcoPreview();
+    assert.strictEqual(skew.st.eco.result.ok, false, '任意旋转按外接圆：保守拒绝');
+
+    const turned = await loadEcoBoard({ boardPads: [Object.assign({}, base, { rotation: 90 })] });
+    await turned.ctx.bgaEcoPreview();
+    assert.strictEqual(turned.st.eco.result.ok, true, '旋转 90° 后长边不朝向孔：没有冲突');
+  });
+
+  await test('ECO 预览：铺铜只报告（带网络名），不阻止应用', async function () {
+    const { ctx, st } = await loadEcoBoard({
+      boardPours: [{ id: 'g1', net: 'PGND', layer: 1, pts: [[1070, 2070], [1090, 2070], [1090, 2090], [1070, 2090]] }]
+    });
+    await ctx.bgaEcoPreview();
+    assert.strictEqual(st.eco.result.ok, true, st.eco.reasonText);
+    assert.strictEqual(st.eco.result.pourTouch.length, 1);
+    assert.strictEqual(st.eco.result.pourTouch[0].net, 'PGND');
+    assert.ok(st.eco.result.pourTouch[0].hits >= 1);
+  });
+
+  await test('ECO 预览：读板失败 -> read-failed，应用被拒且不写板子', async function () {
+    const { ctx, fake, st } = await loadEcoBoard({ viasReject: true });
+    const eco = await ctx.bgaEcoPreview();
+    assert.strictEqual(eco.result.ok, false);
+    assert.strictEqual(eco.result.reason, 'read-failed');
+    assert.ok(eco.reasonText.indexOf('读板失败') >= 0, eco.reasonText);
     await ctx.bgaEcoApply();
     assert.strictEqual(fake.calls.vias.length, 0);
-    assert.strictEqual(fake.calls.lines.length, 0);
     assert.strictEqual(fake.calls.lineMods.length, 0);
-    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
-    assert.strictEqual(last.type, 'error');
+    assert.strictEqual(st.ecoUndo, null);
+    assert.strictEqual(lastToast(fake).type, 'error');
   });
 
   await test('ECO 预览：没有器件或没有计划时只提示', async function () {
     const { ctx, fake } = load({ frame: 'show' });
     const res = await ctx.bgaEcoPreview();
     assert.strictEqual(res, null);
-    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
-    assert.ok(last.msg.indexOf('请先选择器件') >= 0, last.msg);
+    assert.ok(lastToast(fake).msg.indexOf('请先选择器件') >= 0, lastToast(fake).msg);
   });
 
   console.log('\n' + passed + ' passed');

@@ -1024,6 +1024,20 @@
         ctx.stroke();
         if (ctx.setLineDash) { ctx.setLineDash([]); }
       }
+      function ring(x, y, r, color, width, dash) {
+        ctx.beginPath();
+        ctx.arc(tx(x), ty(y), Math.max(1.2, (r || 0) * s), 0, Math.PI * 2);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        if (ctx.setLineDash) { ctx.setLineDash(dash || []); }
+        ctx.stroke();
+        if (ctx.setLineDash) { ctx.setLineDash([]); }
+      }
+      // 整板可能有上万条走线：只画与窗口相交的那一小块
+      var wn = er.window;
+      function inWin(x, y) {
+        return !wn || (x >= wn.x0 - 0.5 && x <= wn.x1 + 0.5 && y >= wn.y0 - 0.5 && y <= wn.y1 + 0.5);
+      }
       (eb.pours || []).forEach(function (g) {
         if (g.layer !== 1 || !g.pts || g.pts.length < 3) { return; }
         ctx.beginPath();
@@ -1034,13 +1048,28 @@
         ctx.fill();
       });
       (eb.segs || []).forEach(function (sg) {
-        if (sg.layer === 1) { segLine(sg.x1, sg.y1, sg.x2, sg.y2, '#d0d7de', 1); }
+        if (sg.layer === 1 && inWin(sg.x1, sg.y1) && inWin(sg.x2, sg.y2)) { segLine(sg.x1, sg.y1, sg.x2, sg.y2, '#d0d7de', 1); }
       });
-      (er.removed || []).forEach(function (r) {
-        if (r.kind !== 'seg') { return; }
-        (r.keep || []).forEach(function (kp) { segLine(kp.x1, kp.y1, kp.x2, kp.y2, '#57606a', 1.5); });
-        segLine(r.x1, r.y1, r.x2, r.y2, '#cf222e', 1.5, [4, 3]);
+      // 板上已有的过孔与其它器件的焊盘（灰）：破坏性操作前要能核对的都画出来
+      (eb.vias || []).forEach(function (v) {
+        if (inWin(v.x, v.y)) { ring(v.x, v.y, v.r, '#d0d7de', 1, null); }
       });
+      (eb.pads || []).forEach(function (p) {
+        if (!inWin(p.x, p.y)) { return; }
+        if (p.shape === 'rect') { ctx.strokeStyle = '#d0d7de'; ctx.lineWidth = 1; ctx.strokeRect(tx(p.x - p.hw), ty(p.y + p.hh), p.hw * 2 * s, p.hh * 2 * s); }
+        else { ring(p.x, p.y, p.r, '#d0d7de', 1, null); }
+      });
+      // 要拆的（红虚线）；已经应用过之后板子已经是改后的样子，不再画"要拆的"
+      if (!st.ecoUndo) {
+        (er.removed || []).forEach(function (r) {
+          if (r.kind === 'seg') {
+            (r.keep || []).forEach(function (kp) { segLine(kp.x1, kp.y1, kp.x2, kp.y2, '#57606a', 1.5); });
+            segLine(r.x1, r.y1, r.x2, r.y2, '#cf222e', 1.5, [4, 3]);
+          } else if (r.kind === 'via') {
+            ring(r.x, r.y, r.r, '#cf222e', 1.5, [4, 3]);
+          }
+        });
+      }
       (er.added || []).forEach(function (a) {
         if (a.kind === 'seg' && a.layer === 1) { segLine(a.x1, a.y1, a.x2, a.y2, '#1a7f37', 2); }
       });
@@ -1072,19 +1101,24 @@
   }
 
   // ECO 结果的文字结论（弹窗左下角）。
-  function ecoText(res, eco) {
+  function ecoText(res, eco, applied) {
     var lines = [];
+    if (applied) { lines.push('已应用（点「撤销」可恢复）。以下是应用时的记录：'); }
     if (res.ok) {
       lines.push('通过：让路 ' + res.stats.rippedNets + ' 个网络' + (res.victims.length ? '（' + res.victims.join('、') + '）' : ''));
       lines.push('拆 ' + res.stats.removedSegs + ' 段线 / ' + res.stats.removedVias + ' 个孔；新建 ' +
         res.stats.addedVias + ' 个孔 / ' + res.stats.addedSegs + ' 段线');
     } else {
-      lines.push('未通过：' + (res.reason || '未知') + (res.unroutable ? '（' + res.unroutable.map(function (u) { return u.net; }).join('、') + '）' : ''));
+      lines.push('未通过：' + (eco.reasonText || res.reason || '未知'));
       lines.push('没有改动可应用。');
     }
     lines.push('校验：间距违例 ' + res.drc.length + ' · 连通破坏 ' + res.broken.length +
       ' · 窗口外改动 ' + res.outside.changed + ' · 越界 ' + res.contain.length);
-    if (res.pourTouch.length) { lines.push('压到铺铜 ' + res.pourTouch.length + ' 处（由 EDA 重铺）'); }
+    if (res.pourTouch.length) {
+      // 读的是覆铜边框（实际铺铜的超集），所以这里只说"落在边框内"，并要求重新铺铜
+      var nets = res.pourTouch.map(function (p) { return (p.net || '无网络') + '×' + p.hits; }).join('、');
+      lines.push('新铜皮落在铺铜边框内：' + nets + '。应用后必须重新铺铜，否则可能与这些网络短路。');
+    }
     var notes = (eco.board && eco.board.notes) || [];
     if (notes.length) { lines.push('读板备注：' + notes.join('；')); }
     return lines.join('\n');
@@ -1262,25 +1296,32 @@
     }));
     var blockedByConflict = hasPlanGap ||
       !!(plan && plan.conflicts && plan.conflicts.length && !params.allowSkipConflict);
-    el.applyBtn.disabled = !plan || !plan.items.length || blockedByConflict || !hasApply(st);
+    // ECO 已经把扇出写到了板上（或正在写）：普通「应用」不能再写第二份
+    var ecoBusy = !!st.ecoBusy;
+    el.applyBtn.disabled = !plan || !plan.items.length || blockedByConflict || !hasApply(st) || !!st.ecoUndo || ecoBusy;
     el.applyBtn.title = !hasApply(st) ? '应用（写入图元）将在确认步骤中接入'
-      : (hasPlanGap ? '存在计划级冲突（按整片阵列的间隙计算），无法逐球跳过，无法写入'
-        : (blockedByConflict ? '存在间距冲突，需先勾选"允许跳过冲突球"' : '把预览的孔与线写入 PCB'));
+      : (st.ecoUndo ? '板子上已有 ECO 写出的扇出：请先在 ECO 面板点「撤销」'
+        : (hasPlanGap ? '存在计划级冲突（按整片阵列的间隙计算），无法逐球跳过，无法写入'
+          : (blockedByConflict ? '存在间距冲突，需先勾选"允许跳过冲突球"' : '把预览的孔与线写入 PCB')));
     el.undoBtn.disabled = !canUndo(st);
     /* 0.3.6：按钮文案缩成「撤销」，完整含义保留在 title 里（前面这段是完整按钮名）。 */
     el.undoBtn.title = '撤销本次扇出：' + (canUndo(st) ? '批量删除最近一次「应用」写出的过孔与短线'
       : '还没有可撤销的扇出（先点「应用」）');
     el.hlBtn.disabled = !plan || !plan.items.length;
 
-    /* ECO：预览按钮只要有计划就能点；应用要求校验通过且还没应用过；撤销看 ecoUndo。 */
+    /* ECO：预览按钮只要有计划就能点（已有普通「应用」写出的扇出时不让点）；
+     * 应用要求校验通过且还没应用过；撤销看 ecoUndo；执行中三个按钮都禁用。 */
     var ecoRes = (st.eco && st.eco.result) ? st.eco.result : null;
     var hasEcoApi = !!(st.actions && typeof st.actions.ecoPreview === 'function');
-    el.ecoPrev.disabled = !(plan && plan.items.length && hasEcoApi);
+    el.ecoPrev.disabled = !(plan && plan.items.length && hasEcoApi) || ecoBusy || !!st.lastApply;
+    el.ecoPrev.title = st.lastApply ? '板子上已有「应用」写出的扇出：请先点上面的「撤销」' : '读板上图元，看新扇出会压到哪些已有走线';
     el.ecoApply.disabled = !(ecoRes && ecoRes.ok && !st.ecoUndo &&
-      st.actions && typeof st.actions.ecoApply === 'function');
-    el.ecoUndo.disabled = !(st.ecoUndo && st.actions && typeof st.actions.ecoUndo === 'function');
+      st.actions && typeof st.actions.ecoApply === 'function') || ecoBusy;
+    el.ecoApply.title = ecoRes && !ecoRes.ok ? '校验未通过，没有改动可应用' : '把拆线重连与扇出写入 PCB（可撤销）';
+    el.ecoUndo.disabled = !(st.ecoUndo && st.actions && typeof st.actions.ecoUndo === 'function') || ecoBusy;
     el.ecoInfo.className = (ecoRes && !ecoRes.ok) ? 'bad' : '';
-    el.ecoInfo.textContent = ecoRes ? ecoText(ecoRes, st.eco) : '读板上图元，看新扇出会压到哪些已有走线；只在窗口内让路。';
+    el.ecoInfo.textContent = ecoRes ? ecoText(ecoRes, st.eco, !!st.ecoUndo)
+      : '读板上图元，看新扇出会压到哪些已有走线；只在窗口内让路。';
 
     renderConflicts(st, plan);
     renderNets(st);

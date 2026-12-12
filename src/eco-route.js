@@ -24,10 +24,17 @@ var ECO_CLEAR_TOL = 1e-6;
 
 /* ---------------- 栅格与屏蔽图 ---------------- */
 
+// 窗口按步长 g 切出的格数（两端都落在格点上）。
+function ecoGridDims(window, g) {
+  return {
+    nx: Math.floor((window.x1 - window.x0) / g + 1e-9) + 1,
+    ny: Math.floor((window.y1 - window.y0) / g + 1e-9) + 1
+  };
+}
+
 function ecoGridNew(window, g) {
-  var nx = Math.floor((window.x1 - window.x0) / g + 1e-9) + 1;
-  var ny = Math.floor((window.y1 - window.y0) / g + 1e-9) + 1;
-  return { g: g, x0: window.x0, y0: window.y0, nx: nx, ny: ny, data: new Uint8Array(nx * ny) };
+  var dims = ecoGridDims(window, g);
+  return { g: g, x0: window.x0, y0: window.y0, nx: dims.nx, ny: dims.ny, data: new Uint8Array(dims.nx * dims.ny) };
 }
 
 function ecoMaskClone(mask) {
@@ -103,14 +110,15 @@ function ecoStampShape(mask, s, R) {
   }
 }
 
-// obstacles: [{ shape, layers: [层 id] | null（所有层）, net }]
+// obstacles: [{ shape, layers: [层 id] | null（所有层）, net, clearance? }]
 // 逐个盖到屏蔽图上；只处理在该层上存在的障碍。
+// 障碍自带更大的 clearance 时按它的来 —— 与 ecoVerifyDrc「两个网络各取自己的、取较大者」一致。
 function ecoStampObstacles(mask, obstacles, layer, width, clearance) {
-  var R = width / 2 + clearance - ECO_CLEAR_TOL;
   for (var i = 0; i < obstacles.length; i++) {
     var ob = obstacles[i];
     if (ob.layers && ob.layers.indexOf(layer) < 0) { continue; }
-    ecoStampShape(mask, ob.shape, R);
+    var clr = (typeof ob.clearance === 'number' && ob.clearance > clearance) ? ob.clearance : clearance;
+    ecoStampShape(mask, ob.shape, width / 2 + clr - ECO_CLEAR_TOL);
   }
   return mask;
 }
@@ -346,8 +354,9 @@ function ecoSegLength(seg) {
   return Math.sqrt(dx * dx + dy * dy);
 }
 
-// 精确校验：某一段与给定障碍的间隙是否都 ≥ clearance。返回 true = 干净。
-// candidates: [{ shape, layers, net }]。net 为空字符串表示"不分网络"（全部都比）。
+// 精确校验：某一段与给定障碍的间隙是否都 ≥ 要求的间距。返回 true = 干净。
+// candidates: [{ shape, layers, net, clearance? }]。net 为空字符串表示"不分网络"（全部都比）。
+// 障碍自带更大的 clearance 时按它的来（与屏蔽图、ecoVerifyDrc 一致）。
 function ecoSegClear(seg, width, clearance, layer, net, candidates) {
   var shape = { t: 's', x1: seg.x1, y1: seg.y1, x2: seg.x2, y2: seg.y2, r: width / 2 };
   var bb = ecoBBox(shape);
@@ -355,16 +364,19 @@ function ecoSegClear(seg, width, clearance, layer, net, candidates) {
     var ob = candidates[i];
     if (ob.layers && ob.layers.indexOf(layer) < 0) { continue; }
     if (net && ob.net === net) { continue; }
+    var need = (typeof ob.clearance === 'number' && ob.clearance > clearance) ? ob.clearance : clearance;
     var obb = ecoBBox(ob.shape);
-    if (obb.x0 > bb.x1 + clearance || obb.x1 < bb.x0 - clearance ||
-        obb.y0 > bb.y1 + clearance || obb.y1 < bb.y0 - clearance) { continue; }
-    if (ecoGap(shape, ob.shape) < clearance - ECO_CLEAR_TOL) { return false; }
+    if (obb.x0 > bb.x1 + need || obb.x1 < bb.x0 - need ||
+        obb.y0 > bb.y1 + need || obb.y1 < bb.y0 - need) { continue; }
+    if (ecoGap(shape, ob.shape) < need - ECO_CLEAR_TOL) { return false; }
   }
   return true;
 }
 
 // 把一段线经过的格点屏蔽掉（校验失败后用它把这条路堵死，逼 A* 换道）。
-function ecoBlockAlong(mask, seg) {
+// keep 里的格点（下标 -> true）不屏蔽：终点格一旦被屏蔽，A* 永远进不去，
+// 重试必然以 no-path 收场；起点格同理不能堵。
+function ecoBlockAlong(mask, seg, keep) {
   var len = ecoSegLength(seg);
   var steps = Math.max(1, Math.ceil(len / (mask.g / 2)));
   for (var i = 0; i <= steps; i++) {
@@ -372,19 +384,22 @@ function ecoBlockAlong(mask, seg) {
     var x = Math.round((seg.x1 + (seg.x2 - seg.x1) * t - mask.x0) / mask.g);
     var y = Math.round((seg.y1 + (seg.y2 - seg.y1) * t - mask.y0) / mask.g);
     if (x < 0 || x >= mask.nx || y < 0 || y >= mask.ny) { continue; }
-    mask.data[y * mask.nx + x] = 1;
+    var idx = y * mask.nx + x;
+    if (keep && keep[idx]) { continue; }
+    mask.data[idx] = 1;
   }
 }
 
 /* ---------------- 对外接口 ---------------- */
 
-// 把障碍列表装进空间哈希；条目上带着 layers / net，精确校验时要靠它们。
+// 把障碍列表装进空间哈希；条目上带着 layers / net / clearance，精确校验时要靠它们。
 function ecoHashOf(obstacles, cell) {
   var h = ecoHashNew(cell || 0.5);
   for (var i = 0; i < obstacles.length; i++) {
     var e = h.insert('o' + i, obstacles[i].shape);
     e.layers = obstacles[i].layers;
     e.net = obstacles[i].net;
+    e.clearance = obstacles[i].clearance;
   }
   return h;
 }
@@ -430,6 +445,14 @@ function ecoRouteCore(obstacles, sources, dst, o) {
   }
   var cand = [];
   var retries = 0;
+  // 候选查询框按"最大的障碍间距"外扩；端点格不能被重试屏蔽掉。
+  var maxClr = clearance;
+  for (i = 0; i < obs.length; i++) {
+    if (typeof obs[i].clearance === 'number' && obs[i].clearance > maxClr) { maxClr = obs[i].clearance; }
+  }
+  var keep = {};
+  keep[dstCell] = true;
+  for (i = 0; i < srcCells.length; i++) { keep[srcCells[i]] = true; }
   for (;;) {
     var res = ecoAStar(mask, prox, hintPen, srcCells, dstCell, o);
     if (!res.ok) { return { ok: false, reason: res.reason, segs: [], cells: [], cost: 0, expanded: res.expanded }; }
@@ -447,7 +470,7 @@ function ecoRouteCore(obstacles, sources, dst, o) {
     for (i = 0; i < segs.length && bad < 0; i++) {
       cand.length = 0;
       ecoHashCandidates(staticHash,
-        ecoBBox({ t: 's', x1: segs[i].x1, y1: segs[i].y1, x2: segs[i].x2, y2: segs[i].y2, r: width / 2 + clearance }),
+        ecoBBox({ t: 's', x1: segs[i].x1, y1: segs[i].y1, x2: segs[i].x2, y2: segs[i].y2, r: width / 2 + maxClr }),
         cand);
       for (var k = 0; k < obs.length; k++) { cand.push(obs[k]); }
       if (!ecoSegClear(segs[i], width, clearance, layer, dst.net || '', cand)) { bad = i; }
@@ -456,7 +479,7 @@ function ecoRouteCore(obstacles, sources, dst, o) {
       return { ok: true, segs: segs, cells: res.path, cost: res.cost, expanded: res.expanded, retries: retries };
     }
     if (retries >= ECO_MAX_RETRY) { return { ok: false, reason: 'validate', segs: [], cells: [], cost: 0, bad: bad }; }
-    ecoBlockAlong(mask, segs[bad]);
+    ecoBlockAlong(mask, segs[bad], keep);
     retries++;
   }
 }
@@ -477,6 +500,7 @@ function ecoRouteTree(obstacles, tree, dst, o) {
 
 if (typeof ECO_EXPORT === 'function') {
   ECO_EXPORT('route', {
+    ecoGridDims: ecoGridDims,
     ecoGridNew: ecoGridNew,
     ecoMaskClone: ecoMaskClone,
     ecoStampShape: ecoStampShape,
