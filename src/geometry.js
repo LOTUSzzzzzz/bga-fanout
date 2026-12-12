@@ -224,6 +224,91 @@ function geoMinPadDia(pads, fallbackRadius) {
   return min === null ? null : min * 2;
 }
 
+/* ---------------- 0.4.0：入口层接线用的纯函数 ----------------
+ * entry.js 归 UI 窗口所有，算法侧只提供不碰 eda、不碰 DOM 的纯函数，
+ * 由 UI 窗口在 entry.js 里接线（CONTRIBUTING.md 的文件所有权）。
+ */
+
+// mm 文本：最多 3 位小数、去掉尾随零（0.4 / 0.441 / 10）。给提示文案用。
+function geoMmText(v) {
+  if (typeof v !== 'number' || !isFinite(v)) { return '—'; }
+  var s = v.toFixed(3);
+  return s.replace(/\.?0+$/, '') || '0';
+}
+
+// 孔径上限 = 盘径几何上限 − 2×环宽。环宽由调用方传（entry 侧用 BGA_VIP_RING = 0.05）。
+// 入参不合法返回 null：没有器件 / 没有规则时不该报一个假的上限。
+function geoRuleHoleCeiling(ceilingMm, ringMm) {
+  if (typeof ceilingMm !== 'number' || typeof ringMm !== 'number') { return null; }
+  if (!isFinite(ceilingMm) || !isFinite(ringMm) || ringMm < 0) { return null; }
+  return ceilingMm - 2 * ringMm;
+}
+
+// 规则孔径下限是否高于本板孔径上限。ruleMinHoleMm 不是有限数（没读到规则）时恒为 false。
+function geoRuleHoleConflict(ceilingMm, ringMm, ruleMinHoleMm) {
+  var holeCeiling = geoRuleHoleCeiling(ceilingMm, ringMm);
+  if (holeCeiling === null || typeof ruleMinHoleMm !== 'number' || !isFinite(ruleMinHoleMm)) {
+    return false;
+  }
+  return ruleMinHoleMm > holeCeiling;
+}
+
+// 板厂下限软提示 + 推荐无解提示（任何模式都查）。只产出与"当前参数"有关的句子；
+// center 模式原有的三条（收敛说明 / 孔环溢出 / POFV 工艺）仍由 entry 自己拼在前面。
+function geoFabNotes(params, recommend) {
+  var p = params || {};
+  var notes = [];
+  if (typeof p.viaDrill === 'number' && p.viaDrill > 0 && p.viaDrill < 0.2) {
+    notes.push('孔径 ' + geoMmText(p.viaDrill) + ' mm 属非常规工艺，费用较高（嘉立创建议 ≥0.2 mm）');
+  }
+  if (typeof p.clearance === 'number' && p.clearance > 0 && p.clearance < 0.10) {
+    notes.push('间距 ' + geoMmText(p.clearance) + ' mm 已是 BGA 处下限');
+  }
+  if (recommend && !recommend.ok) {
+    notes.push('这档 pitch 狗骨放不下，需要盘中孔（本轮不支持）');
+  }
+  return notes;
+}
+
+// 把推荐参数写进 params。只动几何相关的五项：skip* 与 allowSkipConflict 是用户的选择。
+// 推荐无解时什么都不做，返回 false。
+function geoApplyRecommend(params, recommend) {
+  if (!params || !recommend || !recommend.ok || !recommend.params) { return false; }
+  var r = recommend.params;
+  params.direction = r.direction;
+  params.viaDiameter = r.viaDiameter;
+  params.viaDrill = r.viaDrill;
+  params.trackWidth = r.trackWidth;
+  params.clearance = r.clearance;
+  return true;
+}
+
+// 合并弹窗推来的几何参数，返回"是否有几何参数真的变了"。
+// 弹窗每次 change 都把八个字段全推过来（不做差量），所以判据是"新值与当前值不同"，
+// 不是"调用里带了这个键"；skip* / allowSkipConflict 不在这里处理。
+// 数值项有效 = parseFloat 后有限且大于 0；方向有效 = 属于 GEO_DIRS 或 'center'。
+function geoMergeParams(params, incoming) {
+  if (!params || !incoming) { return false; }
+  var touched = false;
+  ['viaDrill', 'viaDiameter', 'trackWidth', 'clearance'].forEach(function (k) {
+    var v = parseFloat(incoming[k]);
+    if (isFinite(v) && v > 0 && v !== params[k]) { params[k] = v; touched = true; }
+  });
+  var d = incoming.direction;
+  var dirOk = d === 'center' || (d && Object.prototype.hasOwnProperty.call(GEO_DIRS, d));
+  if (dirOk && d !== params.direction) { params.direction = d; touched = true; }
+  return touched;
+}
+
+// 第一条计划级冲突的 detail（没有则 null）。计划级冲突影响所有球，不能逐球跳过。
+function geoFirstPlanGap(conflicts) {
+  var list = conflicts || [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] && list[i].kind === 'plan-gap') { return list[i].detail || '计划级'; }
+  }
+  return null;
+}
+
 function geoPlan(pads, opts) {
   opts = opts || {};
   // 'center' 不是对角狗骨：孔心与焊盘同心、不画短线，必须在方向表之外单独判。
@@ -383,6 +468,13 @@ if (typeof module !== 'undefined' && module.exports) {
     geoDogBoneFit: geoDogBoneFit,
     geoRecommend: geoRecommend,
     geoMinPadDia: geoMinPadDia,
+    geoMmText: geoMmText,
+    geoRuleHoleCeiling: geoRuleHoleCeiling,
+    geoRuleHoleConflict: geoRuleHoleConflict,
+    geoFabNotes: geoFabNotes,
+    geoApplyRecommend: geoApplyRecommend,
+    geoMergeParams: geoMergeParams,
+    geoFirstPlanGap: geoFirstPlanGap,
     geoPlan: geoPlan
   };
 }

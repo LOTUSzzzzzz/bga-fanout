@@ -497,4 +497,91 @@ test('geoMinPadDia：空数组返回 null；全无半径走 fallback；混合取
   assert.ok(Math.abs(g.geoMinPadDia([{ x: 0, y: 0, r: 0.125 }, { x: 0.5, y: 0, r: 0.1 }], 0.195) - 0.2) < 1e-9);
 });
 
+console.log('\n0.4.0 接线纯函数');
+
+test('geoRuleHoleCeiling：孔径上限 = 盘径上限 − 2×环宽；非法入参 null', () => {
+  assert.ok(Math.abs(g.geoRuleHoleCeiling(0.44137, 0.05) - 0.34137) < 1e-9);
+  assert.ok(Math.abs(g.geoRuleHoleCeiling(0.2571, 0.05) - 0.1571) < 1e-9);
+  assert.strictEqual(g.geoRuleHoleCeiling(null, 0.05), null);
+  assert.strictEqual(g.geoRuleHoleCeiling(0.44, undefined), null);
+  assert.strictEqual(g.geoRuleHoleCeiling(0.44, -0.05), null);
+  assert.strictEqual(g.geoRuleHoleCeiling('0.44', 0.05), null);
+});
+
+test('geoRuleHoleConflict：孔径下限高于上限才报；没读到规则恒为 false', () => {
+  assert.strictEqual(g.geoRuleHoleConflict(0.2571, 0.05, 0.3), true);
+  assert.strictEqual(g.geoRuleHoleConflict(0.2571, 0.05, 0.15), false);
+  assert.strictEqual(g.geoRuleHoleConflict(null, 0.05, 0.3), false);
+  assert.strictEqual(g.geoRuleHoleConflict(0.2571, 0.05, undefined), false);
+  assert.strictEqual(g.geoRuleHoleConflict(0.2571, 0.05, '0.3'), false);
+});
+
+test('geoFabNotes：孔径 < 0.2 与间距 < 0.10 各一句；推荐无解单独一句', () => {
+  assert.deepStrictEqual(g.geoFabNotes({ viaDrill: 0.2, clearance: 0.15 }, null), []);
+  assert.deepStrictEqual(g.geoFabNotes({ viaDrill: 0.15, clearance: 0.10 }, null),
+    ['孔径 0.15 mm 属非常规工艺，费用较高（嘉立创建议 ≥0.2 mm）']);
+  assert.deepStrictEqual(g.geoFabNotes({ viaDrill: 0.2, clearance: 0.09 }, null),
+    ['间距 0.09 mm 已是 BGA 处下限']);
+  assert.deepStrictEqual(g.geoFabNotes({ viaDrill: 0.2, clearance: 0.15 }, { ok: false }),
+    ['这档 pitch 狗骨放不下，需要盘中孔（本轮不支持）']);
+  // 参数缺失 / 非数值不产生提示（不能把 undefined 当成 0 报"低于下限"）
+  assert.deepStrictEqual(g.geoFabNotes({}, null), []);
+  assert.deepStrictEqual(g.geoFabNotes({ viaDrill: NaN, clearance: '0.05' }, null), []);
+});
+
+test('geoMmText：最多 3 位小数、去掉尾随零', () => {
+  assert.strictEqual(g.geoMmText(0.4), '0.4');
+  assert.strictEqual(g.geoMmText(0.441), '0.441');
+  assert.strictEqual(g.geoMmText(10), '10');
+  assert.strictEqual(g.geoMmText(0.15), '0.15');
+  assert.strictEqual(g.geoMmText(NaN), '—');
+});
+
+test('geoApplyRecommend：只写几何五项；无解时不动', () => {
+  const p = { direction: 'ne', viaDiameter: 0.4, viaDrill: 0.2, trackWidth: 0.15, clearance: 0.15,
+              skipPower: true, skipNC: true, allowSkipConflict: false };
+  assert.strictEqual(g.geoApplyRecommend(p, g.geoRecommend(0.5, 0.25)), true);
+  assert.strictEqual(p.viaDiameter, 0.25);
+  assert.strictEqual(p.viaDrill, 0.15);
+  assert.strictEqual(p.clearance, 0.10);
+  assert.strictEqual(p.trackWidth, 0.15);
+  assert.strictEqual(p.skipPower, true);
+  assert.strictEqual(p.allowSkipConflict, false);
+  const q = { direction: 'ne', viaDiameter: 0.4, viaDrill: 0.2, trackWidth: 0.15, clearance: 0.15 };
+  assert.strictEqual(g.geoApplyRecommend(q, g.geoRecommend(0.4, 0.2)), false);
+  assert.strictEqual(q.viaDiameter, 0.4);
+  assert.strictEqual(g.geoApplyRecommend(q, null), false);
+});
+
+test('geoMergeParams：只有几何参数真的变了才返回 true', () => {
+  const p = { direction: 'ne', viaDiameter: 0.25, viaDrill: 0.15, trackWidth: 0.15, clearance: 0.10 };
+  // 弹窗每次 change 都推全部字段：值没变 -> false
+  assert.strictEqual(g.geoMergeParams(p, { viaDrill: 0.15, viaDiameter: 0.25, trackWidth: 0.15,
+    clearance: 0.10, direction: 'ne', skipPower: false, skipNC: true, allowSkipConflict: true }), false);
+  assert.strictEqual(p.skipPower, undefined, 'skip* 不该由 geoMergeParams 改');
+  // 数值变了 -> true
+  assert.strictEqual(g.geoMergeParams(p, { viaDiameter: 0.3 }), true);
+  assert.strictEqual(p.viaDiameter, 0.3);
+  // 方向变了 -> true；'center' 单独放行
+  assert.strictEqual(g.geoMergeParams(p, { direction: 'center' }), true);
+  assert.strictEqual(p.direction, 'center');
+  assert.strictEqual(g.geoMergeParams(p, { direction: 'center' }), false);
+  // 非法值（NaN / 0 / 负数 / 空串）被忽略
+  assert.strictEqual(g.geoMergeParams(p, { viaDrill: NaN, viaDiameter: 0, trackWidth: -1, clearance: '' }), false);
+  // 原型链上的名字不能当方向（'constructor' 不是 GEO_DIRS 的自有键）
+  assert.strictEqual(g.geoMergeParams(p, { direction: 'constructor' }), false);
+  assert.strictEqual(g.geoMergeParams(p, null), false);
+});
+
+test('geoFirstPlanGap：返回第一条计划级冲突的 detail；没有则 null', () => {
+  assert.strictEqual(g.geoFirstPlanGap([]), null);
+  assert.strictEqual(g.geoFirstPlanGap(null), null);
+  assert.strictEqual(g.geoFirstPlanGap([{ kind: 'via-pad', number: 'A1', detail: 'x' }]), null);
+  assert.strictEqual(g.geoFirstPlanGap([
+    { kind: 'via-pad', number: 'A1', detail: 'x' },
+    { kind: 'plan-gap', number: '*', detail: '相邻孔盘' },
+    { kind: 'plan-gap', number: '*', detail: '孔盘到线' }
+  ]), '相邻孔盘');
+});
+
 console.log('\n' + passed + ' passed');
