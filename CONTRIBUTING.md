@@ -1,68 +1,80 @@
 # 多窗口协作约定
 
-本仓库同时被**两个开发窗口**使用，共用同一个工作目录和同一个 git 仓库。为避免互相破坏，约定如下。**任何窗口在动手前先读本文件。**
+本仓库由**两个开发窗口**并行开发：一个负责 UI，一个负责算法。为了不互相踩，采用 **三分支 + 三 worktree** 的工作方式。**任何窗口在动手前先读本文件。**
 
-## 1. 分支策略
+## 1. 三个分支、三个目录
 
-**两边都待在 `main`，不切分支。**
+| 分支 | 目录 | 谁用 | 规则 |
+|---|---|---|---|
+| `main` | `E:\deepseek harness\bga-fanout` | 无人（冻结） | **只接受合并**，不在这里开发 |
+| `ui` | `E:\deepseek harness\bga-fanout-ui` | UI 窗口 | 界面、入口层、打包 |
+| `algorithm` | `E:\deepseek harness\bga-fanout-algo` | 算法窗口 | 几何、规则、纯函数 |
 
-原因：工作目录是共用的，`git checkout` 会把当前目录里的所有文件换掉——你在自己窗口里切分支，另一个窗口正在编辑的文件会凭空变回旧版本。这不是理论风险，已经发生过一次：一个窗口的主题改动被另一个窗口的分支切换带到错误的分支上。
-
-功能分支只在**需要长期隔离的算法实验**时使用，且使用 `git worktree` 开独立目录，不共用工作区。
-
-## 2. 提交纪律
-
-**禁止 `git add -A` / `git add .`。** 只 add 自己这一轮改过的文件：
+目录由 `git worktree` 创建，共享同一份 `.git`：
 
 ```bash
-git add iframe/fanout.html src/entry.js
-git commit -m "..."
+# 查看
+git -C "E:\deepseek harness\bga-fanout" worktree list
 ```
 
-原因：`git add -A` 会把另一个窗口正在写的半成品一起提交，而且提交信息只描述了你自己的工作，事后无法分辨。
+**不要 `git checkout` 到别的分支。** 每个目录只待在自己的分支上——切分支会让该目录的文件整体换掉，如果有未提交改动就会丢。
 
-提交前先 `git status` 看一眼，确认里面没有别人的文件。
+## 2. 合并流程
+
+```
+ui / algorithm 各自开发 → 用户真机测试 → 合并进 main
+```
+
+合并由 UI 窗口执行，命令在 main 目录里跑：
+
+```bash
+cd "E:\deepseek harness\bga-fanout"
+git merge --no-ff ui
+git merge --no-ff algorithm
+```
+
+`main` 始终保持"用户测过的版本"，谁都没测过的代码不进 main。
 
 ## 3. 文件所有权
 
-| 路径 | 负责方 | 说明 |
-|---|---|---|
-| `iframe/fanout.html` | **UI 窗口** | 弹窗界面、画布、网络清单、规则表 |
-| `src/entry.js` | **UI 窗口** | 沙箱入口：拾取、读板、参数、写入、撤销 |
-| `README.md`、`docs/screenshot.png` | **UI 窗口** | |
-| `extension.json` | **UI 窗口** | 版本号统一由 UI 窗口维护 |
-| `pack.ps1` | **共同，只读** | 纯 ASCII + CRLF，不要改 |
-| `src/geometry.js` | **算法窗口** | 阵列识别、网络分类、孔位与冲突判定 |
-| `test/geometry.test.js` 及新增算法测试 | **算法窗口** | |
-| `docs/superpowers/specs/`、`plans/` | **共同，只追加** | 新文档用新文件名，不改别人的 |
-
-**跨所有权改动**：需要改别人的文件时，先在提交信息里写明原因，并保持改动最小。算法窗口要接新能力时，**优先新建文件**（如 `src/fanout04.js`），由 UI 窗口在 `entry.js` 里接线，避免两边同时改同一个大文件。
-
-## 4. 生成物（不入 git，但会互相覆盖）
-
-| 路径 | 谁会写 |
+| 路径 | 负责方 |
 |---|---|
-| `js/index.js` | 任何人跑 `pack.ps1` |
-| `dist/*.eext` | 同上 |
+| `iframe/fanout.html`、`src/entry.js`、`README.md`、`docs/screenshot.png`、`pack.ps1` | **UI 窗口** |
+| `src/geometry.js`、`test/geometry.test.js`、几何相关新增文件 | **算法窗口** |
+| `test/entry.test.js`、`test/units.test.js`、`test/rule.test.js` | 各写各的，改动处加注释说明 |
+| `extension.json`、`src/entry.js` 的 `BGA.version` | **UI 窗口**（版本号单一写入者） |
 
-这两个是构建产物，被 `.gitignore` 排除，**互相覆盖不算事故**——重新打包即可。但要注意：如果你打包时另一个窗口正在改源码，打出来的包会混入对方的半成品。**验证前先 `git status` 确认工作区干净**，或明确知道自己要验什么。
+**跨所有权改动**（例如算法窗口需要改 `entry.js` 接线）：先在提交信息里写明原因，保持改动最小；能通过"新增文件 + 由 UI 窗口接线"解决的，优先那样做。
 
-## 5. 版本号
+## 4. 版本号
 
-`extension.json` 的 `version` 和 `src/entry.js` 里 `BGA.version` **必须同步**（诊断信息会报出来，用户反馈问题时靠它区分）。
+- 版本号只有**一个真实来源**：`extension.json` 的 `version`；`src/entry.js` 里的 `BGA.version` 必须与它相同（诊断信息靠它区分版本）。
+- **由 UI 窗口统一改**：算法窗口合并前不要自己改版本号，避免两个窗口各写各的。
+- 打包前**读文件确认**当前版本，不要凭记忆递增：
+  ```powershell
+  Select-String -Path extension.json -Pattern '"version"'
+  ```
 
-版本号由 **UI 窗口**在合并功能时统一升，算法窗口提 PR/合并时不改版本号，避免两边撞。
+## 5. 提交纪律
 
-## 6. 冲突高发点
+- **禁止 `git add -A` / `git add .`**，只 add 自己这一轮改过的文件。
+- 提交前 `git status` 确认没有别人的文件。
+- 提交信息用中文，说明改动范围；跨文件改动注明影响。
 
-- `src/entry.js`：两边都想加"调用新几何"的代码 → 按第 3 条，算法侧先落文件，UI 侧接线。
-- `test/*.test.js` 的收尾统计：各自文件互不影响。
-- `docs/` 下的计划/规格：只追加，不改同名文件。
+## 6. 生成物
+
+`js/index.js`、`dist/*.eext` 是构建产物，已被 `.gitignore` 排除，各目录**各自生成**：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\pack.ps1
+```
+
+注意 `pack.ps1` 必须保持**纯 ASCII + CRLF**（PowerShell 5.1 读无 BOM 的非 ASCII 脚本会按 GBK 解码，中文注释会把下一行吞掉，导致打包静默失败）。
 
 ## 7. 沟通
 
-改动跨到别人的地盘时，在提交信息里点明影响，例如：
+改动跨到对方地盘时，在提交信息里点明影响：
 
 ```
-feat(geo): 0.4mm 盘中孔几何（影响 entry.js 的 direction 取值，待 UI 窗口接线）
+feat(geo): 新增 geoDogBoneFit（供 entry.js 调用，待 UI 窗口接线）
 ```
