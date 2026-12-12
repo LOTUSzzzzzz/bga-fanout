@@ -107,6 +107,11 @@
      两件事可以同时成立，谁也不能盖掉谁。 */
   #planWarn { margin-top: 8px; font-size: 12px; line-height: 1.35; color: #9a6700; display: none; }
   #planWarn.on { display: block; }
+  /* ECO 局部重布线（实验）：按钮一行 + 一段纯文字结论。 */
+  #ecoBox { margin-top: 12px; border-top: 1px solid #d0d7de; padding-top: 10px; }
+  #ecoBox .row button { flex: 1; padding: 4px 6px; font-size: 12px; }
+  #ecoInfo { margin-top: 6px; font-size: 12px; line-height: 1.45; color: #57606a; white-space: pre-line; }
+  #ecoInfo.bad { color: #cf222e; }
 </style>
 </head>
 <body>
@@ -215,6 +220,15 @@
       <div class="row"><input id="pSkipNC" type="checkbox" checked><span>跳过无网络球</span></div>
       <div class="row"><input id="pAllowSkip" type="checkbox"><span>允许跳过冲突球</span></div>
       <div class="row"><button id="recBtn" type="button" disabled>采用推荐参数</button></div>
+      <div id="ecoBox">
+        <label>ECO 局部重布线（实验）</label>
+        <div class="row">
+          <button id="ecoPrev" type="button" disabled>预览</button>
+          <button id="ecoApply" type="button" disabled>应用</button>
+          <button id="ecoUndo" type="button" disabled>撤销</button>
+        </div>
+        <div id="ecoInfo"></div>
+      </div>
       <div id="planWarn"></div>
       <div id="netBox">
         <label>网络选择</label>
@@ -288,6 +302,7 @@
    'ruleTbl', 'rdDiMin', 'rdDiDef', 'rdDiMax', 'rdHoMin', 'rdHoDef', 'rdHoMax',
    'ruleCeil', 'ruleBtn', 'ruleUndo', 'ruleWarn', 'ruleErr', 'ruleHint', 'planWarn',
    'ruleBox', 'recBtn', 'stats',
+   'ecoBox', 'ecoPrev', 'ecoApply', 'ecoUndo', 'ecoInfo',
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
@@ -896,6 +911,9 @@
     call('recommend');
     render();
   });
+  el.ecoPrev.addEventListener('click', function () { call('ecoPreview'); render(); });
+  el.ecoApply.addEventListener('click', function () { call('ecoApply'); render(); });
+  el.ecoUndo.addEventListener('click', function () { call('ecoUndo'); render(); });
   el.hlBtn.addEventListener('click', function () {
     call('highlight');
     render();
@@ -935,6 +953,15 @@
       if (p.y < minY) { minY = p.y; }
       if (p.y > maxY) { maxY = p.y; }
     });
+    // 有 ECO 结果时把窗口也纳入取景：窗口比器件大，否则画不下。
+    var eco = (st.eco && st.eco.result) ? st.eco : null;
+    if (eco && eco.result.window) {
+      var wn = eco.result.window;
+      if (wn.x0 < minX) { minX = wn.x0; }
+      if (wn.x1 > maxX) { maxX = wn.x1; }
+      if (wn.y0 < minY) { minY = wn.y0; }
+      if (wn.y1 > maxY) { maxY = wn.y1; }
+    }
     var margin = 26;
     var spanX = Math.max(maxX - minX, 1e-6);
     var spanY = Math.max(maxY - minY, 1e-6);
@@ -980,6 +1007,55 @@
       ctx.stroke();
     });
 
+    /* ---------------- ECO 叠加层 ----------------
+     * 灰 = 板上已有走线（窗口外永不改）；浅绿 = 铺铜；红虚线 = 要拆的；深灰 = 跨窗口线段的保留段；
+     * 绿 = 重布出来的新段；蓝虚框 = 窗口。 */
+    if (eco) {
+      var er = eco.result;
+      var eb = eco.board || {};
+      var i;
+      function segLine(x1, y1, x2, y2, color, width, dash) {
+        ctx.beginPath();
+        ctx.moveTo(tx(x1), ty(y1));
+        ctx.lineTo(tx(x2), ty(y2));
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        if (ctx.setLineDash) { ctx.setLineDash(dash || []); }
+        ctx.stroke();
+        if (ctx.setLineDash) { ctx.setLineDash([]); }
+      }
+      (eb.pours || []).forEach(function (g) {
+        if (g.layer !== 1 || !g.pts || g.pts.length < 3) { return; }
+        ctx.beginPath();
+        ctx.moveTo(tx(g.pts[0][0]), ty(g.pts[0][1]));
+        for (i = 1; i < g.pts.length; i++) { ctx.lineTo(tx(g.pts[i][0]), ty(g.pts[i][1])); }
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(26, 127, 55, 0.08)';
+        ctx.fill();
+      });
+      (eb.segs || []).forEach(function (sg) {
+        if (sg.layer === 1) { segLine(sg.x1, sg.y1, sg.x2, sg.y2, '#d0d7de', 1); }
+      });
+      (er.removed || []).forEach(function (r) {
+        if (r.kind !== 'seg') { return; }
+        (r.keep || []).forEach(function (kp) { segLine(kp.x1, kp.y1, kp.x2, kp.y2, '#57606a', 1.5); });
+        segLine(r.x1, r.y1, r.x2, r.y2, '#cf222e', 1.5, [4, 3]);
+      });
+      (er.added || []).forEach(function (a) {
+        if (a.kind === 'seg' && a.layer === 1) { segLine(a.x1, a.y1, a.x2, a.y2, '#1a7f37', 2); }
+      });
+      if (er.window) {
+        ctx.beginPath();
+        ctx.rect(tx(er.window.x0), ty(er.window.y1),
+          (er.window.x1 - er.window.x0) * s, (er.window.y1 - er.window.y0) * s);
+        ctx.strokeStyle = '#5588ff';
+        ctx.lineWidth = 1;
+        if (ctx.setLineDash) { ctx.setLineDash([6, 4]); }
+        ctx.stroke();
+        if (ctx.setLineDash) { ctx.setLineDash([]); }
+      }
+    }
+
     // 冲突球描红：和下方冲突列表对得上号
     var bad = {};
     (plan.conflicts || []).forEach(function (c) { bad[String(c.number)] = true; });
@@ -993,6 +1069,25 @@
         ctx.stroke();
       });
     }
+  }
+
+  // ECO 结果的文字结论（弹窗左下角）。
+  function ecoText(res, eco) {
+    var lines = [];
+    if (res.ok) {
+      lines.push('通过：让路 ' + res.stats.rippedNets + ' 个网络' + (res.victims.length ? '（' + res.victims.join('、') + '）' : ''));
+      lines.push('拆 ' + res.stats.removedSegs + ' 段线 / ' + res.stats.removedVias + ' 个孔；新建 ' +
+        res.stats.addedVias + ' 个孔 / ' + res.stats.addedSegs + ' 段线');
+    } else {
+      lines.push('未通过：' + (res.reason || '未知') + (res.unroutable ? '（' + res.unroutable.map(function (u) { return u.net; }).join('、') + '）' : ''));
+      lines.push('没有改动可应用。');
+    }
+    lines.push('校验：间距违例 ' + res.drc.length + ' · 连通破坏 ' + res.broken.length +
+      ' · 窗口外改动 ' + res.outside.changed + ' · 越界 ' + res.contain.length);
+    if (res.pourTouch.length) { lines.push('压到铺铜 ' + res.pourTouch.length + ' 处（由 EDA 重铺）'); }
+    var notes = (eco.board && eco.board.notes) || [];
+    if (notes.length) { lines.push('读板备注：' + notes.join('；')); }
+    return lines.join('\n');
   }
 
   /* ---------------- 点击冲突定位（0.4.1） ----------------
@@ -1176,6 +1271,16 @@
     el.undoBtn.title = '撤销本次扇出：' + (canUndo(st) ? '批量删除最近一次「应用」写出的过孔与短线'
       : '还没有可撤销的扇出（先点「应用」）');
     el.hlBtn.disabled = !plan || !plan.items.length;
+
+    /* ECO：预览按钮只要有计划就能点；应用要求校验通过且还没应用过；撤销看 ecoUndo。 */
+    var ecoRes = (st.eco && st.eco.result) ? st.eco.result : null;
+    var hasEcoApi = !!(st.actions && typeof st.actions.ecoPreview === 'function');
+    el.ecoPrev.disabled = !(plan && plan.items.length && hasEcoApi);
+    el.ecoApply.disabled = !(ecoRes && ecoRes.ok && !st.ecoUndo &&
+      st.actions && typeof st.actions.ecoApply === 'function');
+    el.ecoUndo.disabled = !(st.ecoUndo && st.actions && typeof st.actions.ecoUndo === 'function');
+    el.ecoInfo.className = (ecoRes && !ecoRes.ok) ? 'bad' : '';
+    el.ecoInfo.textContent = ecoRes ? ecoText(ecoRes, st.eco) : '读板上图元，看新扇出会压到哪些已有走线；只在窗口内让路。';
 
     renderConflicts(st, plan);
     renderNets(st);

@@ -132,7 +132,9 @@ function newEda(cfg) {
     ruleWrites: [],
     // Task 11 顶栏折叠：modifyIFrame 收到的 (id, opts) 原样记账；order 记调用先后，
     // 用来证明"先把窗口改回 660，再 show"。
-    frameMods: [], order: []
+    frameMods: [], order: [],
+    // ECO：modify 线段收到的 (id, prop)、读板时每一类图元被读了几次。
+    lineMods: [], boardReads: []
   };
   const listeners = {};
   // 0.4.2：按 ID 选中的"板子状态"。cfg.selectByIdNoop = 返回 true 但什么也没选中（假成功）；
@@ -226,11 +228,86 @@ function newEda(cfg) {
     eda.pcb_SelectControl.getAllSelectedPrimitives_PrimitiveId = undefined;
   }
 
+  // ===== ECO：读板上图元（全部是 mil，形状照官方 getState_* 文档） =====
+  // cfg.boardLines / boardVias / boardPours / boardPolylines / boardComponents 提供数据；
+  // cfg.noPourApi / cfg.noPolylineApi / cfg.viasReject 模拟接口缺失或读取失败。
+  function fakeLine(o) {
+    return {
+      getState_PrimitiveId: function () { return o.id; },
+      getState_Net: function () { return o.net; },
+      getState_Layer: function () { return o.layer; },
+      getState_StartX: function () { return o.x1; },
+      getState_StartY: function () { return o.y1; },
+      getState_EndX: function () { return o.x2; },
+      getState_EndY: function () { return o.y2; },
+      getState_LineWidth: function () { return o.w; }
+    };
+  }
+  function fakeVia(o) {
+    return {
+      getState_PrimitiveId: function () { return o.id; },
+      getState_Net: function () { return o.net; },
+      getState_X: function () { return o.x; },
+      getState_Y: function () { return o.y; },
+      getState_Diameter: function () { return o.diameter; },
+      getState_HoleDiameter: function () { return o.hole; }
+    };
+  }
+  function fakePoly(pts) {
+    return { discretize: function () { return pts.map(function (p) { return { x: p[0], y: p[1] }; }); } };
+  }
+  eda.pcb_PrimitiveComponent.getAll = function () {
+    calls.boardReads.push('components');
+    return Promise.resolve((cfg.boardComponents || []).map(function (c) {
+      return {
+        getState_PrimitiveId: function () { return c.id; },
+        getState_X: function () { return c.x; },
+        getState_Y: function () { return c.y; }
+      };
+    }));
+  };
+  if (!cfg.noPourApi) {
+    eda.pcb_PrimitivePour = {
+      getAll: function () {
+        calls.boardReads.push('pours');
+        return Promise.resolve((cfg.boardPours || []).map(function (g) {
+          return {
+            getState_PrimitiveId: function () { return g.id; },
+            getState_Net: function () { return g.net; },
+            getState_Layer: function () { return g.layer; },
+            getState_ComplexPolygon: function () { return fakePoly(g.pts); }
+          };
+        }));
+      }
+    };
+  }
+  if (!cfg.noPolylineApi) {
+    eda.pcb_PrimitivePolyline = {
+      getAll: function () {
+        calls.boardReads.push('polylines');
+        return Promise.resolve((cfg.boardPolylines || []).map(function (pl) {
+          return {
+            getState_PrimitiveId: function () { return pl.id; },
+            getState_Net: function () { return pl.net; },
+            getState_Layer: function () { return pl.layer; },
+            getState_LineWidth: function () { return pl.w; },
+            getState_Polygon: function () { return fakePoly(pl.pts); }
+          };
+        }));
+      }
+    };
+  }
+
   // ===== Task 7：图元写入接口 =====
   // 形状照官方文档：create 返回 promise（也可能同步抛）。假桩一律异步 resolve，
   // 这样"同时在飞"的条数才有意义（同步 resolve 会让并发度永远等于批大小）。
   // cfg.viaFailNets / cfg.lineFailNets：命中这些网络的 create 直接 reject，模拟单条失败。
   eda.pcb_PrimitiveVia = {
+    getAll: function () {
+      calls.boardReads.push('vias');
+      if (cfg.viasReject) { return Promise.reject(new Error('vias read failed')); }
+      return Promise.resolve((cfg.boardVias || []).map(fakeVia));
+    },
     create: function (net, x, y, drill, dia) {
       calls.vias.push({ net: net, x: x, y: y, drill: drill, dia: dia });
       viaPeak.now++;
@@ -252,6 +329,14 @@ function newEda(cfg) {
     }
   };
   eda.pcb_PrimitiveLine = {
+    getAll: function () {
+      calls.boardReads.push('lines');
+      return Promise.resolve((cfg.boardLines || []).map(fakeLine));
+    },
+    modify: function (id, prop) {
+      calls.lineMods.push({ id: id, prop: prop });
+      return Promise.resolve({ getState_PrimitiveId: function () { return id; } });
+    },
     create: function (net, layer, x1, y1, x2, y2, width) {
       calls.lines.push({ net: net, layer: layer, x1: x1, y1: y1, x2: x2, y2: y2, width: width });
       if (cfg.lineFailNets && cfg.lineFailNets.indexOf(net) >= 0) {
@@ -2828,6 +2913,144 @@ async function main() {
     ['sDev', 'sPitch', 'sSrc', 'sSig', 'sPwr', 'sVia', 'sCon'].forEach(function (id) {
       assert.ok(html.indexOf('id="' + id + '"') > statsAt, id + ' 不在 #stats 里');
     });
+  });
+
+  // ============ ECO 局部重布线（实验分支）============
+
+  await test('bgaReadBoardModel：线 / 过孔 / 覆铜 / 折线 / 器件焊盘都转成 mm，折线标 locked，远处的器件不读', async function () {
+    const { ctx, fake } = load({
+      frame: 'show',
+      byId: {
+        comp_1: { designator: 'U1', xMil: 1000, yMil: 2000, rotation: 0, pins: makeGridPins(3) },
+        near: { pins: [{ padNumber: '1', x: 1100, y: 2100, diameter: 10, net: 'N4', layerId: 1 }] }
+      },
+      boardLines: [{ id: 'l1', net: 'N1', layer: 1, x1: 100, y1: 200, x2: 300, y2: 200, w: 4 }],
+      boardVias: [{ id: 'v1', net: 'N2', x: 150, y: 250, diameter: 16, hole: 8 }],
+      boardPours: [{ id: 'g1', net: 'GND', layer: 2, pts: [[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]] }],
+      boardPolylines: [{ id: 'pl1', net: 'N3', layer: 1, w: 6, pts: [[0, 0], [40, 0], [40, 40]] }],
+      boardComponents: [{ id: 'near', x: 1100, y: 2100 }, { id: 'far', x: 5000, y: 5000 }]
+    });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const board = await ctx.bgaReadBoardModel();
+    assert.deepStrictEqual(fake.calls.boardReads.slice().sort(), ['components', 'lines', 'polylines', 'pours', 'vias']);
+    assert.strictEqual(board.segs.length, 3, '1 条线 + 折线的 2 段');
+    const line = board.segs.filter(function (s) { return s.id === 'l1'; })[0];
+    assert.ok(Math.abs(line.x1 - 100 * MIL2MM) < 1e-9 && Math.abs(line.w - 4 * MIL2MM) < 1e-9);
+    assert.strictEqual(line.layer, 1);
+    assert.strictEqual(line.net, 'N1');
+    const locked = board.segs.filter(function (s) { return s.locked; });
+    assert.strictEqual(locked.length, 2);
+    assert.strictEqual(locked[0].id, 'pl1_0');
+    assert.strictEqual(board.vias.length, 1);
+    assert.ok(Math.abs(board.vias[0].r - 8 * MIL2MM) < 1e-9);
+    assert.ok(Math.abs(board.vias[0].drill - 8 * MIL2MM) < 1e-9);
+    assert.strictEqual(board.pours.length, 1);
+    assert.strictEqual(board.pours[0].pts.length, 4, '首尾重复点被去掉');
+    const compPads = board.pads.filter(function (p) { return p.comp === 'near'; });
+    assert.strictEqual(compPads.length, 1);
+    assert.ok(Math.abs(compPads[0].r - 5 * MIL2MM) < 1e-9);
+    assert.strictEqual(board.pads.filter(function (p) { return p.comp === 'far'; }).length, 0);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(board.notes)), []);
+  });
+
+  await test('bgaReadBoardModel：某类接口缺失或读取失败只记备注，其余照读', async function () {
+    const { ctx } = load({ frame: 'show', pins: makeGridPins(3), noPourApi: true, noPolylineApi: true, viasReject: true });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const board = await ctx.bgaReadBoardModel();
+    assert.strictEqual(board.notes.length, 3, board.notes.join(' | '));
+    assert.ok(board.notes.some(function (n) { return n.indexOf('过孔') >= 0; }));
+    assert.strictEqual(board.vias.length, 0);
+  });
+
+  // 3x3 的 0.8mm BGA（原点 1000,2000 mil）+ 一条紧贴最右孔列的纵向总线（x = 27.65mm）。
+  // 总线与孔列间隙不足 0.15mm，引擎应让它在窗口内往右让开。
+  async function loadEcoBoard(extra) {
+    const cfg = Object.assign({
+      frame: 'show',
+      byId: { comp_1: { designator: 'U1', xMil: 1000, yMil: 2000, rotation: 0, pins: makeGridPins(3) } },
+      boardLines: [{ id: 'bus1', net: 'BUS', layer: 1, x1: 1088.58, y1: 1771.65, x2: 1088.58, y2: 2322.83, w: 3.937 }]
+    }, extra || {});
+    const { ctx, fake } = load(cfg);
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    st.array = ctx.geoDetectArray(st.pads, { minPads: 9 });
+    ctx.bgaComputePlan();
+    return { ctx: ctx, fake: fake, st: st };
+  }
+
+  await test('ECO 预览：压在孔列旁的总线被让路，窗口外零改动', async function () {
+    const { ctx, st } = await loadEcoBoard();
+    const eco = await ctx.bgaEcoPreview();
+    const res = eco.result;
+    assert.strictEqual(res.ok, true, 'reason=' + res.reason + ' ' + JSON.stringify(res.unroutable || []));
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(res.victims)), ['BUS']);
+    assert.strictEqual(res.removed.length, 1);
+    assert.strictEqual(res.removed[0].keep.length, 2, '两端都在窗口外：保留两段');
+    assert.strictEqual(res.outside.changed, 0);
+    assert.strictEqual(res.drc.length, 0);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(res.broken)), []);
+    assert.strictEqual(st.ecoUndo, null, '预览不写板子');
+    assert.strictEqual(st.eco.board.segs.length, 1);
+  });
+
+  await test('ECO 应用：跨窗口线段改短 + 补建第二段保留段，扇出孔与重布线段写入，撤销账目齐全', async function () {
+    const { ctx, fake, st } = await loadEcoBoard();
+    await ctx.bgaEcoPreview();
+    assert.strictEqual(st.eco.result.ok, true);
+    await ctx.bgaEcoApply();
+    assert.strictEqual(fake.calls.lineMods.length, 1);
+    assert.strictEqual(fake.calls.lineMods[0].id, 'bus1');
+    assert.strictEqual(fake.calls.vias.length, 9, '9 个扇出孔');
+    assert.ok(fake.calls.lines.length >= 10, '9 段扇出短线 + 至少 1 段重布线：' + fake.calls.lines.length);
+    const log = st.ecoUndo;
+    assert.strictEqual(log.delLines.length, 0);
+    assert.strictEqual(log.delVias.length, 0);
+    assert.strictEqual(log.cuts.length, 1);
+    assert.ok(log.cuts[0].extraId, '第二段保留段是新建的');
+    assert.strictEqual(log.newVias.length, 9);
+    // 写板子的线 = 重布 / 扇出的新线 + 每条跨窗口线段补建的第二段保留段
+    assert.strictEqual(log.newLines.length + log.cuts.length, fake.calls.lines.length);
+    assert.strictEqual(log.failed, 0);
+  });
+
+  await test('ECO 撤销：删掉新建的、把跨窗口线段改回原始端点', async function () {
+    const { ctx, fake, st } = await loadEcoBoard();
+    await ctx.bgaEcoPreview();
+    await ctx.bgaEcoApply();
+    const log = st.ecoUndo;
+    const linesBefore = fake.calls.lines.length;
+    await ctx.bgaEcoUndo();
+    assert.ok(fake.calls.lineDeletes.length >= log.newLines.length, '新建的线都要删');
+    assert.ok(fake.calls.viaDeletes.length >= log.newVias.length, '新建的孔都要删');
+    const last = fake.calls.lineMods[fake.calls.lineMods.length - 1];
+    assert.strictEqual(last.id, 'bus1');
+    assert.ok(Math.abs(last.prop.startY - 1771.65) < 1e-6 && Math.abs(last.prop.endY - 2322.83) < 1e-6, JSON.stringify(last.prop));
+    assert.strictEqual(fake.calls.lines.length, linesBefore, '撤销不该再新建线');
+    assert.strictEqual(st.ecoUndo, null);
+    assert.strictEqual(st.eco, null);
+  });
+
+  await test('ECO 应用：校验没过（锁定的折线挡路）时一个图元都不写', async function () {
+    const { ctx, fake, st } = await loadEcoBoard({
+      boardPolylines: [{ id: 'pl1', net: 'PL', layer: 1, w: 4, pts: [[1088.58, 1900], [1088.58, 2200]] }]
+    });
+    await ctx.bgaEcoPreview();
+    assert.strictEqual(st.eco.result.ok, false);
+    assert.strictEqual(st.eco.result.reason, 'locked');
+    await ctx.bgaEcoApply();
+    assert.strictEqual(fake.calls.vias.length, 0);
+    assert.strictEqual(fake.calls.lines.length, 0);
+    assert.strictEqual(fake.calls.lineMods.length, 0);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.type, 'error');
+  });
+
+  await test('ECO 预览：没有器件或没有计划时只提示', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    const res = await ctx.bgaEcoPreview();
+    assert.strictEqual(res, null);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('请先选择器件') >= 0, last.msg);
   });
 
   console.log('\n' + passed + ' passed');
