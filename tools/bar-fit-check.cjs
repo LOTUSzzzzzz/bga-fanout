@@ -60,7 +60,7 @@ function measure(page, width) {
     var bar = document.querySelector('#bar');
     var br = bar.getBoundingClientRect();
     var cs = window.getComputedStyle(bar);
-    var btns = ['#hlBtn', '#pickBtn', '#applyBtn', '#undoBtn'];
+    var btns = ['#hlBtn', '#pickBtn', '#applyBtn', '#undoBtn', '#collapseBtn'];
     return {
       viewport: { w: window.innerWidth, h: window.innerHeight },
       bar: {
@@ -80,6 +80,13 @@ function measure(page, width) {
         return out;
       })(),
       barRight: br.right, padRight: parseFloat(cs.paddingRight),
+      /* 0.3.7：收起按钮必须是 #bar 的最后一个子元素（排在「撤销」后面、贴右边缘），
+         这样它永远不会把撤销按钮挤出可视区。 */
+      lastChild: (function () {
+        var kids = bar.children;
+        var last = kids[kids.length - 1];
+        return last ? { id: last.id || '', tag: last.tagName } : { id: '', tag: '' };
+      })(),
       title: (function () {
         var t = document.querySelector('#barTitle');
         var r = t.getBoundingClientRect();
@@ -154,6 +161,16 @@ function check(label, ok, detail) {
       clipped.length ? clipped.map(function (c) { return (c.id || c.tag) + '.right=' + Math.round(c.right) + ' > ' + Math.round(edge); }).join(', ')
         : 'max right ' + Math.round(Math.max.apply(null, m.children.map(function (c) { return c.right; }))) + ' <= ' + Math.round(edge));
 
+    /* 0.3.7 新增的收起按钮：必须真的在顶栏里、贴右边缘、且是最后一个子元素。
+       条数没变就说明它没被 overflow:hidden 裁掉，也没把「撤销」挤走。 */
+    var coll = m.buttons.filter(function (b) { return b.sel === '#collapseBtn'; })[0];
+    var okCollEdge = check('#collapseBtn 贴右边缘 @' + width, !!coll && Math.abs(coll.right - edge) <= 1.5,
+      coll ? 'right=' + Math.round(coll.right) + ' edge=' + Math.round(edge) : '没找到 #collapseBtn');
+    var okCollLast = check('#collapseBtn 是 #bar 最后一个子元素 @' + width, m.lastChild.id === 'collapseBtn',
+      'last child = ' + (m.lastChild.id || m.lastChild.tag));
+    var okCollText = check('#collapseBtn 展开态文案是「收起 ▴」@' + width, !!coll && coll.text.indexOf('收起') === 0,
+      coll ? 'text="' + coll.text + '"' : '');
+
     /* 真正证明"一行放得下"：所有固定项宽度 + 11 个 gap + 左右 padding <= 容器宽度。
        分隔用的 <span style="flex:1"> 是弹性空隙，按 0 算（它被压到 0 就是刚好放满）。 */
     var gap = parseFloat(m.bar.gap) || 0;
@@ -164,7 +181,8 @@ function check(label, ok, detail) {
       'content ' + Math.round(contentWidth) + ' vs client ' + m.bar.clientWidth +
       ' (slack ' + Math.round(m.bar.clientWidth - contentWidth) + ', spacer ' + Math.round(spacer.length ? spacer[0].width : 0) + ')');
 
-    allOk = allOk && okHeight && okScroll && okBottom && okWrap && okClip && okFit;
+    allOk = allOk && okHeight && okScroll && okBottom && okWrap && okClip && okFit &&
+      okCollEdge && okCollLast && okCollText;
 
     /* 可选：BAR_FIT_SHOT=1 时存一张截图，方便肉眼确认顶栏没有压住画布。 */
     if (process.env.BAR_FIT_SHOT === '1') {

@@ -8,7 +8,7 @@
 var BGA = {
   // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
   // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
-  version: '0.3.6',
+  version: '0.3.7',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
@@ -403,12 +403,14 @@ function bgaOpenOnce(d) {
   var rec = { at: bgaNow(), r: null, err: null, timeout: false };
   d.open.push(rec);
   return bgaCall(bgaAsPromise(function () {
-    // 原生最小化（0.2.5）：overflow 菜单里给一个"最小化"入口，风格用 collapsed ——
-    // 收起后只剩标题栏，和我们自己的 collapseBtn（见 fanout.html）是同一套视觉预期。
+    /* 0.3.7：关掉原生最小化。客户端的 collapsed 风格最小化会把整个对话框收成它自己的
+     * 标题栏，我们的蓝顶栏（以及常驻的「撤销」）跟着一起消失 —— 用户刚应用完几百个孔，
+     * 想撤销还得先把窗口拉回来。现在收起只有一条路径：顶栏最右端的 #collapseBtn
+     * （iframe/fanout.html），它只藏内容、保留顶栏。
+     * 显式传 false 而不是删掉这个键：有的客户端缺省会自己画一个最小化按钮。 */
     return eda.sys_IFrame.openIFrame(BGA.html, BGA.width, BGA.height, BGA.iframeId, {
       title: 'BGA 自动扇出',
-      minimizeButton: true,
-      minimizeStyle: 'collapsed'
+      minimizeButton: false
     });
   }), BGA.frameTimeout).then(function (o) {
     rec.ms = bgaNow() - rec.at;

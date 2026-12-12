@@ -1852,22 +1852,25 @@ async function main() {
       '写失败后应显示平台里的旧值 0.5mm，实际 ' + st.viaRule.minDiaMm);
   });
 
-  // ============ Task 11（0.2.5）：顶栏折叠 + 原生 minimize（collapsed 风格）============
+  // ============ Task 11（0.2.5）：顶栏折叠；0.3.7 起去掉原生 minimize ============
   // 折叠要动的是"窗口高度"，而 iframe 改不了自己的窗口：只能回调沙箱的 actions.resize，
   // 由沙箱走 eda.sys_IFrame.modifyIFrame(id, { height })。这里锁四件事：
-  // 1) 原生最小化开关真的传给了 openIFrame；2) resize 入口装上了并指向 bgaResizeFrame；
+  // 1) 原生最小化关掉且不再传 minimizeStyle（0.3.7：它会把蓝顶栏和「撤销」一起收走）；
+  // 2) resize 入口装上了并指向 bgaResizeFrame；
   // 3) 改高度真的传了期望值（含取整与 [40,1200] 夹取）；4) 旧客户端/平台拒绝都不抛。
 
-  await test('openIFrame props：原生最小化 minimizeButton=true / minimizeStyle=collapsed', async function () {
+  await test('openIFrame props：minimizeButton=false 且不再传 minimizeStyle（收起只走自己的按钮）', async function () {
     const { ctx, fake } = load({ frame: 'open' });
     ctx.openFanoutDialog();
     await settle();
     const open = fake.calls.iframe.filter(function (c) { return c[0] === 'open'; })[0];
     assert.ok(open, 'openIFrame 未被调用');
     const props = open[5] || {};
-    assert.strictEqual(props.minimizeButton, true, 'props.minimizeButton 不是 true');
-    assert.strictEqual(props.minimizeStyle, 'collapsed', 'props.minimizeStyle=' + props.minimizeStyle);
-    // 原生的标题栏最小化按钮不能把标题弄丢（真机上标题是唯一的窗口标识）
+    // 客户端的 minimizeStyle:'collapsed' 会把整个对话框收成它自己的标题栏，
+    // 蓝顶栏与常驻的「撤销」一起消失 —— 必须显式关掉，且不能留 minimizeStyle。
+    assert.strictEqual(props.minimizeButton, false, 'props.minimizeButton 不是 false');
+    assert.ok(!('minimizeStyle' in props), 'props 里还留着 minimizeStyle=' + props.minimizeStyle);
+    // 原生的标题栏按钮可以关，但标题不能丢（真机上标题是唯一的窗口标识）
     assert.strictEqual(props.title, 'BGA 自动扇出', 'props.title 被弄丢了');
   });
 

@@ -12,7 +12,7 @@
      0.3.6：820px（弹窗真实宽度）下内容放不进一行，原来 flex-wrap: wrap 会把「撤销」挤到
      第二行、溢出定高顶栏压住画布。改成强制单行 + overflow: hidden：标题可省略号截断，
      统计项与按钮 flex: none 不压缩，靠缩短按钮文案和缩小字号把总宽压进 760px。 */
-  #bar { display: flex; gap: 6px; align-items: center; align-content: center; height: 52px; padding: 0 10px; background: #5588ff; color: #ffffff; font-size: 13px; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
+  #bar { display: flex; gap: 6px; align-items: center; align-content: center; height: 52px; flex: none; padding: 0 10px; background: #5588ff; color: #ffffff; font-size: 13px; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
   #barTitle { color: #ffffff; font-size: 13px; font-weight: 600; flex: none; margin-right: 6px; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
   #bar .barDiv { flex: none; width: 1px; height: 18px; background: rgba(255, 255, 255, .35); }
   #bar .stat { color: rgba(255, 255, 255, .82); font-size: 12px; flex: none; }
@@ -20,6 +20,13 @@
   #bar button { background: rgba(255, 255, 255, .18); color: #ffffff; border: 1px solid rgba(255, 255, 255, .45); font-size: 12px; padding: 3px 9px; flex: none; }
   #bar button:hover { background: rgba(255, 255, 255, .30); }
   #bar button:disabled { opacity: .45; }
+  /* 0.3.7：收起按钮钉在顶栏最右端（margin-left:auto），绝不跟「撤销」抢空间。
+     尺寸沿用 #bar button 的 12px / 3px 9px，只补一条自动外边距。 */
+  #collapseBtn { margin-left: auto; }
+  /* 收起 = 只藏内容，顶栏（含常驻的「撤销」）永远在。!important 盖掉各区块自己的
+     inline display，让"收起/展开"完全由 body class 决定 —— render() 不参与，
+     所以 250ms 轮询永远不可能把藏起来的区块放回来。 */
+  body.collapsed #main, body.collapsed #conflicts, body.collapsed #err { display: none !important; }
   #main { flex: 1; display: flex; min-height: 0; }
   #side { width: 268px; padding: 10px 12px; border-right: 1px solid #d0d7de; overflow-y: auto; font-size: 13px; background: #ffffff; }
   #side label { display: block; margin: 8px 0 3px; color: #57606a; font-size: 12px; }
@@ -102,6 +109,7 @@
     <button id="pickBtn">选择器件</button>
     <button id="applyBtn" disabled>应用</button>
     <button id="undoBtn" disabled title="撤销本次扇出">撤销</button>
+    <button id="collapseBtn" title="收起，只保留顶栏">收起 ▴</button>
   </div>
   <div id="main">
     <div id="side">
@@ -244,7 +252,7 @@
 
   var el = {};
   ['sDev', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'undoBtn', 'hlBtn', 'pUnit',
-   'barTitle',
+   'barTitle', 'collapseBtn',
    'pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip',
    'rstDrill', 'rstVia', 'rstWidth', 'rstClear',
    'ruleTbl', 'rdDiMin', 'rdDiDef', 'rdDiMax', 'rdHoMin', 'rdHoDef', 'rdHoMax',
@@ -252,6 +260,76 @@
    'ruleBox',
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
+
+  /* ---------------- 收起 / 展开（0.3.7） ----------------
+   * 收起只折叠"内容"（#main / #conflicts），顶栏 52px 常驻 —— 撤销按钮必须在任何
+   * 状态下都能点，用户刚写完几百个孔就得能立刻反悔，不该被迫先把窗口拉回来。
+   * 真值只有一份：body 上的 collapsed class；render() 只读它，绝不自己显示/隐藏区块。
+   * 窗口高度 iframe 自己改不了，只能回调沙箱的 actions.resize（见 src/entry.js）。
+   */
+  var OPEN_HEIGHT = 660;    // 必须等于 src/entry.js 里 openIFrame 用的 BGA.height
+  var COLLAPSE_HEIGHT = 52; // 顶栏高度：收起后窗口只剩这一条
+  /* 窗口实测高度 >= 这个值就认定"外面已经展开"。沙箱重开（openFanoutDialog）会把
+     窗口改回 OPEN_HEIGHT，但不会通知 iframe，只能靠这个阈值自愈。 */
+  var OPEN_MIN_H = 200;
+  /* 看见过"真的变矮"才算进入收起态：点完按钮到平台真的把窗口改矮之间有一拍延迟，
+     没有这个防抖，自愈会在那一拍把刚收起的窗口又弹回展开（两边打架）。 */
+  var sawCollapsedH = false;
+
+  function collapsedNow() {
+    return !!(document.body && document.body.classList &&
+      document.body.classList.contains('collapsed'));
+  }
+
+  function invalidateSize() {
+    // 高度/布局变了：缓存尺寸全部作废，否则 revision 没变的轮询会直接跳过重画。
+    lastW = -1;
+    lastH = -1;
+  }
+
+  function applyCollapsed(on) {
+    var b = document.body;
+    if (!b || !b.classList) { return; }
+    if (on) { b.classList.add('collapsed'); } else { b.classList.remove('collapsed'); }
+    // 文案跟着状态走：收起态显示"展开 ▾"，用户一眼知道怎么还原。
+    el.collapseBtn.textContent = on ? '展开 ▾' : '收起 ▴';
+    el.collapseBtn.title = on ? '展开，显示参数与画布' : '收起，只保留顶栏';
+  }
+
+  function collapseDialog() {
+    if (collapsedNow()) { return; }
+    applyCollapsed(true);
+    sawCollapsedH = false;   // 还没量到矮窗口，下一拍起才允许自愈
+    invalidateSize();
+    call('resize', { height: COLLAPSE_HEIGHT });
+    render();
+  }
+
+  function expandDialog() {
+    if (collapsedNow()) { applyCollapsed(false); }
+    sawCollapsedH = false;
+    invalidateSize();
+    call('resize', { height: OPEN_HEIGHT });
+    render();
+  }
+
+  el.collapseBtn.addEventListener('click', function () {
+    if (collapsedNow()) { expandDialog(); } else { collapseDialog(); }
+  });
+
+  /* 每个 tick 按实测窗口高度自愈：收起态下窗口又长回 >= OPEN_MIN_H，说明外面把它
+     展开了（重开弹窗 / 用户手动拉大）——那就把内容放回来，别留一个"只有顶栏"的窗。
+     只在真的见过矮窗口之后才动手，避免与"刚点收起、窗口还没变矮"的那一拍打架。 */
+  function syncCollapsedWithHeight() {
+    if (!collapsedNow()) { sawCollapsedH = false; return; }
+    if (window.innerHeight < OPEN_MIN_H) { sawCollapsedH = true; return; }
+    if (!sawCollapsedH) { return; }
+    // 调用方就是 render()：这里只改状态与高度，画由它接着画（不递归）。
+    applyCollapsed(false);
+    sawCollapsedH = false;
+    invalidateSize();
+    call('resize', { height: OPEN_HEIGHT });
+  }
 
   function space() {
     try {
@@ -897,6 +975,7 @@
 
   function render() {
     // 折叠状态先按实际窗口高度自愈（沙箱重开时会把窗口改回全尺寸），再走常规重绘。
+    syncCollapsedWithHeight();
     var st = state(); // 心跳就在这里
     if (!st) {
       el.empty.style.display = 'flex';
