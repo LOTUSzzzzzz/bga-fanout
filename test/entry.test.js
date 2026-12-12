@@ -118,6 +118,8 @@ function newEda(cfg) {
   cfg = cfg || {};
   const calls = {
     toasts: [], iframe: [], added: [], removed: [], clearSelected: 0, highlighted: [],
+    // 0.4.2 定位：doSelectPrimitives 收到的 id 数组、读已选列表的次数、取消全部网络高亮的次数。
+    selected: [], selectedRead: 0, unhighlighted: 0,
     // 沙箱里的 setTimeout 被替换成"记账 + 立即执行"：测试既不真睡，又能证明走了延时分枝。
     timers: [],
     // 诊断/超时兜底对应物：sys_Log.add 的落点，以及被排队的 frameTimeout 定时器。
@@ -133,6 +135,9 @@ function newEda(cfg) {
     frameMods: [], order: []
   };
   const listeners = {};
+  // 0.4.2：按 ID 选中的"板子状态"。cfg.selectByIdNoop = 返回 true 但什么也没选中（假成功）；
+  // cfg.selectByIdRejects = 接口拒绝；cfg.selectByIdReturnsFalse = 返回 false。
+  let selectedIds = [];
   const frame = cfg.frame || 'show';
   // 写入并发度：记录 via.create "同时在飞"的峰值，用来证明按批并行（<= 10）而不是全串行。
   const viaPeak = { now: 0, max: 0 };
@@ -162,10 +167,25 @@ function newEda(cfg) {
       }
     },
     pcb_SelectControl: {
-      clearSelected: function () { calls.clearSelected++; },
+      clearSelected: function () { calls.clearSelected++; selectedIds = []; },
       getAllSelectedPrimitives: function () {
         if (cfg.selectThrows) { throw new Error('select read failed'); }
         return Promise.resolve(cfg.prims || []);
+      },
+      doSelectPrimitives: function (ids) {
+        // 重新装一遍：沙箱里的数组来自另一个 realm，原样记账会让 deepStrictEqual 因原型不同而失败。
+        const src = Array.isArray(ids) ? ids : [ids];
+        const list = [];
+        for (let i = 0; i < src.length; i++) { list.push(src[i]); }
+        calls.selected.push(list);
+        if (cfg.selectByIdRejects) { return Promise.reject(new Error('select by id failed')); }
+        if (cfg.selectByIdReturnsFalse) { return Promise.resolve(false); }
+        if (!cfg.selectByIdNoop) { selectedIds = list.slice(); }
+        return Promise.resolve(true);
+      },
+      getAllSelectedPrimitives_PrimitiveId: function () {
+        calls.selectedRead++;
+        return Promise.resolve(selectedIds.slice());
       }
     },
     pcb_PrimitiveComponent: {
@@ -200,6 +220,11 @@ function newEda(cfg) {
       }
     }
   };
+  // cfg.noSelectByIdApi：老客户端没有按 ID 选中 / 读已选 ID 的接口。
+  if (cfg.noSelectByIdApi) {
+    eda.pcb_SelectControl.doSelectPrimitives = undefined;
+    eda.pcb_SelectControl.getAllSelectedPrimitives_PrimitiveId = undefined;
+  }
 
   // ===== Task 7：图元写入接口 =====
   // 形状照官方文档：create 返回 promise（也可能同步抛）。假桩一律异步 resolve，
@@ -246,7 +271,8 @@ function newEda(cfg) {
       highlightNet: function (net) {
         calls.highlighted.push(net);
         if (cfg.highlightThrows) { throw new Error('highlight failed'); }
-      }
+      },
+      unhighlightAllNets: function () { calls.unhighlighted++; }
     };
   }
 
@@ -382,13 +408,16 @@ function makeFinePins(n, cfg) {
   const pins = [];
   for (let r = 0; r < n; r++) {
     for (let c = 0; c < n; c++) {
-      pins.push({
+      const pin = {
         padNumber: 'P' + (r * n + c),
         x: x0 + c * pitchMil,
         y: y0 + r * pitchMil,
         diameter: padMil,
         net: netOf(r, c)
-      });
+      };
+      // cfg.noPrimitiveId：造"读不到图元 ID"的样本（定位只能退回网络高亮）。
+      if (!cfg.noPrimitiveId) { pin.primitiveId = 'pad_' + r + '_' + c; }
+      pins.push(pin);
     }
   }
   return pins;
@@ -2544,15 +2573,20 @@ async function main() {
     return rec;
   }
 
-  await test('locate：有网络的球 -> 高亮该网络 + 视图缩放到以它为中心 ±20 pitch', async function () {
+  await test('locate：有网络的球 -> 只选中该焊盘（不高亮网络）+ 视图缩放到以它为中心 ±20 pitch', async function () {
     const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
     await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
     const st = fake.eda.__bgaFanout;
     const rec = attachViewApis(fake);
     const pad = st.pads[7];
+    assert.strictEqual(pad.primitiveId, 'pad_0_7');
     assert.strictEqual(ctx.bgaInstallActions().locate, ctx.bgaLocateConflict, 'actions.locate 没装上');
     assert.strictEqual(ctx.bgaLocateConflict({ number: pad.number }), true);
-    assert.deepStrictEqual(fake.calls.highlighted, [pad.net]);
+    await settle();
+    assert.strictEqual(fake.calls.clearSelected, 1, '定位前要先清掉旧的选中');
+    assert.deepStrictEqual(fake.calls.selected, [[pad.primitiveId]]);
+    assert.strictEqual(fake.calls.highlighted.length, 0, '选中成功时不该高亮网络');
+    assert.strictEqual(fake.calls.unhighlighted, 0);
     assert.strictEqual(rec.zoom.length, 1);
     const half = st.array.pitch * 20;
     const mil = function (v) { return v / MIL2MM; };
@@ -2576,7 +2610,7 @@ async function main() {
     assert.strictEqual(rec.nav.length, 1);
   });
 
-  await test('locate：无网络的球 -> 不高亮，仍移动视图，toast 不带网络名', async function () {
+  await test('locate：无网络的球 -> 只选中焊盘、不高亮，仍移动视图，toast 不带网络名', async function () {
     const { ctx, fake } = load({
       frame: 'show',
       pins: makeFinePins(14, {
@@ -2589,6 +2623,8 @@ async function main() {
     const pad = st.pads[0];
     assert.strictEqual(pad.net, '');
     assert.strictEqual(ctx.bgaLocateConflict({ number: pad.number }), true);
+    await settle();
+    assert.deepStrictEqual(fake.calls.selected, [[pad.primitiveId]]);
     assert.strictEqual(fake.calls.highlighted.length, 0);
     assert.strictEqual(rec.zoom.length, 1);
     const last = fake.calls.toasts[fake.calls.toasts.length - 1];
@@ -2626,6 +2662,58 @@ async function main() {
     assert.strictEqual(rec.zoom.length, 0);
     const last = fake.calls.toasts[fake.calls.toasts.length - 1];
     assert.ok(last.msg.indexOf('请先选择器件') >= 0, last.msg);
+  });
+
+  await test('locate：选中失败（已选列表里没有它）-> 退回"只高亮它所在的网络"', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14), selectByIdNoop: true });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    attachViewApis(fake);
+    const pad = st.pads[7];
+    assert.strictEqual(ctx.bgaLocateConflict({ number: pad.number }), true);
+    await settle();
+    assert.deepStrictEqual(fake.calls.selected, [[pad.primitiveId]]);
+    assert.strictEqual(fake.calls.unhighlighted, 1);
+    assert.deepStrictEqual(fake.calls.highlighted, [pad.net]);
+  });
+
+  await test('locate：doSelectPrimitives 拒绝 -> 退回网络高亮，不抛', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14), selectByIdRejects: true });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    attachViewApis(fake);
+    const pad = st.pads[7];
+    assert.strictEqual(ctx.bgaLocateConflict({ number: pad.number }), true);
+    await settle();
+    assert.strictEqual(fake.calls.unhighlighted, 1);
+    assert.deepStrictEqual(fake.calls.highlighted, [pad.net]);
+  });
+
+  await test('locate：焊盘读不到图元 ID -> 不调选中接口，直接退回网络高亮', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14, { noPrimitiveId: true }) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    attachViewApis(fake);
+    const pad = st.pads[7];
+    assert.strictEqual(pad.primitiveId, '');
+    assert.strictEqual(ctx.bgaLocateConflict({ number: pad.number }), true);
+    await settle();
+    assert.strictEqual(fake.calls.selected.length, 0);
+    assert.strictEqual(fake.calls.unhighlighted, 1);
+    assert.deepStrictEqual(fake.calls.highlighted, [pad.net]);
+  });
+
+  await test('locate：老客户端没有按 ID 选中的接口 -> 退回网络高亮', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14), noSelectByIdApi: true });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    attachViewApis(fake);
+    const pad = st.pads[7];
+    assert.strictEqual(ctx.bgaLocateConflict({ number: pad.number }), true);
+    await settle();
+    assert.strictEqual(fake.calls.selected.length, 0);
+    assert.strictEqual(fake.calls.unhighlighted, 1);
+    assert.deepStrictEqual(fake.calls.highlighted, [pad.net]);
   });
 
   await test('弹窗侧（0.4.1）：统计行 #stats 在顶栏之后，顶栏里不再有统计项', function () {

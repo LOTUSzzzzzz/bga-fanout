@@ -687,8 +687,16 @@ function bgaLoadComponent(comp) {
         }
         var num = (pin.padNumber !== undefined) ? pin.padNumber
                 : (pin.number !== undefined ? pin.number : (pin.pinNumber !== undefined ? pin.pinNumber : ''));
+        // 图元 ID：点击冲突定位时要按 ID 选中这颗焊盘。接口形状各版本不一，逐级回退；取不到就留空。
+        var pid = '';
+        try {
+          if (typeof pin.getState_PrimitiveId === 'function') { pid = pin.getState_PrimitiveId(); }
+          else if (pin.primitiveId) { pid = pin.primitiveId; }
+          else if (pin.id) { pid = pin.id; }
+        } catch (e) { pid = ''; }
         return {
           number: String(num),
+          primitiveId: (pid === undefined || pid === null) ? '' : String(pid),
           x: mm(pin.x),
           y: mm(pin.y),
           net: (pin.net !== undefined && pin.net !== null) ? String(pin.net)
@@ -1050,7 +1058,8 @@ function bgaHighlightNets() {
 }
 
 /* ---------------- 0.4.1：点击冲突定位到画布 ----------------
- * 高亮这颗球所在的网络，并把视图缩放到以它为中心的窗口。
+ * 只选中这颗球的焊盘图元，并把视图缩放到以它为中心的窗口。
+ * 选中失败（接口缺失 / 抛 / 已选列表里没有它）时退回"只高亮它所在的网络"。
  * 返回 true = 定位成功（弹窗据此收起）；false = 只提示，不动视图。
  * 永不抛：平台接口缺失或同步抛都只吞掉。 */
 function bgaLocateConflict(arg) {
@@ -1073,8 +1082,25 @@ function bgaLocateConflict(arg) {
     return false;
   }
   var net = (typeof pad.net === 'string') ? pad.net : '';
-  if (net && eda.pcb_Net && typeof eda.pcb_Net.highlightNet === 'function') {
-    try { eda.pcb_Net.highlightNet(net); } catch (e) { /* 高亮失败不影响定位 */ }
+  var sel = eda.pcb_SelectControl || {};
+  // 先清掉上一次的选中：画布上只留这一颗。
+  try { if (typeof sel.clearSelected === 'function') { sel.clearSelected(); } } catch (e) { /* 忽略 */ }
+  var pid = (typeof pad.primitiveId === 'string') ? pad.primitiveId : '';
+  if (pid && typeof sel.doSelectPrimitives === 'function' &&
+      typeof sel.getAllSelectedPrimitives_PrimitiveId === 'function') {
+    // 选中后读一次已选列表确认：接口返回 true 不等于真的选中了。
+    bgaAsPromise(function () { return sel.doSelectPrimitives([pid]); })
+      .then(function () {
+        return bgaAsPromise(function () { return sel.getAllSelectedPrimitives_PrimitiveId(); })
+          .then(function (ids) {
+            return !!(ids && typeof ids.indexOf === 'function' && ids.indexOf(pid) >= 0);
+          }, function () { return false; });
+      }, function () { return false; })
+      .then(function (selected) {
+        if (!selected) { bgaFallbackHighlight(net); }
+      });
+  } else {
+    bgaFallbackHighlight(net);
   }
   var pitch = (st.array && st.array.ok && typeof st.array.pitch === 'number') ? st.array.pitch : 0.8;
   var half = pitch * 20;
@@ -1090,6 +1116,17 @@ function bgaLocateConflict(arg) {
   } catch (e2) { /* 视图移动失败不影响高亮 */ }
   bgaToast(net ? '已定位到球 ' + number + '（网络 ' + net + '）' : '已定位到球 ' + number, 'info');
   return true;
+}
+
+// 定位的退路：清掉所有网络高亮后只高亮这一条网络。net 为空什么都不做。
+function bgaFallbackHighlight(net) {
+  if (!net) { return; }
+  try {
+    if (eda.pcb_Net && typeof eda.pcb_Net.unhighlightAllNets === 'function') { eda.pcb_Net.unhighlightAllNets(); }
+  } catch (e) { /* 忽略 */ }
+  try {
+    if (eda.pcb_Net && typeof eda.pcb_Net.highlightNet === 'function') { eda.pcb_Net.highlightNet(net); }
+  } catch (e2) { /* 忽略 */ }
 }
 
 /* ---------------- Task 10 / 13：设计规则（过孔） ----------------
