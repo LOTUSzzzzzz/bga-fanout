@@ -73,6 +73,9 @@ function bgaState() {
       eco: null,
       ecoUndo: null,
       ecoBusy: false,
+      // 差分对默认不拆（规格 §2.2）。用户可以在 ECO 面板取消勾选：取消后差分对按单端重布
+      //（连通性不变，但耦合与阻抗会变），结果里照常校验间距与连通。
+      ecoProtectDiff: true,
       params: JSON.parse(JSON.stringify(BGA_DEFAULTS)),
       // 网络清单：netClasses 是分类结果（signal|power|ground|none），
       // allowedNets 是弹窗里勾选框的真实来源（net -> boolean）。
@@ -2416,7 +2419,9 @@ function bgaEcoFanout(st) {
 
 // 差分对默认不拆（规格 §2.2）：按网络名识别 —— 末尾带 P / N 或 + / -，且配对的另一半也在板上。
 // 识别只是启发式：宁可多保护一条普通网络，也不把差分对拆开按单端重布。
-function bgaEcoProtectedNets(board) {
+// protect = false 时不保护（用户取消勾选）。
+function bgaEcoProtectedNets(board, protect) {
+  if (protect === false) { return {}; }
   var seen = {};
   var add = function (n) { if (n) { seen[n] = true; } };
   var i;
@@ -2494,7 +2499,7 @@ function bgaEcoPreview() {
           grid: 0.05,
           topLayer: BGA_TOP_LAYER,
           rules: { clearance: st.params.clearance, trackWidth: st.params.trackWidth },
-          perNet: bgaEcoProtectedNets(board)
+          perNet: bgaEcoProtectedNets(board, st.ecoProtectDiff !== false)
         });
       }
       st.eco = {
@@ -2833,6 +2838,17 @@ function bgaEcoUndo() {
   });
 }
 
+// 「ECO 选项」：差分对是否受保护。改了选项旧的预览结果就不对应了，置空重算。
+function bgaEcoOption(o) {
+  var st = bgaState();
+  if (o && typeof o.protectDiff === 'boolean') {
+    st.ecoProtectDiff = o.protectDiff;
+    st.eco = null;
+  }
+  bgaBump();
+  return st.ecoProtectDiff !== false;
+}
+
 function bgaInstallActions() {
   var st = bgaState();
   st.actions = {
@@ -2850,6 +2866,7 @@ function bgaInstallActions() {
     ecoPreview: bgaEcoPreview,
     ecoApply: bgaEcoApply,
     ecoUndo: bgaEcoUndo,
+    ecoOption: bgaEcoOption,
     resize: bgaResizeFrame
   };
   return st.actions;

@@ -3437,6 +3437,23 @@ async function main() {
     assert.deepStrictEqual(plain(st.eco.result.removed), []);
   });
 
+  await test('ECO 选项：取消「差分对不拆」后差分对按单端重布（不再 protected-net），改选项使旧预览失效', async function () {
+    const { ctx, st } = await loadEcoBoard({
+      boardLines: [
+        { id: 'bus1', net: 'CLK_P', layer: 1, x1: 1088.58, y1: 1771.65, x2: 1088.58, y2: 2322.83, w: 3.937 },
+        { id: 'mate', net: 'CLK_N', layer: 1, x1: 1500, y1: 1771.65, x2: 1500, y2: 2322.83, w: 3.937 }
+      ]
+    });
+    await ctx.bgaEcoPreview();
+    assert.strictEqual(st.eco.result.reason, 'protected-net');
+    assert.strictEqual(ctx.bgaEcoOption({ protectDiff: false }), false);
+    assert.strictEqual(st.eco, null, '改选项后旧的预览结果失效');
+    await ctx.bgaEcoPreview();
+    assert.notStrictEqual(st.eco.result.reason, 'protected-net');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(st.eco.result.victims)), ['CLK_P']);
+    assert.strictEqual(ctx.bgaEcoOption({ protectDiff: true }), true);
+  });
+
   await test('ECO 预览：锁定的折线挡路 / 牺牲者网络里有锁定走线 -> locked', async function () {
     const poly = await loadEcoBoard({
       boardPolylines: [{ id: 'pl1', net: 'PL', layer: 1, w: 4, pts: [[1088.58, 1900], [1088.58, 2200]] }]

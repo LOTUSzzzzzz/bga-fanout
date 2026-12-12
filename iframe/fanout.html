@@ -227,6 +227,7 @@
           <button id="ecoApply" type="button" disabled>应用</button>
           <button id="ecoUndo" type="button" disabled>撤销</button>
         </div>
+        <div class="row"><input id="ecoDiff" type="checkbox" checked><span>差分对不拆（按网络名识别）</span></div>
         <div id="ecoInfo"></div>
       </div>
       <div id="planWarn"></div>
@@ -302,7 +303,7 @@
    'ruleTbl', 'rdDiMin', 'rdDiDef', 'rdDiMax', 'rdHoMin', 'rdHoDef', 'rdHoMax',
    'ruleCeil', 'ruleBtn', 'ruleUndo', 'ruleWarn', 'ruleErr', 'ruleHint', 'planWarn',
    'ruleBox', 'recBtn', 'stats',
-   'ecoBox', 'ecoPrev', 'ecoApply', 'ecoUndo', 'ecoInfo',
+   'ecoBox', 'ecoPrev', 'ecoApply', 'ecoUndo', 'ecoInfo', 'ecoDiff',
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
@@ -914,6 +915,7 @@
   el.ecoPrev.addEventListener('click', function () { call('ecoPreview'); render(); });
   el.ecoApply.addEventListener('click', function () { call('ecoApply'); render(); });
   el.ecoUndo.addEventListener('click', function () { call('ecoUndo'); render(); });
+  el.ecoDiff.addEventListener('change', function () { call('ecoOption', { protectDiff: el.ecoDiff.checked }); render(); });
   el.hlBtn.addEventListener('click', function () {
     call('highlight');
     render();
@@ -1322,6 +1324,9 @@
     el.ecoInfo.className = (ecoRes && !ecoRes.ok) ? 'bad' : '';
     el.ecoInfo.textContent = ecoRes ? ecoText(ecoRes, st.eco, !!st.ecoUndo)
       : '读板上图元，看新扇出会压到哪些已有走线；只在窗口内让路。';
+    el.ecoDiff.checked = st.ecoProtectDiff !== false;
+    el.ecoDiff.disabled = ecoBusy || !(st.actions && typeof st.actions.ecoOption === 'function');
+    el.ecoDiff.title = '取消后差分对会按单端重布：连通性不变，但耦合与阻抗会变';
 
     renderConflicts(st, plan);
     renderNets(st);
