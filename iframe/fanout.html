@@ -15,8 +15,10 @@
   #bar { display: flex; gap: 6px; align-items: center; align-content: center; height: 52px; flex: none; padding: 0 10px; background: #5588ff; color: #ffffff; font-size: 13px; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
   #barTitle { color: #ffffff; font-size: 13px; font-weight: 600; flex: none; margin-right: 6px; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
   #bar .barDiv { flex: none; width: 1px; height: 18px; background: rgba(255, 255, 255, .35); }
-  #bar .stat { color: rgba(255, 255, 255, .82); font-size: 12px; flex: none; }
-  #bar .stat b { color: #ffffff; font-weight: 600; }
+  /* 0.4.1：统计项从顶栏挪到下面这一行。顶栏只留标题与按钮，820px 下不再截断。 */
+  #stats { display: flex; gap: 12px; align-items: center; height: 30px; flex: none; padding: 0 10px; background: #f6f8fa; border-bottom: 1px solid #d0d7de; color: #57606a; font-size: 12px; white-space: nowrap; overflow: hidden; }
+  #stats .stat { flex: none; }
+  #stats .stat b { color: #1f2328; font-weight: 600; font-variant-numeric: tabular-nums; }
   #bar button { background: rgba(255, 255, 255, .18); color: #ffffff; border: 1px solid rgba(255, 255, 255, .45); font-size: 12px; padding: 3px 9px; flex: none; }
   #bar button:hover { background: rgba(255, 255, 255, .30); }
   #bar button:disabled { opacity: .45; }
@@ -26,7 +28,7 @@
   /* 收起 = 只藏内容，顶栏（含常驻的「撤销」）永远在。!important 盖掉各区块自己的
      inline display，让"收起/展开"完全由 body class 决定 —— render() 不参与，
      所以 250ms 轮询永远不可能把藏起来的区块放回来。 */
-  body.collapsed #main, body.collapsed #conflicts, body.collapsed #err { display: none !important; }
+  body.collapsed #main, body.collapsed #conflicts, body.collapsed #err, body.collapsed #stats { display: none !important; }
   #main { flex: 1; display: flex; min-height: 0; }
   #side { width: 268px; padding: 10px 12px; border-right: 1px solid #d0d7de; overflow-y: auto; font-size: 13px; background: #ffffff; }
   #side label { display: block; margin: 8px 0 3px; color: #57606a; font-size: 12px; }
@@ -37,6 +39,15 @@
   /* 数值输入 + 右侧「恢复默认」小圆钮：输入框让出 26px，剩下的宽度由 flex 摊平。 */
   .fld { display: flex; gap: 6px; align-items: center; }
   .fld input { flex: 1; min-width: 0; }
+  /* 0.3.8：单位搬进输入框内部（右侧绝对定位），输入框右内边距固定留 40px 给 mm / mil。
+     .inpwrap 自己就是那个 flex:1 的定位容器：单位随输入框一起缩放，绝不跟数字一起滚走。
+     40px 是按更长的 mil（11px 字号约 16px 宽）留的，mm 只会更宽裕。 */
+  .inpwrap { position: relative; flex: 1; min-width: 0; display: block; }
+  .inpwrap input { width: 100%; padding-right: 40px; }
+  /* #side input 的 padding 简写带 id 选择器，优先级高于 .inpwrap input，这里补一条压住它。 */
+  #side .inpwrap input { padding-right: 40px; }
+  .inpwrap .inu { position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+                  font-size: 11px; color: #8c959f; pointer-events: none; user-select: none; }
   .rst { flex: none; width: 26px; height: 26px; padding: 0; line-height: 1; font-size: 14px; border-radius: 50%; background: #f6f8fa; color: #1f2328; border: 1px solid #d0d7de; }
   .rst:hover { background: #eef1f4; }
   #canvasWrap { flex: 1; position: relative; background: #ffffff; min-width: 0; border-left: 1px solid #d0d7de; }
@@ -98,7 +109,14 @@
 <body>
   <div id="bar">
     <span id="barTitle">BGA 自动扇出</span>
-    <span class="barDiv" aria-hidden="true"></span>
+    <span style="flex:1"></span>
+    <button id="hlBtn" disabled title="高亮将扇出的网络">高亮网络</button>
+    <button id="pickBtn">选择器件</button>
+    <button id="applyBtn" disabled>应用</button>
+    <button id="undoBtn" disabled title="撤销本次扇出">撤销</button>
+    <button id="collapseBtn" title="收起，只保留顶栏">收起 ▴</button>
+  </div>
+  <div id="stats">
     <span class="stat">器件 <b id="sDev">—</b></span>
     <span class="stat">间距 <b id="sPitch">—</b></span>
     <span class="stat">参数 <b id="sSrc">—</b></span>
@@ -106,12 +124,6 @@
     <span class="stat">电源地 <b id="sPwr">0</b></span>
     <span class="stat">计划孔 <b id="sVia">0</b></span>
     <span class="stat">冲突 <b id="sCon">0</b></span>
-    <span style="flex:1"></span>
-    <button id="hlBtn" disabled title="高亮将扇出的网络">高亮网络</button>
-    <button id="pickBtn">选择器件</button>
-    <button id="applyBtn" disabled>应用</button>
-    <button id="undoBtn" disabled title="撤销本次扇出">撤销</button>
-    <button id="collapseBtn" title="收起，只保留顶栏">收起 ▴</button>
   </div>
   <div id="main">
     <div id="side">
@@ -158,24 +170,36 @@
           <button id="ruleUndo" type="button" disabled>撤销修改</button>
         </div>
       </div>
-      <label>过孔孔径 <span class="u">(mm)</span></label>
+      <label>过孔孔径（内直径）</label>
       <div class="fld">
-        <input id="pDrill" type="number" step="0.01" min="0.05">
+        <span class="inpwrap">
+          <input id="pDrill" type="number" step="0.01" min="0.05">
+          <span class="inu" id="uuDrill">mm</span>
+        </span>
         <button class="rst" id="rstDrill" type="button" title="恢复默认">↺</button>
       </div>
-      <label>过孔盘径 <span class="u">(mm)</span></label>
+      <label>过孔盘径（外直径）</label>
       <div class="fld">
-        <input id="pVia" type="number" step="0.01" min="0.05">
+        <span class="inpwrap">
+          <input id="pVia" type="number" step="0.01" min="0.05">
+          <span class="inu" id="uuVia">mm</span>
+        </span>
         <button class="rst" id="rstVia" type="button" title="恢复默认">↺</button>
       </div>
-      <label>线宽 <span class="u">(mm)</span></label>
+      <label>线宽</label>
       <div class="fld">
-        <input id="pWidth" type="number" step="0.01" min="0.01">
+        <span class="inpwrap">
+          <input id="pWidth" type="number" step="0.01" min="0.01">
+          <span class="inu" id="uuWidth">mm</span>
+        </span>
         <button class="rst" id="rstWidth" type="button" title="恢复默认">↺</button>
       </div>
-      <label>安全间距 <span class="u">(mm)</span></label>
+      <label>安全间距</label>
       <div class="fld">
-        <input id="pClear" type="number" step="0.01" min="0">
+        <span class="inpwrap">
+          <input id="pClear" type="number" step="0.01" min="0">
+          <span class="inu" id="uuClear">mm</span>
+        </span>
         <button class="rst" id="rstClear" type="button" title="恢复默认">↺</button>
       </div>
       <label>出线方向</label>
@@ -260,7 +284,7 @@
    'rstDrill', 'rstVia', 'rstWidth', 'rstClear',
    'ruleTbl', 'rdDiMin', 'rdDiDef', 'rdDiMax', 'rdHoMin', 'rdHoDef', 'rdHoMax',
    'ruleCeil', 'ruleBtn', 'ruleUndo', 'ruleWarn', 'ruleErr', 'ruleHint', 'planWarn',
-   'ruleBox', 'recBtn',
+   'ruleBox', 'recBtn', 'stats',
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
@@ -356,8 +380,7 @@
     var st = state();
     if (!st || !st.actions || typeof st.actions[name] !== 'function') { return false; }
     try {
-      st.actions[name](arg);
-      return true;
+      return st.actions[name](arg);
     } catch (e) {
       if (window.console && console.error) { console.error('[bga-fanout] actions.' + name + ' 调用失败', e); }
       return false;
@@ -525,9 +548,13 @@
     render();
   });
 
+  /* 单位显示只有两处：参数输入框里的 .inu（纯 mm / mil，0.3.8 起搬进输入框）
+     和规则表头的 .u（带括号）。两者都直接读同一个 unit 变量，不另存第二份状态。 */
   function renderUnitLabels() {
-    var spans = document.querySelectorAll('#side label .u, #ruleTbl th .u');
-    Array.prototype.forEach.call(spans, function (s) { s.textContent = '(' + unit + ')'; });
+    var inu = document.querySelectorAll('.inpwrap .inu');
+    Array.prototype.forEach.call(inu, function (s) { s.textContent = unit; });
+    var heads = document.querySelectorAll('#ruleTbl th .u');
+    Array.prototype.forEach.call(heads, function (s) { s.textContent = '(' + unit + ')'; });
   }
 
   /* ---------------- 设计规则（过孔尺寸）：六项全表 ----------------
@@ -863,6 +890,8 @@
 
   /* ---------------- 预览画布 ---------------- */
 
+  var lastView = null;   // draw() 最近一次的坐标变换，点击命中要用
+
   function draw(st) {
     var cv = el.cv;
     var rect = cv.parentElement.getBoundingClientRect();
@@ -875,6 +904,7 @@
     var ctx = cv.getContext('2d');
     if (ctx.setTransform) { ctx.setTransform(dpr, 0, 0, dpr, 0, 0); }
     ctx.clearRect(0, 0, w, h);
+    lastView = null;   // 没有可点的视图时，冲突球也点不中
     if (!st || !st.pads || !st.pads.length) { return; }
 
     var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -896,6 +926,7 @@
     function ty(y) { return h - (oy + (y - minY) * s); }
 
     var badge = Math.max(1.1, (st.pads[0].r || 0.195) * s);
+    lastView = { s: s, ox: ox, oy: oy, minX: minX, minY: minY, h: h, badge: badge };
 
     st.pads.forEach(function (p) {
       ctx.beginPath();
@@ -943,6 +974,55 @@
     }
   }
 
+  /* ---------------- 点击冲突定位（0.4.1） ----------------
+   * 预览画布上的红圈与底部冲突列表里的逐球冲突行都可以点：高亮这颗球的网络、
+   * 把视图移过去，然后收起弹窗。计划级冲突（'*'）没有可定位的球，不可点。 */
+  function conflictBallAt(st, mx, my) {
+    if (!lastView || !st || !st.plan || !st.plan.conflicts || !st.pads) { return null; }
+    var seen = {};
+    var best = null;
+    var bestD = Infinity;
+    var radius = Math.max(lastView.badge + 4, 10);
+    for (var i = 0; i < st.plan.conflicts.length; i++) {
+      var num = String(st.plan.conflicts[i].number);
+      if (num === '*' || seen[num]) { continue; }
+      seen[num] = true;
+      for (var j = 0; j < st.pads.length; j++) {
+        var p = st.pads[j];
+        if (String(p.number) !== num) { continue; }
+        var sx = lastView.ox + (p.x - lastView.minX) * lastView.s;
+        var sy = lastView.h - (lastView.oy + (p.y - lastView.minY) * lastView.s);
+        var dx = sx - mx;
+        var dy = sy - my;
+        var d = Math.sqrt(dx * dx + dy * dy);
+        if (d <= radius && d < bestD) { bestD = d; best = num; }
+        break;
+      }
+    }
+    return best;
+  }
+
+  function locateConflict(number) {
+    if (!number) { return; }
+    if (call('locate', { number: number })) { collapseDialog(); }
+  }
+
+  function canvasEventPos(ev) {
+    var rect = el.cv.getBoundingClientRect();
+    return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+  }
+
+  el.cv.addEventListener('click', function (ev) {
+    var pos = canvasEventPos(ev);
+    var num = conflictBallAt(state(), pos.x, pos.y);
+    if (num) { locateConflict(num); }
+  });
+  el.cv.addEventListener('mousemove', function (ev) {
+    var pos = canvasEventPos(ev);
+    el.cv.style.cursor = conflictBallAt(state(), pos.x, pos.y) ? 'pointer' : '';
+  });
+  el.cv.addEventListener('mouseleave', function () { el.cv.style.cursor = ''; });
+
   /* ---------------- 统计条 / 冲突列表 / 主渲染 ---------------- */
 
   function renderConflicts(st, plan) {
@@ -973,9 +1053,14 @@
       // 计划级冲突没有球号：'*' 显示成"全部"，类型列显示"计划级"。
       var who = c.number === '*' ? '全部' : ('球 ' + c.number);
       var kind = c.kind === 'plan-gap' ? '计划级' : c.kind;
-      line(who + ' · ' + kind + ' · 实测 ' + unitFormat(c.gap, unit) +
+      var row = line(who + ' · ' + kind + ' · 实测 ' + unitFormat(c.gap, unit) +
            ' / 要求 ' + unitFormat(c.required, unit) +
            (c.detail ? ' · ' + c.detail : ''));
+      if (c.number !== '*') {
+        row.style.cursor = 'pointer';
+        row.title = '点击在画布上定位并高亮';
+        row.addEventListener('click', function () { locateConflict(String(c.number)); });
+      }
     });
     if (plan.conflicts.length > 40) {
       line('…另有 ' + (plan.conflicts.length - 40) + ' 条冲突', 'hint');
@@ -1004,6 +1089,7 @@
     lastH = rect.height;
 
     var comp = st.component || null;
+    el.stats.style.display = comp ? '' : 'none';
     var params = st.params || {};
     var plan = st.plan || null;
     var skipped = (plan && plan.skipped) ? plan.skipped : {};

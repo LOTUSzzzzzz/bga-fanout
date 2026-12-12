@@ -2628,6 +2628,19 @@ async function main() {
     assert.ok(last.msg.indexOf('请先选择器件') >= 0, last.msg);
   });
 
+  await test('弹窗侧（0.4.1）：统计行 #stats 在顶栏之后，顶栏里不再有统计项', function () {
+    const html = fs.readFileSync(path.join(ROOT, 'iframe', 'fanout.html'), 'utf8');
+    const barStart = html.indexOf('<div id="bar">');
+    const barEnd = html.indexOf('</div>', barStart);
+    const statsAt = html.indexOf('<div id="stats">');
+    assert.ok(barStart >= 0 && statsAt > barEnd, '#stats 必须在 #bar 之后');
+    const bar = html.slice(barStart, barEnd);
+    assert.strictEqual(bar.indexOf('id="sDev"'), -1, '顶栏里还有统计项');
+    ['sDev', 'sPitch', 'sSrc', 'sSig', 'sPwr', 'sVia', 'sCon'].forEach(function (id) {
+      assert.ok(html.indexOf('id="' + id + '"') > statsAt, id + ' 不在 #stats 里');
+    });
+  });
+
   console.log('\n' + passed + ' passed');
 }
 
