@@ -379,6 +379,29 @@ async function loadPlanned(cfg) {
   return { ctx: ctx, fake: fake, st: st };
 }
 
+// 4x4 混类焊盘：每行一类（地 / 电源 / 无网络 / 信号），用于锁"跳过"开关的整组语义。
+// 4 行 x 4 列 = 16 球，够小、够快；生产路径 minPads=40 仍会拒绝，用例自己注入方阵结论。
+function makeMixedClassPins() {
+  return makeGridPins(4, {
+    netOf: function (row, col) {
+      if (row === 0) { return 'GND'; }
+      if (row === 1) { return 'VCC_3V3'; }
+      if (row === 2) { return ''; }
+      return 'SIG_3_' + col;
+    }
+  });
+}
+
+// 装载 4x4 混类器件并出计划（注入 9 球方阵结论的同一套路）。
+async function loadMixed() {
+  const { ctx, fake } = load({ frame: 'show', pins: makeMixedClassPins() });
+  await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+  const st = fake.eda.__bgaFanout;
+  st.array = ctx.geoDetectArray(st.pads, { minPads: 9 });
+  ctx.bgaComputePlan();
+  return { ctx: ctx, fake: fake, st: st };
+}
+
 
 const FRAME_TIMEOUT = 800;   // 与 src/entry.js 的 BGA.frameTimeout 保持一致
 
@@ -1185,6 +1208,150 @@ async function main() {
     }, '默认勾选应为 signal=true，其余 false');
   });
 
+  // ============ 0.3.2（真机）：两个"跳过"开关必须整组批量生效 ============
+  // 真机症状：`跳过电源/地`、`跳过无网络球` 能点、能变，但预览一根都不动。
+  // 根因：bgaSetParams 里 `skipChanged && !st.netsDirty` 把开关锁在"用户没动过清单"上，
+  // 而一旦动过（bgaSetNets 置 netsDirty），allowedNets 就再也不重建，geoPlan 只看它。
+  // 下面每条都先 bgaSetNets 把 netsDirty 立起来，再断言开关仍然整组生效。
+
+  await test('0.3.2 跳过电源/地：netsDirty 之后置 false -> 电源/地整组放行，计划随之变多', async function () {
+    const { ctx, fake, st } = await loadMixed();
+    // 默认 skipPower/skipNC 都是 true：只剩 4 个信号球
+    assert.strictEqual(st.plan.items.length, 4, '默认应只扇 4 个信号球');
+    assert.strictEqual(st.allowedNets['GND'], false);
+    assert.strictEqual(st.allowedNets['VCC_3V3'], false);
+    assert.strictEqual(st.allowedNets[''], false);
+    assert.strictEqual(st.allowedNets['SIG_3_0'], true);
+
+    // 用户动过网络清单（旧代码"锁死"的那一步）：清单先维持默认勾选
+    ctx.bgaSetNets({
+      'GND': false, 'VCC_3V3': false, '': false,
+      'SIG_3_0': true, 'SIG_3_1': true, 'SIG_3_2': true, 'SIG_3_3': true
+    });
+    assert.strictEqual(st.netsDirty, true, 'setNets 应标记清单被手动改过（该字段保留但不再挡开关）');
+    assert.strictEqual(st.plan.items.length, 4);
+
+    const revBefore = st.revision;
+    const toastBefore = fake.calls.toasts.length;
+    ctx.bgaSetParams({ skipPower: false });
+
+    assert.strictEqual(st.allowedNets['GND'], true, '电源/地网络没有被整组放行');
+    assert.strictEqual(st.allowedNets['VCC_3V3'], true, '电源网络没有被整组放行');
+    assert.strictEqual(st.allowedNets[''], false, '跳过电源/地不该动无网络球');
+    assert.strictEqual(st.allowedNets['SIG_3_0'], true, '信号网络被误改了');
+    assert.strictEqual(st.netsDirty, true, 'netsDirty 仍保留（只是不再作为开关门禁）');
+    assert.strictEqual(st.plan.items.length, 12, '计划应随清单重算：4 信号 + 4 地 + 4 电源');
+    assert.strictEqual(st.revision, revBefore + 1, '整组应用后必须 bump 让弹窗重绘');
+
+    const fresh = fake.calls.toasts.slice(toastBefore);
+    assert.strictEqual(fresh.length, 1, JSON.stringify(fresh));
+    assert.strictEqual(fresh[0].msg, '已按开关重置 2 个电源/地网络');
+    assert.strictEqual(fresh[0].type, 'info');
+  });
+
+  await test('0.3.2 跳过电源/地：再置 true -> 电源/地整组回到 false（仍然绕过 netsDirty）', async function () {
+    const { ctx, fake, st } = await loadMixed();
+    ctx.bgaSetNets({
+      'GND': true, 'VCC_3V3': true, '': false,
+      'SIG_3_0': true, 'SIG_3_1': true, 'SIG_3_2': true, 'SIG_3_3': true
+    });
+    assert.strictEqual(st.netsDirty, true);
+    ctx.bgaSetParams({ skipPower: false });
+    assert.strictEqual(st.plan.items.length, 12);
+
+    const revBefore = st.revision;
+    ctx.bgaSetParams({ skipPower: true });
+
+    assert.strictEqual(st.allowedNets['GND'], false, '地网络没有被整组关掉');
+    assert.strictEqual(st.allowedNets['VCC_3V3'], false, '电源网络没有被整组关掉');
+    assert.strictEqual(st.allowedNets['SIG_3_0'], true, '信号网络被误改了');
+    assert.strictEqual(st.plan.items.length, 4, '电源/地关掉后应只剩 4 个信号球');
+    assert.strictEqual(st.revision, revBefore + 1);
+  });
+
+  await test('0.3.2 跳过无网络球：置 false -> "" 网络放行，NC 焊盘进入计划', async function () {
+    const { ctx, fake, st } = await loadMixed();
+    ctx.bgaSetNets({
+      'GND': false, 'VCC_3V3': false, '': false,
+      'SIG_3_0': true, 'SIG_3_1': true, 'SIG_3_2': true, 'SIG_3_3': true
+    });
+    assert.strictEqual(st.netsDirty, true);
+    assert.strictEqual(st.plan.items.length, 4);
+
+    const toastBefore = fake.calls.toasts.length;
+    ctx.bgaSetParams({ skipNC: false });
+
+    assert.strictEqual(st.allowedNets[''], true, '无网络球没有被整组放行');
+    assert.strictEqual(st.allowedNets['GND'], false, '跳过无网络球不该动电源/地');
+    assert.strictEqual(st.allowedNets['VCC_3V3'], false);
+    const ncItems = st.plan.items.filter(function (it) { return it.net === ''; });
+    assert.strictEqual(ncItems.length, 4, '4 个 NC 焊盘应各出一孔，实际 ' + ncItems.length);
+    assert.strictEqual(st.plan.items.length, 8, '应为 4 信号 + 4 无网络');
+
+    // 反向：再打开就整组收回（无网络球不能残留成"已勾选"）
+    ctx.bgaSetParams({ skipNC: true });
+    assert.strictEqual(st.allowedNets[''], false);
+    assert.strictEqual(st.plan.items.length, 4);
+
+    const fresh = fake.calls.toasts.slice(toastBefore);
+    assert.ok(fresh.some(function (t) { return t.msg.indexOf('已按开关重置 1 个无网络球') === 0; }),
+      JSON.stringify(fresh));
+  });
+
+  await test('0.3.2 signal 手动勾选不被跳过开关覆盖（连"缺失键视为 false"也一并锁住）', async function () {
+    const { ctx, st } = await loadMixed();
+    // 手动取消 SIG_3_0、保留其余信号；SIG_3_2 干脆不出现在清单里（视为未勾选）
+    ctx.bgaSetNets({
+      'GND': false, 'VCC_3V3': false, '': false,
+      'SIG_3_0': false, 'SIG_3_1': true, 'SIG_3_3': true
+    });
+    assert.strictEqual(st.netsDirty, true);
+
+    ctx.bgaSetParams({ skipPower: false });
+    assert.strictEqual(st.allowedNets['SIG_3_0'], false, '信号网络的手动取消勾选被开关冲掉了');
+    assert.strictEqual(st.allowedNets['SIG_3_1'], true, '没动过的信号网络被误改');
+    assert.strictEqual(st.allowedNets['SIG_3_2'], false, '缺失的信号键应按 false 处理');
+
+    ctx.bgaSetParams({ skipPower: true });
+    assert.strictEqual(st.allowedNets['SIG_3_0'], false, '开关来回一次后信号手动选择丢了');
+    assert.strictEqual(st.allowedNets['SIG_3_1'], true);
+    assert.strictEqual(st.allowedNets['GND'], false);
+
+    // 无网络球同理：手动勾选在 skipNC 不变时不被别的开关波及
+    ctx.bgaSetParams({ skipNC: false });
+    assert.strictEqual(st.allowedNets[''], true);
+    ctx.bgaSetParams({ skipPower: false });   // 只动电源/地
+    assert.strictEqual(st.allowedNets['SIG_3_0'], false, '电源/地开关不该重排信号');
+    assert.strictEqual(st.allowedNets[''], true, '电源/地开关不该动无网络球');
+  });
+
+  await test('0.3.2 bgaApplyGroupOverride：纯函数（不改入参、返回新 map），signal 原样保留', function () {
+    const { ctx } = load();
+    const allowed = { 'SIG_A': true, 'GND': false, 'VCC': true, '': true, 'OLD': false };
+    const classes = { 'SIG_A': 'signal', 'GND': 'ground', 'VCC': 'power', '': 'none' };
+    const out = ctx.bgaApplyGroupOverride(allowed, classes, { skipPower: true, skipNC: true });
+
+    assert.notStrictEqual(out, allowed, '必须返回新的 map，不能原地改');
+    // 入参一个字节都不许动（调用方可能还拿着旧清单）
+    assert.strictEqual(allowed['VCC'], true, '入参被改了');
+    assert.strictEqual(allowed[''], true, '入参被改了');
+    assert.strictEqual(allowed['GND'], false);
+
+    assert.strictEqual(out['VCC'], false, 'power 应听 skipPower=true');
+    assert.strictEqual(out['GND'], false, 'ground 应听 skipPower=true');
+    assert.strictEqual(out[''], false, 'none 应听 skipNC=true');
+    assert.strictEqual(out['SIG_A'], true, 'signal 必须原样保留');
+    assert.strictEqual(out['OLD'], false, '不在 netClasses 里的历史键应原样保留');
+
+    // 反向 + 缺键：none 缺失一律视为 false；null 入参也不抛
+    const out2 = ctx.bgaApplyGroupOverride(null, { 'N': 'none', 'P': 'power' }, { skipNC: false, skipPower: false });
+    assert.strictEqual(out2['N'], true);
+    assert.strictEqual(out2['P'], true);
+    const out3 = ctx.bgaApplyGroupOverride({}, { 'M': 'weird' }, null);
+    assert.strictEqual(out3['M'], false, '未知分类按"保留原值"处理，缺失即 false');
+    assert.doesNotThrow(function () { ctx.bgaApplyGroupOverride(undefined, undefined, undefined); });
+  });
+
   // ============ 0.1.2 诊断：失败分阶段上报 + 诊断菜单 + 超时兜底 ============
   // 真机症状：✕ 关掉弹窗后再点菜单"完全没反应、一条提示都没有"。本组用例锁的是
   // "下一次真机测试能拿到答案"：失败留下 stage 与 sys_Log 全文，超时不再让链子挂死。
@@ -1340,16 +1507,21 @@ async function main() {
     const first = st.plan.items[0];
     const allowed = {};
     st.pads.forEach(function (p) { allowed[p.net] = true; });
-    st.plan = ctx.geoPlan(st.pads, {
-      pitch: st.array.pitch, direction: 'ne', allowedNets: allowed,
-      viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15,
-      obstacles: {
-        pads: [{ number: 'OBS', x: first.via.x, y: first.via.y, net: 'OTHER', width: 0.5, height: 0.5 }]
-      }
-    });
-    assert.ok(st.plan.conflicts.length >= 1, '构造失败：geoPlan 没有产生冲突');
+    const obstacle = { number: 'OBS', x: first.via.x, y: first.via.y, net: 'OTHER', width: 0.5, height: 0.5 };
+    // setParams 会整份重算计划（bgaComputePlan 里 obstacles 恒为空），所以封装成可重建，
+    // 这样"先证明默认被拦、再经真实 setParams 放行"两段用的是同一份冲突样本。
+    const buildConflictedPlan = function () {
+      st.plan = ctx.geoPlan(st.pads, {
+        pitch: st.array.pitch, direction: 'ne', allowedNets: allowed,
+        viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15,
+        obstacles: { pads: [obstacle] }
+      });
+      return st.plan;
+    };
     const badNumbers = {};
     const badNets = {};
+    buildConflictedPlan();
+    assert.ok(st.plan.conflicts.length >= 1, '构造失败：geoPlan 没有产生冲突');
     st.plan.conflicts.forEach(function (c) { badNumbers[c.number] = true; });
     st.plan.items.forEach(function (it) { if (badNumbers[it.number]) { badNets[it.net] = true; } });
 
@@ -1361,10 +1533,19 @@ async function main() {
     assert.ok(warn.msg.indexOf('存在冲突') >= 0, warn.msg);
     assert.ok(warn.type === 'error' || warn.type === 'warn', '冲突门禁提示类型是 ' + warn.type);
 
-    // 勾选"允许跳过冲突球"：只写非冲突项，冲突球一条都不写
+    // 勾选"允许跳过冲突球"：只写非冲突项，冲突球一条都不写。
+    // 走真实入口 bgaSetParams（弹窗 change 事件就是它），而不是直接改 st.params：
+    // 弹窗的 apply 按钮门禁（blockedByConflict）与 bgaApply 都只认这份 params。
     const expectN = st.plan.items.filter(function (it) { return !badNumbers[it.number]; }).length;
     assert.ok(expectN > 0 && expectN < 9, '构造失败：非冲突项 ' + expectN);
-    st.params.allowSkipConflict = true;
+    const revBefore = st.revision;
+    ctx.bgaSetParams({ allowSkipConflict: true });
+    assert.strictEqual(st.params.allowSkipConflict, true, '开关没有落到 params');
+    assert.strictEqual(st.revision, revBefore + 1, '改开关必须 bump，弹窗才会重画 apply 按钮');
+
+    // setParams 重算后人为塞的障碍物没了：把同一份冲突样本装回去再写。
+    buildConflictedPlan();
+    assert.ok(st.plan.conflicts.length >= 1, '重建后没有冲突了');
     await ctx.bgaApply();
 
     assert.strictEqual(fake.calls.vias.length, expectN, '写的过孔数 ' + fake.calls.vias.length + ' 期望 ' + expectN);
@@ -1372,6 +1553,13 @@ async function main() {
     fake.calls.vias.forEach(function (v) {
       assert.ok(!badNets[v.net], '冲突球的网络被写了：' + v.net);
     });
+
+    // 再关掉：又回到"一条都不写"（门禁确实由这个开关控制，而不是别处残留）
+    ctx.bgaSetParams({ allowSkipConflict: false });
+    buildConflictedPlan();
+    const before = fake.calls.vias.length;
+    await ctx.bgaApply();
+    assert.strictEqual(fake.calls.vias.length, before, '关掉开关后仍然写入了');
   });
 
   await test('bgaApply：单个过孔 create 失败 -> 其余照写，toast 带 失败 K', async function () {
