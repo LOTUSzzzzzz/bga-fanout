@@ -3,7 +3,7 @@
   "uuid": "7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b",
   "displayName": "BGA 自动扇出",
   "description": "为规则方阵 BGA 生成每球一孔的对角狗骨扇出，先预览后写入（0.5–0.8 mm pitch）",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "publisher": "bga-fanout",
   "categories": "PCB",
   "keywords": ["PCB", "BGA", "扇出", "fanout", "0.8mm", "0.5mm"],

@@ -47,7 +47,7 @@
 | 网络清单 | 按信号/电源/地/未连接分组，可搜索、逐个勾选，点击高亮 |
 | 设计规则 | 读取板子的过孔规则，提示与本板几何是否冲突，可一键降下限 |
 | 预览画布 | 按真实坐标画焊盘、计划过孔、计划短线 |
-| 冲突表 | 每条冲突的球号、类型、实测间隙与要求值 |
+| 冲突表 | 每条冲突的球号、类型、实测间隙与要求值；点击逐球冲突会在画布上高亮并定位，弹窗自动收起 |
 
 ## 开发
 
@@ -57,7 +57,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\pack.ps1
 
 # 测试（纯 Node，无第三方依赖）
 node test\geometry.test.js    # 60 条：阵列识别、网络分类、推荐参数、扇出计划与冲突、接线纯函数
-node test\entry.test.js       # 100 条：拾取、读板、参数、推荐、写入、撤销（fake eda）
+node test\entry.test.js       # 107 条：拾取、读板、参数、推荐、写入、撤销、冲突定位（fake eda）
 node test\units.test.js       # 13 条：mm/mil 换算与格式化
 node test\rule.test.js        # 14 条：过孔规则探测
 ```
