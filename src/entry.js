@@ -8,7 +8,7 @@
 var BGA = {
   // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
   // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
-  version: '0.2.6',
+  version: '0.3.0',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
@@ -75,9 +75,10 @@ function bgaState() {
       netClasses: {},
       allowedNets: null,
       netsDirty: false,
-      // 设计规则（过孔）：viaRule 是给弹窗看的只读快照（长度全 mm），
+      // 设计规则（过孔）：viaRule 是给弹窗看的快照——raw 是规则里原样的半径（mil），
+      // mm 是六项直径（mm）；另有 minDiaMm/minHoleMm 等旧别名。
       // ruleCheck 是本板几何能不能满足规则下限，ruleRoot 是平台返回的根配置对象
-      // （不参与渲染，只用于"把下限降为当前参数"时原地改回写）。
+      // （不参与渲染，只在用户点「同步到设计规则」时原地改回去写）。
       viaRule: null,
       ruleCheck: null,
       ruleRoot: null,
@@ -246,8 +247,8 @@ function openFanoutDialog() {
   // 上一次会话可能留下一次性拾取监听（弹窗被关掉但监听还在），先清掉再开窗，
   // 否则用户下一次普通选中会被当成拾取，导致弹窗无故重开。
   bgaCancelPick();
-  // 规则是只读的：开窗时读一次，弹窗里的"设计规则（过孔）"立刻有值。
-  // 读失败只落 ok:false（界面显示"—"），不弹 toast、不 bump —— 开窗成功与否另有判据。
+  // 规则在开窗时读一次，弹窗里的"设计规则（过孔尺寸）"表格立刻有值。
+  // 读失败只落 ok:false（界面显示"—"/禁用），不弹 toast、不 bump —— 开窗成功与否另有判据。
   try { bgaReadViaRule(); } catch (e0) { /* 忽略 */ }
   st.error = null;
   // 折叠后从菜单重新打开：窗口可能还停在"只有顶栏"的高度，show 之前先把高度改回
@@ -927,7 +928,7 @@ function bgaHighlightNets() {
   }
 }
 
-/* ---------------- Task 10：设计规则（过孔） ----------------
+/* ---------------- Task 10 / 13：设计规则（过孔） ----------------
  * 真机证据：0.8 mm pitch BGA 上扇出后 DRC 报
  *   过孔外径为 15.7mil，应该在 19.7mil ~ 393.7mil
  *   过孔内径为 7.9mil，应该在 11.8mil ~ 248mil
@@ -935,8 +936,9 @@ function bgaHighlightNets() {
  * （尽管 ruleContext.unit 写着 "mm"）：9.8425 → 直径 19.685 mil = 0.5 mm，
  * 5.9055 → 孔径 11.811 mil = 0.3 mm。而本板对角狗骨的几何上限只有
  * 2 × (pitch/√2 − padR − clearance) ≈ 0.441 mm —— 规则与封装物理上不兼容。
- * 因此这里做三件事：只读地读出规则、把"冲突"算给用户看、在用户明确点按钮时
- * **只降不升**地把下限改到当前参数（默认值不得低于下限）。
+ * 规则节点共六个字段（半径，mil）：minRadius / defRadius / maxRadius /
+ * minInner / defInner / maxInner —— 0.3.0 起六项全读、全表可改、逐项写回；
+ * 0.2.x 的"只降下限"入口（bgaLowerRuleToParams）保留，语义不变。
  * 平台接口（已确认）：
  *   eda.pcb_Drc.getCurrentRuleConfiguration()      -> object | undefined（未定型）
  *   eda.pcb_Drc.overwriteCurrentRuleConfiguration(config) -> boolean
@@ -946,6 +948,15 @@ function bgaHighlightNets() {
 // 深搜深度上限：规则配置是嵌套的 { [rulePath]: { ruleContext: {...} } }，
 // 真实层级个位数；8 层足够，同时挡住超大/环状结构把沙箱拖死。
 var BGA_RULE_MAX_DEPTH = 8;
+// 六个字段的固定顺序：raw 是规则里原样存着的半径（mil），mm 是给界面用的直径（mm），
+// 两个数组下标一一对应（0/1/2 = 盘径的最小/默认/最大，3/4/5 = 孔径的）。
+var BGA_RULE_RAW_KEYS = ['minRadius', 'defRadius', 'maxRadius', 'minInner', 'defInner', 'maxInner'];
+var BGA_RULE_MM_KEYS = ['diMin', 'diDef', 'diMax', 'hoMin', 'hoDef', 'hoMax'];
+// 报错/提示里用的中文名（"最小盘径不能大于默认值"这种句子要能直接读）。
+var BGA_RULE_LABEL = {
+  diMin: '最小盘径', diDef: '默认盘径', diMax: '最大盘径',
+  hoMin: '最小孔径', hoDef: '默认孔径', hoMax: '最大孔径'
+};
 
 /* 递归寻找"同时含数值型 minRadius 与 minInner"的对象。
  * 返回 { node, path } 或 null；path 是从根到该节点的键路径（用 . 连接），
@@ -998,14 +1009,99 @@ function bgaRuleCeiling(pitchMm, padRMm, clearanceMm) {
   if (!isFinite(pitchMm) || !isFinite(padRMm) || !isFinite(clearanceMm) || pitchMm <= 0) { return null; }
   return 2 * (pitchMm / Math.SQRT2 - padRMm - clearanceMm);
 }
-/* RULE-HELPERS-END */
-
-// 规则里的半径（mil）-> 直径（mm）。非数值一律 null：宁可界面显示"—"，
-// 也不能把 undefined 当成 0 画成"上限 0，处处冲突"。
+/* 半径（mil）-> 直径（mm）。非数值一律 null：宁可界面显示"—"，
+ * 也不能把 undefined 当成 0 画成"上限 0，处处冲突"。 */
 function bgaRuleRadiusToDiaMm(radiusMil) {
   if (typeof radiusMil !== 'number' || !isFinite(radiusMil)) { return null; }
   return radiusMil * 2 * 0.0254;
 }
+
+/* 直径（mm）-> 半径（mil）。与上面严格互逆：界面改成 0.4 mm，写回 7.874015… mil，
+ * 再读回来还是 0.4 mm（往返只在浮点末位有差）。 */
+function bgaRuleDiaMmToRadius(diaMm) {
+  if (typeof diaMm !== 'number' || !isFinite(diaMm)) { return null; }
+  return diaMm / 2 / 0.0254;
+}
+
+/* 六项一次转全：raw 是规则里原样的半径（mil），mm 是直径（mm）。
+ * 缺字段记 null（界面显示"—"），绝不拿 0 冒充"没有下限"。 */
+function bgaRuleSnapshot(node) {
+  var out = { raw: {}, mm: {} };
+  for (var i = 0; i < BGA_RULE_RAW_KEYS.length; i++) {
+    var v = node ? node[BGA_RULE_RAW_KEYS[i]] : undefined;
+    var r = (typeof v === 'number' && isFinite(v)) ? v : null;
+    out.raw[BGA_RULE_RAW_KEYS[i]] = r;
+    out.mm[BGA_RULE_MM_KEYS[i]] = bgaRuleRadiusToDiaMm(r);
+  }
+  return out;
+}
+
+/* 六项整体校验（入参是 mm 直径）。通过返回 null，否则返回一句能直接给用户看的原因。
+ * 顺序即优先级：先"有没有值"，再两条链的单调性，最后"盘一定比孔大"。
+ * 界面那套单格自动回滚是逐格版本（bgaValidateRuleField），两者语义必须一致。 */
+function bgaRuleCheck(mm) {
+  var m = mm || {};
+  for (var i = 0; i < BGA_RULE_MM_KEYS.length; i++) {
+    var v = m[BGA_RULE_MM_KEYS[i]];
+    if (typeof v !== 'number' || !isFinite(v) || v <= 0) {
+      return '过孔规则六项都必须填入大于 0 的数值';
+    }
+  }
+  if (m.diMin > m.diDef) { return '盘径最小值不能大于默认盘径'; }
+  if (m.diDef > m.diMax) { return '默认盘径不能大于盘径最大值'; }
+  if (m.hoMin > m.hoDef) { return '孔径最小值不能大于默认孔径'; }
+  if (m.hoDef > m.hoMax) { return '默认孔径不能大于孔径最大值'; }
+  if (m.diMin <= m.hoMin) { return '盘径最小值必须大于孔径最小值'; }
+  if (m.diDef <= m.hoDef) { return '默认盘径必须大于默认孔径'; }
+  if (m.diMax <= m.hoMax) { return '盘径最大值必须大于孔径最大值'; }
+  return null;
+}
+
+/* 单格校验（0.3.0 表格用）：value 是这一格的新值（mm 直径），key 是它对应的字段，
+ * others 是其余五项（mm 直径）。通过返回 null，否则返回"这一格哪里不对"的谓语
+ * （调用方补主语："最小盘径" + "不能大于默认值" + "，已恢复为 0.5 mm"）。
+ * 与 bgaRuleCheck 同一套语义，只是把结论收敛到被改的那一格上。 */
+function bgaValidateRuleField(value, key, others) {
+  if (typeof value !== 'number' || !isFinite(value) || value <= 0) {
+    return '必须是大于 0 的数值';
+  }
+  var o = others || {};
+  var num = function (v) { return typeof v === 'number' && isFinite(v); };
+  if (key === 'diMin') {
+    if (num(o.diDef) && value > o.diDef) { return '不能大于默认值'; }
+    if (num(o.hoMin) && value <= o.hoMin) { return '必须大于最小孔径'; }
+    return null;
+  }
+  if (key === 'diDef') {
+    if (num(o.diMin) && value < o.diMin) { return '不能小于最小值'; }
+    if (num(o.diMax) && value > o.diMax) { return '不能大于最大值'; }
+    if (num(o.hoDef) && value <= o.hoDef) { return '必须大于默认孔径'; }
+    return null;
+  }
+  if (key === 'diMax') {
+    if (num(o.diDef) && value < o.diDef) { return '不能小于默认值'; }
+    if (num(o.hoMax) && value <= o.hoMax) { return '必须大于最大孔径'; }
+    return null;
+  }
+  if (key === 'hoMin') {
+    if (num(o.hoDef) && value > o.hoDef) { return '不能大于默认值'; }
+    if (num(o.diMin) && value >= o.diMin) { return '必须小于最小盘径'; }
+    return null;
+  }
+  if (key === 'hoDef') {
+    if (num(o.hoMin) && value < o.hoMin) { return '不能小于最小值'; }
+    if (num(o.hoMax) && value > o.hoMax) { return '不能大于最大值'; }
+    if (num(o.diDef) && value >= o.diDef) { return '必须小于默认盘径'; }
+    return null;
+  }
+  if (key === 'hoMax') {
+    if (num(o.hoDef) && value < o.hoDef) { return '不能小于默认值'; }
+    if (num(o.diMax) && value >= o.diMax) { return '必须小于最大盘径'; }
+    return null;
+  }
+  return null;
+}
+/* RULE-HELPERS-END */
 
 // 给 toast 用的 mm 文本：最多 3 位小数、去掉尾随零（0.4 / 0.441 / 10）。
 function bgaMmText(v) {
@@ -1044,15 +1140,21 @@ function bgaReadViaRule() {
       if (root && typeof root === 'object') {
         var hit = bgaFindViaRuleNode(root, '', 0);
         if (hit && hit.node) {
-          var c = hit.node;
+          var snap = bgaRuleSnapshot(hit.node);
           st.ruleRoot = root;
           st.viaRule = {
             ok: true,
-            minDiaMm: bgaRuleRadiusToDiaMm(c.minRadius),
-            minHoleMm: bgaRuleRadiusToDiaMm(c.minInner),
-            maxDiaMm: bgaRuleRadiusToDiaMm(c.maxRadius),
-            maxHoleMm: bgaRuleRadiusToDiaMm(c.maxInner),
-            path: hit.path
+            path: hit.path,
+            // raw: 规则里原样存着的半径（mil）；mm: 界面用的直径（mm 直径）。
+            raw: snap.raw,
+            mm: snap.mm,
+            // 0.2.x 的四个别名保留（规则冲突检查与旧调用点还在用它们）。
+            minDiaMm: snap.mm.diMin,
+            defDiaMm: snap.mm.diDef,
+            maxDiaMm: snap.mm.diMax,
+            minHoleMm: snap.mm.hoMin,
+            defHoleMm: snap.mm.hoDef,
+            maxHoleMm: snap.mm.hoMax
           };
         }
       }
@@ -1063,6 +1165,19 @@ function bgaReadViaRule() {
   }
   try { bgaUpdateRuleCheck(st); } catch (e2) { /* 忽略：上限算不出来也不影响读取结论 */ }
   return st.viaRule;
+}
+
+/* 取"当前这份配置里"的 viaSize 节点。每次重找，不缓存 node 引用：
+ * 平台的 get 每次都可能给一份新对象，抓旧引用会改到一份已经没人认的孤立结构。 */
+function bgaRuleLiveNode(st) {
+  var s = st || bgaState();
+  var node = null;
+  try {
+    var hit = bgaFindViaRuleNode(s.ruleRoot, '', 0);
+    node = hit ? hit.node : null;
+  } catch (e) { node = null; }
+  if (!node || typeof node.minRadius !== 'number' || typeof node.minInner !== 'number') { return null; }
+  return node;
 }
 
 /* 把规则下限降为当前参数（**只降不升**，且只由用户点按钮触发）。
@@ -1081,12 +1196,8 @@ function bgaLowerRuleToParams() {
     return null;
   }
   // 每次重找节点：不缓存 node 引用，避免改了上一份配置里的孤立对象。
-  var node = null;
-  try {
-    var hit = bgaFindViaRuleNode(st.ruleRoot, '', 0);
-    node = hit ? hit.node : null;
-  } catch (e) { node = null; }
-  if (!node || typeof node.minRadius !== 'number' || typeof node.minInner !== 'number') {
+  var node = bgaRuleLiveNode(st);
+  if (!node) {
     bgaToast('读不到过孔规则，未做任何修改', 'error');
     return st.viaRule;
   }
@@ -1136,6 +1247,118 @@ function bgaLowerRuleToParams() {
   var now = st.viaRule || {};
   var msg = '规则已更新：最小盘径 ' + bgaMmText(now.minDiaMm) + ' mm / 最小孔径 ' +
     bgaMmText(now.minHoleMm) + ' mm，请重跑 DRC';
+  bgaToast(msg, 'success');
+  bgaLogLine('[bga-fanout] ' + msg + '（规则节点 ' + (now.path || '?') + '）');
+  bgaBump();
+  return now;
+}
+
+/* 批量写规则（0.3.0）：六项里改任意几项，逐项写回同一份 ruleRoot。
+ * edits: { diMin?, diDef?, diMax?, hoMin?, hoDef?, hoMax? }，单位 mm **直径**。
+ * 契约：
+ *  - 只由弹窗的「同步到设计规则」按钮显式调用，绝不自动触发；
+ *  - 先把"当前六项 + 本次 edits"合并后整体校验（改一项不能让另一条链越界），
+ *    不通过 -> error toast，一个字都不写；
+ *  - 只写 edits 里给出的字段，其余五项原样保留；
+ *  - 半径换算只有一处：radius_mil = mm / 2 / 0.0254（bgaRuleDiaMmToRadius）；
+ *  - overwrite 失败 -> error toast + 重读（界面显示平台里的旧值，绝不谎报"已改"）；
+ *  - 成功 -> 重读一遍再 toast，界面以平台回读为准。
+ * 界面那套"非法输入立刻回滚"只是第一道闸；这里是第二道，防止程序化调用绕过 UI。 */
+function bgaWriteViaRule(edits) {
+  var st = bgaState();
+  var rule = st.viaRule;
+  if (!rule || !rule.ok || !rule.mm) {
+    bgaToast('读不到过孔规则，未做任何修改（请先在「设计规则」里确认 viaSize）', 'error');
+    return st.viaRule;
+  }
+  var node = bgaRuleLiveNode(st);
+  if (!node) {
+    bgaToast('读不到过孔规则，未做任何修改', 'error');
+    return st.viaRule;
+  }
+
+  // 只认六个已知键：拼错/多余字段一律忽略，绝不写成规则里的野字段。
+  var merged = {};
+  var given = [];
+  var i;
+  for (i = 0; i < BGA_RULE_MM_KEYS.length; i++) {
+    var k = BGA_RULE_MM_KEYS[i];
+    merged[k] = (typeof rule.mm[k] === 'number') ? rule.mm[k] : null;
+    if (edits && Object.prototype.hasOwnProperty.call(edits, k)) {
+      var v = Number(edits[k]);
+      if (!isFinite(v)) {
+        bgaToast('设计规则未修改：' + BGA_RULE_LABEL[k] + '不是有效数字', 'error');
+        return st.viaRule;
+      }
+      merged[k] = v;
+      given.push(k);
+    }
+  }
+  if (!given.length) {
+    bgaToast('没有要修改的规则项，未写入', 'info');
+    return st.viaRule;
+  }
+
+  var bad = bgaRuleCheck(merged);
+  if (bad) {
+    // 尽量指出"哪一格"不对：把这次真的改过的格子逐格过一遍，拿单格结论拼一句人话。
+    var detail = null;
+    for (i = 0; i < given.length && !detail; i++) {
+      var others = {};
+      for (var q = 0; q < BGA_RULE_MM_KEYS.length; q++) {
+        var qk = BGA_RULE_MM_KEYS[q];
+        if (qk !== given[i]) { others[qk] = merged[qk]; }
+      }
+      var why = bgaValidateRuleField(merged[given[i]], given[i], others);
+      if (why) { detail = BGA_RULE_LABEL[given[i]] + why; }
+    }
+    bgaToast('设计规则未修改：' + (detail || bad), 'error');
+    return st.viaRule;
+  }
+
+  // 值没变就什么都不写：一次规则写入必须是"用户真的改了东西"。
+  var changed = [];
+  for (i = 0; i < given.length; i++) {
+    if (!(typeof rule.mm[given[i]] === 'number') ||
+        Math.abs(merged[given[i]] - rule.mm[given[i]]) > 1e-9) {
+      changed.push(given[i]);
+    }
+  }
+  if (!changed.length) {
+    bgaToast('规则值未变化，未写入', 'info');
+    return st.viaRule;
+  }
+
+  // 落盘：只动 edits 里给出的字段（mm 直径 -> mil 半径）。
+  for (i = 0; i < changed.length; i++) {
+    node[BGA_RULE_RAW_KEYS[BGA_RULE_MM_KEYS.indexOf(changed[i])]] =
+      bgaRuleDiaMmToRadius(merged[changed[i]]);
+  }
+
+  var wrote;
+  var writeErr = null;
+  try {
+    wrote = eda.pcb_Drc.overwriteCurrentRuleConfiguration(st.ruleRoot);
+  } catch (e3) {
+    wrote = false;
+    writeErr = bgaErrText(e3);
+  }
+  if (wrote === false) {
+    bgaToast('修改规则失败：' + (writeErr || '平台拒绝了本次写入'), 'error');
+    bgaLogLine('[bga-fanout] 规则写入失败：' + (writeErr || 'rejected'));
+    // 重读一遍：界面必须显示"平台里现在到底是什么"，不能留着我们改过的假象。
+    try { bgaReadViaRule(); } catch (e4) { /* 忽略 */ }
+    bgaBump();
+    return st.viaRule;
+  }
+
+  // 写成功：以平台回读为准（表格里的六个数必须和规则面板一致）。
+  try { bgaReadViaRule(); } catch (e5) { /* 忽略：读失败也只是显示不出新值 */ }
+  var now = st.viaRule || {};
+  var m = now.mm || {};
+  var msg = '设计规则已更新：盘径 ' + bgaMmText(m.diMin) + ' / ' + bgaMmText(m.diDef) + ' / ' +
+    bgaMmText(m.diMax) + ' mm，孔径 ' + bgaMmText(m.hoMin) + ' / ' + bgaMmText(m.hoDef) + ' / ' +
+    bgaMmText(m.hoMax) + ' mm，请重跑 DRC';
   bgaToast(msg, 'success');
   bgaLogLine('[bga-fanout] ' + msg + '（规则节点 ' + (now.path || '?') + '）');
   bgaBump();
@@ -1352,7 +1575,8 @@ function bgaUndoLastApply() {
  * script space 上）。每次开窗重装一遍：状态挂在 eda 上，重入后引用换成新一份即可。
  * apply 自 0.2.0 起安装（Task 7 写入图元）；undoLast 自 0.2.3 起安装；
  * lowerRule 自 0.2.4 起安装（只由弹窗按钮显式调用，绝不自动改规则）；
- * resize 自 0.2.5 起安装（顶栏折叠按钮改窗口高度，失败只记日志）。 */
+ * resize 自 0.2.5 起安装（顶栏折叠按钮改窗口高度，失败只记日志）；
+ * writeRule 自 0.3.0 起安装（表格六项逐项写回，同样只由按钮触发）。 */
 function bgaInstallActions() {
   var st = bgaState();
   st.actions = {
@@ -1364,6 +1588,7 @@ function bgaInstallActions() {
     apply: bgaApply,
     undoLast: bgaUndoLastApply,
     lowerRule: bgaLowerRuleToParams,
+    writeRule: bgaWriteViaRule,
     resize: bgaResizeFrame
   };
   return st.actions;

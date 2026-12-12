@@ -23,6 +23,12 @@ function extractHelpers() {
   assert.ok(/function\s+bgaFindViaRuleNode/.test(code), '标记块里没有 bgaFindViaRuleNode');
   assert.ok(/function\s+bgaRuleCeiling/.test(code), '标记块里没有 bgaRuleCeiling');
   assert.ok(/BGA_RULE_MAX_DEPTH\s*=\s*8/.test(code), '标记块里没有 BGA_RULE_MAX_DEPTH = 8');
+  // 0.3.0：六项换算与校验也要能单测（界面表格与沙箱共用同一套语义）
+  assert.ok(/function\s+bgaRuleRadiusToDiaMm/.test(code), '标记块里没有 bgaRuleRadiusToDiaMm');
+  assert.ok(/function\s+bgaRuleDiaMmToRadius/.test(code), '标记块里没有 bgaRuleDiaMmToRadius');
+  assert.ok(/function\s+bgaRuleSnapshot/.test(code), '标记块里没有 bgaRuleSnapshot');
+  assert.ok(/function\s+bgaRuleCheck/.test(code), '标记块里没有 bgaRuleCheck');
+  assert.ok(/function\s+bgaValidateRuleField/.test(code), '标记块里没有 bgaValidateRuleField');
   return code;
 }
 
@@ -151,6 +157,94 @@ test('入参不合法时返回 null（没有器件就不报假的几何上限）
   assert.strictEqual(R.bgaRuleCeiling(-0.8, 0.195, 0.15), null);
   assert.strictEqual(R.bgaRuleCeiling(NaN, 0.195, 0.15), null);
   assert.strictEqual(R.bgaRuleCeiling('0.8', 0.195, 0.15), null, '字符串不该被悄悄当成数字');
+});
+
+console.log('\nbgaRuleSnapshot / 六项换算（0.3.0）');
+
+// 0.3.0 起规则六项全表化：规则里存的是**半径（mil）**，界面上一律 mm **直径**。
+// 换算只有一处口径 dia_mm = radius_mil × 2 × 0.0254，写回严格反算。
+
+test('半径 mil ↔ 直径 mm 严格互逆（六项真实值 + 非法入参 null）', () => {
+  const mils = [9.8425, 12.0079, 393.7, 5.9055, 6.0039, 248];
+  mils.forEach((r) => {
+    const dia = R.bgaRuleRadiusToDiaMm(r);
+    near(R.bgaRuleDiaMmToRadius(dia), r, 1e-12, 'round trip ' + r);
+  });
+  // 真机 0.8mm pitch 板：9.8425 mil 半径 -> 0.5mm 盘径；5.9055 -> 0.3mm 孔径
+  near(R.bgaRuleRadiusToDiaMm(9.8425), 0.5, 1e-5, '9.8425 mil');
+  near(R.bgaRuleRadiusToDiaMm(5.9055), 0.3, 1e-5, '5.9055 mil');
+  // 写回方向：mm 直径 -> mil 半径（0.4 -> 7.874015…，0.2 -> 3.937007…）
+  near(R.bgaRuleDiaMmToRadius(0.4), 7.874015748031496, 1e-12, '0.4 mm');
+  near(R.bgaRuleDiaMmToRadius(0.2), 3.937007874015748, 1e-12, '0.2 mm');
+  // 非数值一律 null：不许把 undefined/NaN 当 0 写成"下限 0"
+  [undefined, null, '9.8', NaN, Infinity].forEach((v) => {
+    assert.strictEqual(R.bgaRuleRadiusToDiaMm(v), null, 'radius->dia ' + String(v));
+    assert.strictEqual(R.bgaRuleDiaMmToRadius(v), null, 'dia->radius ' + String(v));
+  });
+});
+
+test('bgaRuleSnapshot：raw 原样 + mm 是直径，缺字段记 null', () => {
+  const snap = R.bgaRuleSnapshot(viaRuleContext());
+  assert.strictEqual(Object.keys(snap.raw).join(','),
+    'minRadius,defRadius,maxRadius,minInner,defInner,maxInner');
+  assert.strictEqual(Object.keys(snap.mm).join(','), 'diMin,diDef,diMax,hoMin,hoDef,hoMax');
+  assert.strictEqual(snap.raw.minRadius, 9.8425, 'raw 被换算过就不是"原样"了');
+  assert.strictEqual(snap.raw.maxInner, 248);
+  near(snap.mm.diMin, 0.5, 1e-5, 'diMin');
+  near(snap.mm.diDef, 0.61, 1e-4, 'diDef');
+  near(snap.mm.diMax, 20.0, 1e-4, 'diMax');      // 393.7 mil 半径 = 787.4 mil 直径
+  near(snap.mm.hoMin, 0.3, 1e-5, 'hoMin');
+  near(snap.mm.hoDef, 0.305, 1e-4, 'hoDef');
+  near(snap.mm.hoMax, 12.5984, 1e-4, 'hoMax');   // 248 mil 半径 = 496 mil 直径
+
+  // 缺字段记 null（界面显示"—"），不拿 0 冒充
+  const partial = R.bgaRuleSnapshot({ minRadius: 9.8425, minInner: 5.9055 });
+  assert.strictEqual(partial.raw.maxRadius, null);
+  assert.strictEqual(partial.mm.diMax, null);
+  assert.strictEqual(R.bgaRuleSnapshot(null).mm.diMin, null);
+});
+
+test('bgaRuleCheck：六项齐全且自洽才通过，五类违规各自一句', () => {
+  const base = { diMin: 0.5, diDef: 0.61, diMax: 20, hoMin: 0.3, hoDef: 0.305, hoMax: 12.5984 };
+  const with_ = (o) => Object.assign({}, base, o);
+  assert.strictEqual(R.bgaRuleCheck(base), null, '合规值被拒了');
+  assert.strictEqual(R.bgaRuleCheck({}), '过孔规则六项都必须填入大于 0 的数值');
+  assert.strictEqual(R.bgaRuleCheck(with_({ diMin: 0 })), '过孔规则六项都必须填入大于 0 的数值');
+  assert.strictEqual(R.bgaRuleCheck(with_({ hoMax: -1 })), '过孔规则六项都必须填入大于 0 的数值');
+  assert.strictEqual(R.bgaRuleCheck(with_({ diMin: 0.6, diDef: 0.5 })), '盘径最小值不能大于默认盘径');
+  assert.strictEqual(R.bgaRuleCheck(with_({ diDef: 0.5, diMax: 0.4 })), '默认盘径不能大于盘径最大值');
+  assert.strictEqual(R.bgaRuleCheck(with_({ hoMin: 0.4, hoDef: 0.3 })), '孔径最小值不能大于默认孔径');
+  assert.strictEqual(R.bgaRuleCheck(with_({ hoDef: 0.4, hoMax: 0.35 })), '默认孔径不能大于孔径最大值');
+  assert.strictEqual(R.bgaRuleCheck(with_({ diMin: 0.3 })), '盘径最小值必须大于孔径最小值');
+  assert.strictEqual(R.bgaRuleCheck(with_({ diMin: 0.302, diDef: 0.305 })), '默认盘径必须大于默认孔径');
+  assert.strictEqual(R.bgaRuleCheck(with_({ diMax: 12.5984 })), '盘径最大值必须大于孔径最大值');
+});
+
+test('bgaValidateRuleField：单格校验（合法 / min>def / max<def / 盘径≤孔径）', () => {
+  const base = { diMin: 0.5, diDef: 0.61, diMax: 20, hoMin: 0.3, hoDef: 0.305, hoMax: 12.5984 };
+  const others = (skip) => {
+    const o = Object.assign({}, base);
+    delete o[skip];
+    return o;
+  };
+  // 合法：界面据此置 dirty 并点亮「同步」
+  assert.strictEqual(R.bgaValidateRuleField(0.4, 'diMin', others('diMin')), null);
+  assert.strictEqual(R.bgaValidateRuleField(0.2, 'hoMin', others('hoMin')), null);
+  assert.strictEqual(R.bgaValidateRuleField(0.7, 'diDef', others('diDef')), null);
+  // min > def（界面：立刻回滚 + "最小盘径不能大于默认值"）
+  assert.strictEqual(R.bgaValidateRuleField(0.7, 'diMin', others('diMin')), '不能大于默认值');
+  // max < def（同样回滚，不自动把默认值也降下去）
+  assert.strictEqual(R.bgaValidateRuleField(0.5, 'diMax', others('diMax')), '不能小于默认值');
+  assert.strictEqual(R.bgaValidateRuleField(0.2, 'hoMax', others('hoMax')), '不能小于默认值');
+  // 盘径 ≤ 孔径：两个方向各一句
+  assert.strictEqual(R.bgaValidateRuleField(0.3, 'diMin', others('diMin')), '必须大于最小孔径');
+  // 反方向（孔径格被改得比盘还大）：换一组"盘下限 0.302"的规则才够得着
+  assert.strictEqual(R.bgaValidateRuleField(0.303, 'hoMin',
+    { diMin: 0.302, diDef: 0.61, diMax: 20, hoDef: 0.305, hoMax: 12.5984 }), '必须小于最小盘径');
+  // 孔径链自身的单调性 + 非数值
+  assert.strictEqual(R.bgaValidateRuleField(0.4, 'hoMin', others('hoMin')), '不能大于默认值');
+  assert.strictEqual(R.bgaValidateRuleField(0, 'diDef', others('diDef')), '必须是大于 0 的数值');
+  assert.strictEqual(R.bgaValidateRuleField(NaN, 'hoMax', others('hoMax')), '必须是大于 0 的数值');
 });
 
 console.log('\n' + passed + ' passed');

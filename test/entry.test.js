@@ -1827,6 +1827,199 @@ async function main() {
     assert.ok(st.warning.indexOf('过孔盘径大于焊盘直径，盘中孔会溢出焊盘边缘') >= 0, String(st.warning));
   });
 
+  // ============ Task 13（0.3.0）：过孔规则六项全表化 ============
+  // 规则节点六个字段全是**半径（mil）**：minRadius/defRadius/maxRadius（盘径）、
+  // minInner/defInner/maxInner（孔径）。界面上一律是 mm **直径**：
+  //   dia_mm = radius_mil × 2 × 0.0254，写回时严格反算（0.4mm -> 7.874015…mil）。
+  // 写入只由弹窗按钮显式触发，沙箱这边还有第二道校验（防程序化调用绕过 UI）。
+
+  await test('bgaReadViaRule：六项全读（raw 半径 mil / mm 直径），旧别名仍在', function () {
+    const { ctx, fake } = load({ frame: 'show', ruleConfig: makeRuleConfig() });
+    const rule = ctx.bgaReadViaRule();
+
+    assert.strictEqual(rule.ok, true);
+    assert.strictEqual(rule.path, 'RULE/RADIUS/viaSize.ruleContext', 'path=' + rule.path);
+    // raw 是规则里原样的半径（mil），一个数都不许被"顺手换算"掉
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(rule.raw)), {
+      minRadius: 9.8425, defRadius: 12.0079, maxRadius: 393.7,
+      minInner: 5.9055, defInner: 6.0039, maxInner: 248
+    });
+
+    const mm = rule.mm;
+    assert.ok(Math.abs(mm.diMin - 0.5) < 1e-5, 'diMin=' + mm.diMin);
+    assert.ok(Math.abs(mm.diDef - 0.61) < 1e-4, 'diDef=' + mm.diDef);
+    // 393.7 mil 半径 = 787.4 mil 直径 = 20 mm（任务书里的 5.0 是另一组上限，见下）
+    assert.ok(Math.abs(mm.diMax - 20.0) < 1e-4, 'diMax=' + mm.diMax);
+    assert.ok(Math.abs(mm.hoMin - 0.3) < 1e-5, 'hoMin=' + mm.hoMin);
+    assert.ok(Math.abs(mm.hoDef - 0.305) < 1e-4, 'hoDef=' + mm.hoDef);
+    assert.ok(Math.abs(mm.hoMax - 12.5984) < 1e-4, 'hoMax=' + mm.hoMax);
+
+    // 0.2.x 的四个别名还在，值就是 mm 直径（旧调用点与规则冲突检查不用改）
+    assert.strictEqual(rule.minDiaMm, mm.diMin);
+    assert.strictEqual(rule.minHoleMm, mm.hoMin);
+    assert.strictEqual(rule.maxDiaMm, mm.diMax);
+    assert.strictEqual(rule.maxHoleMm, mm.hoMax);
+    assert.strictEqual(fake.calls.toasts.length, 0, '只读规则不该弹提示');
+
+    // 上限也走同一条换算：maxRadius 98.425 / maxInner 59.055 mil -> 5.0 / 3.0 mm
+    const upper = load({
+      frame: 'show',
+      ruleConfig: makeRuleConfig({ maxRadius: 98.425, maxInner: 59.055 })
+    });
+    const up = upper.ctx.bgaReadViaRule().mm;
+    assert.ok(Math.abs(up.diMax - 5.0) < 1e-4, 'diMax=' + up.diMax);
+    assert.ok(Math.abs(up.hoMax - 3.0) < 1e-4, 'hoMax=' + up.hoMax);
+  });
+
+  await test('bgaWriteViaRule：只写给出的字段（0.4/0.2 -> 7.874/3.937 mil 半径），overwrite 恰好一次', function () {
+    const cfg = { frame: 'show', ruleConfig: makeRuleConfig() };
+    const { ctx, fake } = load(cfg);
+    ctx.bgaReadViaRule();
+    // 弹窗只认 actions.writeRule
+    assert.strictEqual(ctx.bgaInstallActions().writeRule, ctx.bgaWriteViaRule, 'actions.writeRule 没装上');
+
+    const res = ctx.bgaWriteViaRule({ diMin: 0.4, hoMin: 0.2 });
+    assert.strictEqual(fake.calls.ruleWrites.length, 1, 'overwrite 调用次数 ' + fake.calls.ruleWrites.length);
+    const rc = fake.calls.ruleWrites[0]['RULE/RADIUS/viaSize'].ruleContext;
+    assert.ok(Math.abs(rc.minRadius - 0.4 / 2 / 0.0254) < 1e-12, 'minRadius=' + rc.minRadius);
+    assert.ok(Math.abs(rc.minInner - 0.2 / 2 / 0.0254) < 1e-12, 'minInner=' + rc.minInner);
+    // 精确值：7.874015… / 3.937007…（写回的是半径，不是直径）
+    assert.ok(Math.abs(rc.minRadius - 7.874015748031496) < 1e-9, 'minRadius 不是 7.874015…');
+    assert.ok(Math.abs(rc.minInner - 3.937007874015748) < 1e-9, 'minInner 不是 3.937007…');
+
+    // 没给的四个字段一个都不许动
+    assert.strictEqual(rc.defRadius, 12.0079, 'defRadius 被无谓改动了');
+    assert.strictEqual(rc.defInner, 6.0039, 'defInner 被无谓改动了');
+    assert.strictEqual(rc.maxRadius, 393.7, 'maxRadius 被无谓改动了');
+    assert.strictEqual(rc.maxInner, 248, 'maxInner 被无谓改动了');
+
+    // 写成功后以平台回读为准
+    assert.strictEqual(res.ok, true);
+    assert.ok(Math.abs(res.mm.diMin - 0.4) < 1e-9, 'res.mm.diMin=' + res.mm.diMin);
+    assert.ok(Math.abs(res.mm.hoMin - 0.2) < 1e-9, 'res.mm.hoMin=' + res.mm.hoMin);
+    const toast = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(toast.type, 'success', toast.msg);
+    assert.ok(toast.msg.indexOf('设计规则已更新') === 0, toast.msg);
+  });
+
+  await test('bgaWriteViaRule 校验：min > def / max < def / 值未变 -> 一个字都不写', function () {
+    const { ctx, fake } = load({ frame: 'show', ruleConfig: makeRuleConfig() });
+    ctx.bgaReadViaRule();
+    const st = fake.eda.__bgaFanout;
+    const rootBefore = JSON.stringify(st.ruleRoot);
+
+    // 1) 盘径最小 0.6 > 默认 0.5：拒绝（不静默重排）
+    ctx.bgaWriteViaRule({ diMin: 0.6, diDef: 0.5 });
+    assert.strictEqual(fake.calls.ruleWrites.length, 0, 'min > def 却写了');
+    let errs = fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(errs.length, 1, JSON.stringify(fake.calls.toasts));
+    assert.ok(errs[0].msg.indexOf('最小盘径不能大于默认值') >= 0, errs[0].msg);
+    assert.strictEqual(JSON.stringify(st.ruleRoot), rootBefore, '校验没过却改了 ruleRoot');
+
+    // 2) 盘径最大降到默认之下：同样拒绝，绝不"自动把默认值也降下去"
+    fake.calls.toasts.length = 0;
+    ctx.bgaWriteViaRule({ diMax: 0.5 });
+    assert.strictEqual(fake.calls.ruleWrites.length, 0, 'max < def 却写了');
+    errs = fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(errs.length, 1, JSON.stringify(fake.calls.toasts));
+    assert.ok(errs[0].msg.indexOf('最大盘径不能小于默认值') >= 0, errs[0].msg);
+
+    // 3) 孔径最大降到默认之下：同样拒绝
+    fake.calls.toasts.length = 0;
+    ctx.bgaWriteViaRule({ hoMax: 0.2 });
+    assert.strictEqual(fake.calls.ruleWrites.length, 0, 'hoMax < hoDef 却写了');
+    assert.ok(fake.calls.toasts[0].msg.indexOf('最大孔径不能小于默认值') >= 0, fake.calls.toasts[0].msg);
+
+    // 4) 值没变（传的就是规则里的精确值）：不写，只一条 info
+    fake.calls.toasts.length = 0;
+    ctx.bgaWriteViaRule({ diMin: st.viaRule.mm.diMin });
+    assert.strictEqual(fake.calls.ruleWrites.length, 0, '值没变却写了');
+    assert.strictEqual(fake.calls.toasts.length, 1, JSON.stringify(fake.calls.toasts));
+    assert.strictEqual(fake.calls.toasts[0].msg, '规则值未变化，未写入');
+    assert.strictEqual(fake.calls.toasts[0].type, 'info');
+    assert.strictEqual(JSON.stringify(st.ruleRoot), rootBefore);
+  });
+
+  await test('bgaWriteViaRule 校验：孔比盘大 -> 不写 + error（含任务书用例 hoMin 0.35 / diMin 0.3）', function () {
+    const { ctx, fake } = load({ frame: 'show', ruleConfig: makeRuleConfig() });
+    ctx.bgaReadViaRule();
+    const st = fake.eda.__bgaFanout;
+
+    // 1) 任务书用例：0.35 既越过 hoDef 0.305、又比 0.3 的盘还大
+    ctx.bgaWriteViaRule({ hoMin: 0.35, diMin: 0.3 });
+    assert.strictEqual(fake.calls.ruleWrites.length, 0, '孔比盘大却写了');
+    let errs = fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(errs.length, 1, JSON.stringify(fake.calls.toasts));
+
+    // 2) 只违反"盘 > 孔"：diMin 取规则里的孔径下限（两者相等也不行，必须严格大于）
+    fake.calls.toasts.length = 0;
+    ctx.bgaWriteViaRule({ diMin: st.viaRule.mm.hoMin });
+    assert.strictEqual(fake.calls.ruleWrites.length, 0, '盘不大于孔却写了');
+    errs = fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(errs.length, 1, JSON.stringify(fake.calls.toasts));
+    assert.ok(errs[0].msg.indexOf('最小盘径必须大于最小孔径') >= 0, errs[0].msg);
+
+    // 3) 孔径最小越过默认孔径：同样拒绝（孔径链也要 最小 ≤ 默认 ≤ 最大）
+    fake.calls.toasts.length = 0;
+    ctx.bgaWriteViaRule({ hoMin: 0.31 });
+    assert.strictEqual(fake.calls.ruleWrites.length, 0, 'hoMin > hoDef 却写了');
+    assert.ok(fake.calls.toasts[0].msg.indexOf('最小孔径不能大于默认值') >= 0, fake.calls.toasts[0].msg);
+
+    // 4) 非数值 / 0 / 负数一律拒绝
+    fake.calls.toasts.length = 0;
+    ctx.bgaWriteViaRule({ diMin: 'abc' });
+    ctx.bgaWriteViaRule({ hoMax: 0 });
+    ctx.bgaWriteViaRule({ diDef: -1 });
+    assert.strictEqual(fake.calls.ruleWrites.length, 0, '非法数值却写了');
+    const allErr = fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(allErr.length, 3, JSON.stringify(fake.calls.toasts));
+    assert.ok(allErr[1].msg.indexOf('必须是大于 0 的数值') >= 0, allErr[1].msg);
+  });
+
+  await test('bgaWriteViaRule：读不到规则 -> 空操作 + error；空 edits 也不写', function () {
+    const noNode = load({
+      frame: 'show',
+      ruleConfig: { 'RULE/RADIUS/trackWidth': { ruleContext: { minWidth: 0.1 } } }
+    });
+    noNode.ctx.bgaReadViaRule();
+    const r1 = noNode.ctx.bgaWriteViaRule({ diMin: 0.4 });
+    assert.strictEqual(r1.ok, false, '读不到规则时返回的应该是 ok:false 的快照');
+    assert.strictEqual(noNode.fake.calls.ruleWrites.length, 0, '读不到规则却写了');
+    const errs = noNode.fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(errs.length, 1, JSON.stringify(noNode.fake.calls.toasts));
+    assert.ok(errs[0].msg.indexOf('读不到过孔规则') === 0, errs[0].msg);
+
+    // 空 edits / null：不写、只一条 info（"没有改动"不是错误）
+    const ok = load({ frame: 'show', ruleConfig: makeRuleConfig() });
+    ok.ctx.bgaReadViaRule();
+    ok.ctx.bgaWriteViaRule({});
+    ok.ctx.bgaWriteViaRule(null);
+    assert.strictEqual(ok.fake.calls.ruleWrites.length, 0, '空 edits 却写了');
+    assert.strictEqual(ok.fake.calls.toasts.length, 2, JSON.stringify(ok.fake.calls.toasts));
+    assert.ok(ok.fake.calls.toasts.every(function (t) { return t.type === 'info'; }));
+  });
+
+  await test('bgaWriteViaRule：overwrite 拒绝 -> error toast，重读后仍是平台旧值', function () {
+    const cfg = { frame: 'show', ruleConfig: makeRuleConfig(), ruleWriteThrows: true };
+    const { ctx, fake } = load(cfg);
+    const before = ctx.bgaReadViaRule().mm;
+    const st = fake.eda.__bgaFanout;
+
+    ctx.bgaWriteViaRule({ diMin: 0.4, diDef: 0.4 });
+    assert.strictEqual(fake.calls.ruleWrites.length, 1, '没有真的尝试写入');
+    const errs = fake.calls.toasts.filter(function (t) { return t.type === 'error'; });
+    assert.strictEqual(errs.length, 1, JSON.stringify(fake.calls.toasts));
+    assert.ok(errs[0].msg.indexOf('修改规则失败') === 0, errs[0].msg);
+
+    // 写失败必须重读：状态里还是平台里的旧值（不是我们想写的 0.4）
+    assert.strictEqual(st.viaRule.ok, true, '写失败后没有重读');
+    assert.ok(Math.abs(st.viaRule.mm.diMin - before.diMin) < 1e-12, 'diMin=' + st.viaRule.mm.diMin);
+    assert.ok(Math.abs(st.viaRule.mm.diMin - 0.5) < 1e-5, '写失败后应显示 0.5mm');
+    assert.ok(Math.abs(st.viaRule.mm.diDef - before.diDef) < 1e-12, 'diDef=' + st.viaRule.mm.diDef);
+    assert.strictEqual(fake.calls.logs.some(function (s) { return s.indexOf('规则写入失败') >= 0; }),
+      true, '写失败没有进日志');
+  });
+
   console.log('\n' + passed + ' passed');
 }
 
