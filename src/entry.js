@@ -2449,6 +2449,7 @@ function bgaEcoReasonText(res) {
     'dangling': '牺牲者网络在窗口里有悬空的铜皮（重布接不回去）',
     'multi-layer': '牺牲者网络在窗口内跨层换线（本轮不换层、不新打过孔）',
     'unroutable': '窗口内重布不出路',
+    'budget': '搜索预算用尽（板子太密或窗口太大），没有重布完',
     'drc': '窗口内间距校验未过',
     'broken': '连通性被破坏',
     'outside': '窗口外发生了变化',

@@ -35,4 +35,15 @@ function loadEco(files) {
   return out;
 }
 
-module.exports = { loadEco: loadEco, plain: plain, ROOT: ROOT, ECO_FILES: ECO_FILES };
+// 主 realm 加载（不经 vm）：只给性能试跑用。vm 上下文里类型化数组访问会慢一个量级，
+// 在那里量出来的耗时不代表真实引擎；正确性测试仍用 loadEco（隔离 + 验证不依赖全局）。
+function loadEcoMain(files) {
+  const list = files || ECO_FILES.filter(function (f) { return fs.existsSync(path.join(ROOT, 'src', f)); });
+  const src = list.map(function (f) { return fs.readFileSync(path.join(ROOT, 'src', f), 'utf8'); }).join('\n');
+  const out = { __files: list };
+  const fn = new Function('ECO_EXPORT', src + '\nreturn null;');   // eslint-disable-line no-new-func
+  fn(function (name, obj) { Object.keys(obj).forEach(function (k) { out[k] = obj[k]; }); });
+  return out;
+}
+
+module.exports = { loadEco: loadEco, loadEcoMain: loadEcoMain, plain: plain, ROOT: ROOT, ECO_FILES: ECO_FILES };

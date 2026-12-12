@@ -238,6 +238,8 @@ function ecoOctile(dx, dy) {
 }
 
 // sources: 起点格点下标数组（多源）；dstCell: 终点格点下标。
+// o.heuristicWeight：启发式权重（缺省 1 = 标准 A*）。大于 1 时展开的格点少得多，
+// 代价是路径可能比最优长一点（上限 w 倍）—— 每段路径都有精确间距校验，这里只影响绕路的形状。
 // 返回 { ok, path:[格点下标，从起点到终点], cost, expanded } 或 { ok:false, reason, expanded }。
 function ecoAStar(mask, prox, hintPen, sources, dstCell, o) {
   var nx = mask.nx, ny = mask.ny, g = mask.g, data = mask.data;
@@ -247,6 +249,7 @@ function ecoAStar(mask, prox, hintPen, sources, dstCell, o) {
   var dstX = dstCell % nx, dstY = (dstCell - dstX) / nx;
   var bend = (o.bendCost === undefined) ? 0.1 : o.bendCost;
   var hintW = (o.hintWeight === undefined) ? 1 : o.hintWeight;
+  var hW = (o.heuristicWeight === undefined) ? 1 : o.heuristicWeight;
   var maxExpand = o.maxExpand || 400000;
   var i, k;
   for (i = 0; i < sources.length; i++) {
@@ -256,7 +259,7 @@ function ecoAStar(mask, prox, hintPen, sources, dstCell, o) {
     dirArr[s] = -1;
     stamp[s] = sid;
     var sx = s % nx, sy = (s - sx) / nx;
-    ecoHeapPush(heap, ecoOctile(Math.abs(sx - dstX), Math.abs(sy - dstY)) * g, s);
+    ecoHeapPush(heap, hW * ecoOctile(Math.abs(sx - dstX), Math.abs(sy - dstY)) * g, s);
   }
   var expanded = 0;
   var found = false;
@@ -266,7 +269,7 @@ function ecoAStar(mask, prox, hintPen, sources, dstCell, o) {
     if (cur === dstCell) { found = true; break; }
     var cx = cur % nx, cy = (cur - cx) / nx;
     // 同一格点可能以更小的 g 重新入堆：旧的条目 f 偏大，直接跳过。
-    if (cf > gArr[cur] + ecoOctile(Math.abs(cx - dstX), Math.abs(cy - dstY)) * g + 1e-9) { continue; }
+    if (cf > gArr[cur] + hW * ecoOctile(Math.abs(cx - dstX), Math.abs(cy - dstY)) * g + 1e-9) { continue; }
     expanded++;
     if (expanded > maxExpand) { return { ok: false, reason: 'max-expand', expanded: expanded }; }
     var cdir = dirArr[cur];
@@ -287,7 +290,7 @@ function ecoAStar(mask, prox, hintPen, sources, dstCell, o) {
       gArr[nb] = ng;
       par[nb] = cur;
       dirArr[nb] = k;
-      ecoHeapPush(heap, ng + ecoOctile(Math.abs(x2 - dstX), Math.abs(y2 - dstY)) * g, nb);
+      ecoHeapPush(heap, ng + hW * ecoOctile(Math.abs(x2 - dstX), Math.abs(y2 - dstY)) * g, nb);
     }
   }
   if (!found) { return { ok: false, reason: 'no-path', expanded: expanded }; }
@@ -295,6 +298,43 @@ function ecoAStar(mask, prox, hintPen, sources, dstCell, o) {
   for (var c = dstCell; c !== -1; c = par[c]) { path.push(c); }
   path.reverse();
   return { ok: true, path: path, cost: gArr[dstCell], expanded: expanded };
+}
+
+// 从 sources 出发能不能走到 dstCell（与 A* 同一套邻接规则：八方向、斜走不擦角）。
+// BFS 用类型化数组当队列，比带堆的 A* 快一个量级：证明"无路可走"不必让 A* 把整片区域搜完。
+// 返回 { reachable, visited }。
+var ecoBfs = { size: 0, queue: null };
+
+function ecoReachable(mask, sources, dstCell) {
+  var nx = mask.nx, ny = mask.ny, data = mask.data;
+  var size = nx * ny;
+  if (ecoBfs.size !== size) { ecoBfs.size = size; ecoBfs.queue = new Int32Array(size); }
+  var queue = ecoBfs.queue;
+  var S = ecoSearchArrays(size);
+  var sid = S.sid, stamp = S.stamp;
+  var head = 0, tail = 0;
+  var i, k;
+  for (i = 0; i < sources.length; i++) {
+    if (stamp[sources[i]] === sid) { continue; }
+    stamp[sources[i]] = sid;
+    queue[tail++] = sources[i];
+  }
+  while (head < tail) {
+    var cur = queue[head++];
+    if (cur === dstCell) { return { reachable: true, visited: tail }; }
+    var cx = cur % nx, cy = (cur - cx) / nx;
+    for (k = 0; k < 8; k++) {
+      var d = ECO_DIRS[k];
+      var x2 = cx + d[0], y2 = cy + d[1];
+      if (x2 < 0 || x2 >= nx || y2 < 0 || y2 >= ny) { continue; }
+      var nb = y2 * nx + x2;
+      if (data[nb] || stamp[nb] === sid) { continue; }
+      if (d[0] !== 0 && d[1] !== 0 && (data[cy * nx + x2] || data[y2 * nx + cx])) { continue; }
+      stamp[nb] = sid;
+      queue[tail++] = nb;
+    }
+  }
+  return { reachable: false, visited: tail };
 }
 
 /* ---------------- 端子、折线化与精确校验 ---------------- */
@@ -432,8 +472,10 @@ function ecoRouteCore(obstacles, sources, dst, o) {
     staticHash = ecoHashOf(obs, Math.max(0.5, 4 * o.grid));
   }
   ecoStampObstacles(mask, obs, layer, width, clearance);
-  var prox = ecoProxField(mask);
-  var hintPen = ecoHintField(mask, o.hint, o.hintRadius || 12);
+  // 贴边场与 hint 场是 O(格数) 的一次性预处理：能复用就复用（固定屏蔽图的贴边场、
+  // 同一个块内多次增量路由的 hint 场），否则现算。
+  var prox = (o.fixed && o.fixed.prox) ? o.fixed.prox : ecoProxField(mask);
+  var hintPen = o.hintField || ecoHintField(mask, o.hint, o.hintRadius || 12);
   var dstCell = ecoAnchorCell(mask, dst);
   if (dstCell < 0) { return { ok: false, reason: 'dst-blocked', segs: [], cells: [], cost: 0 }; }
   var srcCells = [];
@@ -454,8 +496,15 @@ function ecoRouteCore(obstacles, sources, dst, o) {
   keep[dstCell] = true;
   for (i = 0; i < srcCells.length; i++) { keep[srcCells[i]] = true; }
   for (;;) {
+    // 可达性预检：无路可走时直接收工，不让 A* 把整片区域搜完（密集板上那是几百毫秒一次）。
+    // BFS 访问一个格点大约只要 A* 展开一次的四分之一，按 1/4 折算进"搜索量"。
+    var reach = ecoReachable(mask, srcCells, dstCell);
+    var bfsCost = Math.round(reach.visited / 4);
+    if (!reach.reachable) {
+      return { ok: false, reason: 'no-path', segs: [], cells: [], cost: 0, expanded: bfsCost };
+    }
     var res = ecoAStar(mask, prox, hintPen, srcCells, dstCell, o);
-    if (!res.ok) { return { ok: false, reason: res.reason, segs: [], cells: [], cost: 0, expanded: res.expanded }; }
+    if (!res.ok) { return { ok: false, reason: res.reason, segs: [], cells: [], cost: 0, expanded: res.expanded + bfsCost }; }
     var pts = [];
     for (i = 0; i < res.path.length; i++) {
       var ix = res.path[i] % mask.nx, iy = (res.path[i] - ix) / mask.nx;
@@ -476,9 +525,9 @@ function ecoRouteCore(obstacles, sources, dst, o) {
       if (!ecoSegClear(segs[i], width, clearance, layer, dst.net || '', cand)) { bad = i; }
     }
     if (bad < 0) {
-      return { ok: true, segs: segs, cells: res.path, cost: res.cost, expanded: res.expanded, retries: retries };
+      return { ok: true, segs: segs, cells: res.path, cost: res.cost, expanded: res.expanded + bfsCost, retries: retries };
     }
-    if (retries >= ECO_MAX_RETRY) { return { ok: false, reason: 'validate', segs: [], cells: [], cost: 0, bad: bad }; }
+    if (retries >= ECO_MAX_RETRY) { return { ok: false, reason: 'validate', segs: [], cells: [], cost: 0, bad: bad, expanded: res.expanded + bfsCost }; }
     ecoBlockAlong(mask, segs[bad], keep);
     retries++;
   }
@@ -511,6 +560,7 @@ if (typeof ECO_EXPORT === 'function') {
     ecoHeapPush: ecoHeapPush,
     ecoHeapPop: ecoHeapPop,
     ecoAStar: ecoAStar,
+    ecoReachable: ecoReachable,
     ecoAnchorCell: ecoAnchorCell,
     ecoSimplify: ecoSimplify,
     ecoSegsFromPoints: ecoSegsFromPoints,

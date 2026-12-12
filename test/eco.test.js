@@ -643,6 +643,19 @@ test('多次运行结果一致（确定性）', () => {
   assert.deepStrictEqual(plain(a), plain(b));
 });
 
+test('搜索预算用尽：budget，不带任何改动', () => {
+  const fanout = makeFanout(4);
+  const board = makeBoard(fanout);
+  addBusH(board, 'BUS_0', 0.4, -5, 8);
+  const res = eco.ecoRun(board, fanout, Object.assign({}, OPTS, { maxExpandTotal: 1 }));
+  assert.strictEqual(res.ok, false);
+  assert.strictEqual(res.reason, 'budget');
+  assert.ok(Array.isArray(res.unroutable) && res.unroutable.length >= 1);
+  assert.strictEqual(res.unroutable[0].reason, 'budget');
+  assert.deepStrictEqual(plain(res.removed), []);
+  assert.deepStrictEqual(plain(res.added), []);
+});
+
 test('窗口过大时自动放粗栅格（格数上限保护），结果仍然通过校验', () => {
   const fanout = makeFanout(4);
   const board = makeBoard(fanout);

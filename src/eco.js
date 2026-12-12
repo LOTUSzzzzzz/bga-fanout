@@ -36,7 +36,7 @@ function ecoEmptyResult(reason) {
     contain: [],
     pourTouch: [],
     unroutable: null,
-    stats: { rippedNets: 0, removedSegs: 0, removedVias: 0, addedSegs: 0, addedVias: 0, movedLen: 0, rounds: 0 },
+    stats: { rippedNets: 0, removedSegs: 0, removedVias: 0, addedSegs: 0, addedVias: 0, movedLen: 0, rounds: 0, expanded: 0 },
     reason: reason || null
   };
 }
@@ -211,16 +211,28 @@ function ecoCellPoint(window, g, cell) {
 }
 
 // 把一个块（多个端子）连成一棵树：增量多源 A*，每连上一个端子就把路径上的格点并进树里。
-function ecoRouteBlock(job, dyn, fixed, window, gridStep) {
+// remain：这次调用还能花掉的搜索量（总预算减去已花掉的）；undefined = 不限。
+function ecoRouteBlock(job, dyn, fixed, window, gridStep, remain) {
   var o = {
     window: window, grid: gridStep, layer: job.layer, width: job.width, clearance: job.clearance,
-    fixed: fixed, hint: job.hint, maxExpand: job.maxExpand
+    fixed: fixed, hint: job.hint, maxExpand: job.maxExpand, heuristicWeight: job.heuristicWeight,
+    // hint 场只与固定屏蔽图的尺寸和这个块的端子有关：一个块里多次增量路由共用一份
+    hintField: ecoHintField(fixed.mask, job.hint, 12)
   };
+  var left = (remain === undefined) ? Infinity : remain;
   var tree = [job.terminals[0]];
   var segs = [];
+  var expanded = 0;
   for (var i = 1; i < job.terminals.length; i++) {
+    o.maxExpand = Math.max(1, Math.min(job.maxExpand, left));
     var res = ecoRouteTree(dyn, tree, job.terminals[i], o);
-    if (!res.ok) { return { ok: false, reason: res.reason, at: i }; }
+    expanded += (res.expanded || 0);
+    left -= (res.expanded || 0);
+    if (!res.ok) {
+      // 预算耗尽导致的中断统一报 budget，不让上层把它当成"无路可走"
+      var why = (res.reason === 'max-expand' && left <= 0) ? 'budget' : res.reason;
+      return { ok: false, reason: why, at: i, expanded: expanded };
+    }
     for (var k = 0; k < res.segs.length; k++) {
       segs.push({
         net: job.net, layer: job.layer, w: job.width,
@@ -232,7 +244,7 @@ function ecoRouteBlock(job, dyn, fixed, window, gridStep) {
       tree.push({ x: pt.x, y: pt.y, r: 0, net: job.net });
     }
   }
-  return { ok: true, segs: segs };
+  return { ok: true, segs: segs, expanded: expanded };
 }
 
 function ecoSegBBox(seg) {
@@ -268,7 +280,7 @@ function ecoRun(board, fanout, opts) {
   var defaultWidth = (typeof rules.trackWidth === 'number') ? rules.trackWidth : 0.15;
   var perNet = opts.perNet || {};
   var gridStep = opts.grid || 0.05;
-  var maxRounds = opts.maxRounds || 20;
+  var maxRounds = opts.maxRounds || 8;
   var topLayer = opts.topLayer || ECO_TOP_LAYER;
   var i, j, k;
 
@@ -295,7 +307,9 @@ function ecoRun(board, fanout, opts) {
     cells = ecoGridDims(window, gridStep);
   }
   res.grid = gridStep;
-  var maxExpand = opts.maxExpand || Math.max(200000, 4 * cells.nx * cells.ny);
+  var maxExpand = opts.maxExpand || Math.max(200000, 2 * cells.nx * cells.ny);
+  // 加权 A*：大窗口里展开的格点少得多；路径略长于最优，但每一段都有精确间距校验。
+  var heuristicWeight = opts.heuristicWeight || 1.3;
 
   // 2. 冲突与牺牲者
   var cls = ecoClassify(board, window);
@@ -371,10 +385,8 @@ function ecoRun(board, fanout, opts) {
   function fixedFor(layer, width, clr) {
     var key = layer + '|' + width + '|' + clr;
     if (!fixedCache[key]) {
-      fixedCache[key] = {
-        mask: ecoStampObstacles(ecoGridNew(window, gridStep), maskList, layer, width, clr),
-        hash: fixedHash
-      };
+      var fmask = ecoStampObstacles(ecoGridNew(window, gridStep), maskList, layer, width, clr);
+      fixedCache[key] = { mask: fmask, hash: fixedHash, prox: ecoProxField(fmask) };
     }
     return fixedCache[key];
   }
@@ -395,7 +407,7 @@ function ecoRun(board, fanout, opts) {
       for (k = 0; k < terms.length; k++) { hint.push({ x: terms[k].x, y: terms[k].y }); }
       jobs.push({
         id: 'j' + jobs.length, net: net, terminals: terms, layer: layer, width: width, clearance: clr,
-        hint: hint, maxExpand: maxExpand, order: 0, rips: 0
+        hint: hint, maxExpand: maxExpand, heuristicWeight: heuristicWeight, order: 0, rips: 0
       });
     }
   }
@@ -433,13 +445,18 @@ function ecoRun(board, fanout, opts) {
   //  - 拆过的任务记历史代价（rips），下一轮 rips 多的排前面 —— 避免同一个网络被反复拆、反复按原样布回；
   //  - 发生了拆线就算有进展（否则第一轮就会退出，协商永远不会发生）；
   //  - 没有任何已布网络可拆、或 rips 超过上限：真失败，立即判 unroutable，不白跑 maxRounds 轮。
-  var ECO_MAX_RIPS = 3;
+  var ECO_MAX_RIPS = 2;
   var jobById = Object.create(null);
   for (i = 0; i < jobs.length; i++) { jobById[jobs[i].id] = jobs[i]; }
   var routeOrder = [];
   var pending = jobs.slice();
   var round = 0;
   var failed = [];
+  // 搜索预算：证明"无路可走"要把整片可达区域搜完，密集板上每一轮都要花掉几百毫秒。
+  // 交互式工具不能把界面卡死几十秒，所以给总展开格数设上限；用尽就如实报 budget。
+  var budget = opts.maxExpandTotal || 1200000;
+  var spent = 0;
+  var outOfBudget = false;
   while (pending.length && round < maxRounds) {
     round++;
     pending.sort(function (a, b) { return (b.rips - a.rips) || (a.order - b.order); });
@@ -447,7 +464,9 @@ function ecoRun(board, fanout, opts) {
     var progress = false;
     for (i = 0; i < pending.length; i++) {
       var job = pending[i];
-      var r = ecoRouteBlock(job, dynamicFor(job.net), fixedFor(job.layer, job.width, job.clearance), window, gridStep);
+      if (spent >= budget) { job.fail = 'budget'; failed.push(job); outOfBudget = true; continue; }
+      var r = ecoRouteBlock(job, dynamicFor(job.net), fixedFor(job.layer, job.width, job.clearance), window, gridStep, budget - spent);
+      spent += (r.expanded || 0);
       if (r.ok) {
         routed[job.id] = { net: job.net, segs: r.segs };
         routeOrder.push(job.id);
@@ -455,6 +474,7 @@ function ecoRun(board, fanout, opts) {
         continue;
       }
       job.fail = r.reason;
+      if (r.reason === 'budget') { outOfBudget = true; }
       var blockers = ecoBlockersOf(job, routed, job.clearance + job.width + 0.3);
       if (!blockers.length && routeOrder.length) { blockers = [routeOrder[routeOrder.length - 1]]; }
       if (!blockers.length || job.rips >= ECO_MAX_RIPS) { failed.push(job); continue; }
@@ -476,8 +496,9 @@ function ecoRun(board, fanout, opts) {
   }
   if (!failed.length && pending.length) { failed = pending; }
   res.stats.rounds = round;
+  res.stats.expanded = spent;
   if (failed.length) {
-    res.reason = 'unroutable';
+    res.reason = outOfBudget ? 'budget' : 'unroutable';
     res.unroutable = failed.map(function (job) { return { net: job.net, reason: job.fail || 'no-path' }; });
     return res;
   }

@@ -74,8 +74,10 @@ opts = {
   perNet: { [net]: { width, clearance, protected } },   // protected = 不许拆；clearance = 这个网络自己的间距
   matchGroups: [ { name, nets: [...], tolerance } ],
   grid: 0.05,                      // 路由栅格；格数超过 250 万时自动放粗
-  maxRounds: 20,
-  maxExpand: undefined,            // A* 展开上限，缺省 max(20 万, 4 × 格数)
+  maxRounds: 8,                    // 拆线重连的轮数上限
+  maxExpand: undefined,            // 单次 A* 展开上限，缺省 max(20 万, 2 × 格数)
+  maxExpandTotal: 1200000,         // 全部重布的搜索量预算（按 A* 展开格数计），用尽报 budget
+  heuristicWeight: 1.3,            // 加权 A* 的启发式权重
   topLayer: 1
 }
 ```
@@ -101,7 +103,7 @@ result = {
   lockedNets / danglingNets / multiLayerNets: [ net, ... ] | undefined,
   stats:   { rippedNets, removedSegs, removedVias, addedSegs, addedVias, movedLen, rounds },
   reason:  null | 'input' | 'plan-conflict' | 'locked' | 'no-net' | 'protected-net' | 'dangling'
-                 | 'multi-layer' | 'unroutable' | 'drc' | 'broken' | 'outside' | 'contain' | 'length'
+                 | 'multi-layer' | 'unroutable' | 'budget' | 'drc' | 'broken' | 'outside' | 'contain' | 'length'
 }
 ```
 
@@ -153,7 +155,8 @@ ecoRouteTree(obstacles, tree, dst, o) → 同上（多源：tree 是已连通的
 - `obstacles`：`[{ shape, layers:[...] | null, net, clearance? }]`，与 `dst.net` 同网的会被忽略；障碍自带更大的 `clearance` 时按它的来。
 - `src` / `dst`：`{ x, y, r, net }`（r 为端子半径）。
 - `o`：`{ window, grid, layer, width, clearance, fixed?: { mask, hash }, hint?, maxExpand?, bendCost?, hintWeight? }`。
-- 栅格步长 `o.grid`；障碍按 `width/2 + 间距` 膨胀后在格心判定；A* 八方向、同层、斜走不擦角；启发式为八方向距离；`hint` 让代价偏向原路径。
+- 栅格步长 `o.grid`；障碍按 `width/2 + 间距` 膨胀后在格心判定；A* 八方向、同层、斜走不擦角；启发式为八方向距离（可加权，缺省 1.3）；`hint` 让代价偏向原路径。
+- 搜索前先做一次 BFS 可达性预检（同一套邻接规则，类型化数组队列）：无路可走时直接返回，不必让 A* 把整片可达区域搜完。
 - 返回前把格点路径合并成折线，并对每一段做精确间距校验；不通过就把出错的格点屏蔽后重搜（最多 5 次，**不屏蔽起点格与终点格**）。
 - `reason`：`'no-path'` / `'dst-blocked'` / `'src-blocked'` / `'max-expand'` / `'validate'`。
 
@@ -190,7 +193,7 @@ ecoRouteTree(obstacles, tree, dst, o) → 同上（多源：tree 是已连通的
 3. **窗口内连通图**：每个牺牲者网络得到端口、焊盘、端子过孔、被拆图元、切割结果与"要重新连通的块"（≥2 个端子）。
    - 窗口内有锁定线段 → `locked`；有不足 2 个端子的被拆图元 → `dangling`；块跨层 → `multi-layer`。
 4. **固定障碍**：重布后仍留在板上的铜皮 + 计划中的扇出铜皮。牺牲者自己的铜皮不进屏蔽图（否则端口被自己堵死），按网络放进动态障碍。每个障碍带自己网络的间距。
-5. **重布**：每个块增量多源 A* 连成一棵树。任务按跨度从小到大排；失败时把"离它端子近的已布网络"（没有则最近刚布的那条）拆掉，记历史代价 `rips`，下一轮 `rips` 多的先布；发生了拆线就算有进展；没有可拆或 `rips` 超过 3 → `unroutable`。
+5. **重布**：每个块增量多源 A* 连成一棵树。任务按跨度从小到大排；失败时把"离它端子近的已布网络"（没有则最近刚布的那条）拆掉，记历史代价 `rips`，下一轮 `rips` 多的先布；发生了拆线就算有进展；没有可拆或 `rips` 超过 2 → `unroutable`。全部重布的搜索量有预算（`maxExpandTotal`），用尽 → `budget`。
 6. **等长**：前后口径一致（板上原有线段 + 保留段 + 新布段，不含新器件的扇出短线）。短的用 U 形绕行补到组内最长。被重布的网络必须补到容差内；没动的网络若改动前就在容差外，允许保持原偏差。补不到 → `length`。
 7. **校验**：
    - 间距：改动前后各算一次，只报新造成的违例；保留段（`#`）几何没动，涉及它们的违例不算；铺铜违例只豁免"计划铜皮压到铺铜"；
@@ -201,8 +204,8 @@ ecoRouteTree(obstacles, tree, dst, o) → 同上（多源：tree 是已连通的
 
 ## 7. 测试
 
-- `test/eco-harness.js`：按顺序加载 `src/eco-*.js` 与 `src/eco.js`，收集导出。
-- `test/eco-geom.test.js`（17）、`eco-route.test.js`（28）、`eco-length.test.js`（17）、`eco-window.test.js`（35）、`eco-verify.test.js`（36）、`eco.test.js`（25，含 60 个随机种子的性质测试）。
+- `test/eco-harness.js`：按顺序加载 `src/eco-*.js` 与 `src/eco.js`，收集导出。`loadEco` 在 vm 上下文里跑（隔离；那里的类型化数组访问慢一个量级，**不能用来量耗时**）；`loadEcoMain` 在主 realm 跑，只给性能试跑用。
+- `test/eco-geom.test.js`（17）、`eco-route.test.js`（28）、`eco-length.test.js`（17）、`eco-window.test.js`（35）、`eco-verify.test.js`（36）、`eco.test.js`（26，含 60 个随机种子的性质测试）。
 - 端到端测试里的间距 / 连通 / 窗口外不变用测试文件自己写的几何与重建逻辑独立重算，不调用引擎的 `ecoGap` / `ecoApplyChanges`。
 - `test/entry.test.js`：接入层 22 条 ECO 用例（读板、预览、应用、撤销、各失败路径）。
 - `.superpowers/sdd/eco-iframe-smoke.cjs`：弹窗 ECO 面板冒烟（不提交，`.superpowers/` 已 ignore）。
@@ -239,6 +242,7 @@ ecoRouteTree(obstacles, tree, dst, o) → 同上（多源：tree 是已连通的
 
 ## 10. 实现状态（2026-12-12）
 
-- 提交：`afe5319` 规格 v1 → `f80ac8d` 几何 → `f704dec` 路由 → `e2f6062` 等长 → `46f9674` 校验 → `db0aa07` 窗口 → `6bf3238` 编排与接入 → `959f430` 按两轮评审收紧。
-- 测试：385 条（geometry 60、rule 14、units 13、entry 140、eco 六套 158）+ 弹窗冒烟，全绿。
-- 未经真机验证：平台写入接口的真实返回形状、`getAllPinsByPrimitiveId` / `pcb_PrimitivePad.getAll` 的字段、`IPCB_Polygon.discretize()` 在运行时的可用性、沙箱里的 TypedArray、弧线角度单位、大板上的耗时。
+- 提交：`afe5319` 规格 v1 → `f80ac8d` 几何 → `f704dec` 路由 → `e2f6062` 等长 → `46f9674` 校验 → `db0aa07` 窗口 → `6bf3238` 编排与接入 → `959f430` 按两轮评审收紧 → 性能与预算（可达性预检、加权 A*、搜索预算）。
+- 测试：386 条（geometry 60、rule 14、units 13、entry 140、eco 六套 159）+ 弹窗冒烟，全绿。
+- 规模试跑（主 realm，`.superpowers/sdd/eco-scale-run.cjs`，不提交）：20×20 0.8 mm BGA + 4 条穿阵总线 0.4 s 通过；8 条横线 0.7 s 报 `unroutable`（单层上只有最外侧两条能绕行）；同层横竖交叉 0.9 s 报 `budget`；30×30 + 8 条 0.9 s 报 `budget`；20×20 0.5 mm + 4 条 0.17 s 通过。搜索预算把最坏情况压在 1 s 左右。
+- 未经真机验证：平台写入接口的真实返回形状、`getAllPinsByPrimitiveId` / `pcb_PrimitivePad.getAll` 的字段、`IPCB_Polygon.discretize()` 在运行时的可用性、沙箱里的 TypedArray 与整体速度、弧线角度单位。
