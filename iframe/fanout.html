@@ -10,12 +10,6 @@
   #bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid #33353d; font-size: 13px; flex-wrap: wrap; }
   #bar .stat { color: #9aa0ab; }
   #bar .stat b { color: #e6e8ee; font-weight: 600; }
-  /* 顶栏折叠（0.2.5）：按钮固定在顶栏最右，比常规按钮小一号 */
-  #collapseBtn { margin-left: auto; padding: 3px 8px; line-height: 1; font-size: 12px; }
-  /* 折叠后只留顶栏：状态挂在 body 的 class 上，CSS 负责藏；
-     render()/renderNets() 每 250ms 重绘，只有 class 是唯一状态源（重绘不会复活这些区块）。 */
-  body.collapsed #main, body.collapsed #conflicts, body.collapsed #err { display: none !important; }
-  body.collapsed { overflow: hidden; }
   #main { flex: 1; display: flex; min-height: 0; }
   #side { width: 268px; padding: 10px 12px; border-right: 1px solid #33353d; overflow-y: auto; font-size: 13px; }
   #side label { display: block; margin: 8px 0 3px; color: #9aa0ab; font-size: 12px; }
@@ -89,7 +83,6 @@
     <button id="pickBtn">选择器件</button>
     <button id="applyBtn" disabled>应用</button>
     <button id="undoBtn" disabled>撤销本次扇出</button>
-    <button id="collapseBtn" title="折叠，只显示顶栏">▾</button>
   </div>
   <div id="main">
     <div id="side">
@@ -219,7 +212,7 @@
    'pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip',
    'ruleTbl', 'rdDiMin', 'rdDiDef', 'rdDiMax', 'rdHoMin', 'rdHoDef', 'rdHoMax',
    'ruleCeil', 'ruleBtn', 'ruleUndo', 'ruleWarn', 'ruleErr', 'ruleHint', 'planWarn',
-   'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone', 'collapseBtn'
+   'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
   function space() {
@@ -270,52 +263,6 @@
     return String(s)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-  }
-
-  /* ---------------- 顶栏折叠（0.2.5） ----------------
-   * iframe 只能改自己的 DOM，窗口高度得请沙箱改（actions.resize ->
-   * eda.sys_IFrame.modifyIFrame）。折叠状态只落在 body 的 class 上：
-   * CSS 把 #main / #conflicts / #err 藏掉，重绘不会把它们复活。
-   * 收起后窗口只剩顶栏，展开再把高度改回 OPEN_HEIGHT（= 沙箱 openIFrame 的高度）。 */
-  var BAR_HEIGHT = 56;    // 折叠后的窗口高度：顶栏本身的高度
-  var OPEN_HEIGHT = 660;  // 展开后的窗口高度：必须等于 entry.js 里 openIFrame 用的 BGA.height
-  var collapsed = false;
-  // 窗口从 660 缩到 56 有个过程：必须先亲眼看到"真的矮了"，才允许按高度自愈展开，
-  // 否则折叠后的第一帧还是旧高度，会立刻把折叠弹回去。
-  var sawCollapsedH = false;
-
-  function setCollapsed(flag) {
-    collapsed = !!flag;
-    if (collapsed) {
-      document.body.classList.add('collapsed');
-      el.collapseBtn.textContent = '▴';
-      el.collapseBtn.title = '展开，显示完整面板';
-      sawCollapsedH = false;
-      call('resize', { height: BAR_HEIGHT });
-    } else {
-      document.body.classList.remove('collapsed');
-      el.collapseBtn.textContent = '▾';
-      el.collapseBtn.title = '折叠，只显示顶栏';
-      call('resize', { height: OPEN_HEIGHT });
-    }
-    // 画布尺寸变了但沙箱 revision 没变：强制重画一次（展开时尤其需要）。
-    lastW = -1;
-    lastH = -1;
-    render();
-  }
-
-  function toggleCollapse() { setCollapsed(!collapsed); }
-
-  /* 从菜单重开窗口时，沙箱会先把高度改回 OPEN_HEIGHT（entry.js 的 openFanoutDialog），
-   * 但 iframe 文档可能还是这一份、body 上仍挂着 collapsed —— 那样用户只看到一个顶栏。
-   * 按实际窗口高度自愈：见过"真的矮了"之后又变高 = 外面替我们展开了，跟着展开。 */
-  function syncCollapsedWithHeight() {
-    if (!collapsed) { return; }
-    var h = 0;
-    try { h = window.innerHeight || 0; } catch (e) { return; }
-    if (h <= BAR_HEIGHT + 8) { sawCollapsedH = true; return; }
-    if (!sawCollapsedH) { return; }
-    setCollapsed(false);
   }
 
   function netOf(pad) {
@@ -754,7 +701,6 @@
   });
 
   el.pickBtn.addEventListener('click', function () { call('pick'); });
-  el.collapseBtn.addEventListener('click', toggleCollapse);
   el.hlBtn.addEventListener('click', function () {
     call('highlight');
     render();
@@ -889,7 +835,6 @@
 
   function render() {
     // 折叠状态先按实际窗口高度自愈（沙箱重开时会把窗口改回全尺寸），再走常规重绘。
-    syncCollapsedWithHeight();
     var st = state(); // 心跳就在这里
     if (!st) {
       el.empty.style.display = 'flex';
