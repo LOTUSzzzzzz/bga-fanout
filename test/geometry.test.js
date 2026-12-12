@@ -584,4 +584,63 @@ test('geoFirstPlanGap：返回第一条计划级冲突的 detail；没有则 nul
   ]), '相邻孔盘');
 });
 
+console.log('\n0.4.0 审查修复');
+
+test('恰好达标不算冲突：0.5 − 0.4 在浮点下是 0.09999999999999998，不应进 shortfalls', () => {
+  const r = g.geoDogBoneFit(0.5, 0.25, 0.4, 0.15, 0.10);
+  assert.ok(Math.abs(r.gaps.viaToVia - 0.1) < 1e-9);
+  assert.ok(!r.shortfalls.some((s) => s.pair === '相邻孔盘'));
+});
+
+test('计划级：盘中孔 0.5mm + 盘径 0.4 + 间距 0.10（孔盘间隙恰好 0.10）-> 不报 plan-gap', () => {
+  const pads = makeGrid(4, 4, 0.5).map((p, i) => finePad(p.x, p.y, 'SIG' + i, 'A' + i));
+  const r = g.geoPlan(pads, {
+    pitch: 0.5, direction: 'center', viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.10
+  });
+  assert.strictEqual(r.conflicts.length, 0);
+});
+
+test('计划级：狗骨 0.5mm + 盘径 0.4 + 间距 0.10 -> 相邻孔盘恰好达标，只报孔盘到线', () => {
+  const pads = makeGrid(4, 4, 0.5).map((p, i) => finePad(p.x, p.y, 'SIG' + i, 'A' + i));
+  const r = g.geoPlan(pads, { pitch: 0.5, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.10 });
+  assert.deepStrictEqual(r.conflicts.filter((c) => c.kind === 'plan-gap').map((c) => c.detail), ['孔盘到线']);
+});
+
+test('计划级冲突排在冲突表最前面（弹窗只显示前 40 条）', () => {
+  const pads = makeGrid(4, 4, 0.5).map((p, i) => finePad(p.x, p.y, 'SIG' + i, 'A' + i));
+  const r = g.geoPlan(pads, { pitch: 0.5, viaDiameter: 0.45, trackWidth: 0.15, clearance: 0.10 });
+  const kinds = r.conflicts.map((c) => c.kind);
+  assert.strictEqual(kinds[0], 'plan-gap');
+  assert.strictEqual(kinds[1], 'plan-gap');
+  const firstOther = kinds.indexOf('via-pad');
+  assert.ok(firstOther >= 2, 'firstOther=' + firstOther);
+  assert.ok(kinds.slice(firstOther).every((k) => k !== 'plan-gap'));
+});
+
+test('不变量：按推荐参数调 geoPlan，0.8 / 0.65 / 0.5 三档都零冲突', () => {
+  [[0.8, 0.39], [0.65, 0.35], [0.5, 0.25]].forEach((pair) => {
+    const pitch = pair[0];
+    const padDia = pair[1];
+    const rec = g.geoRecommend(pitch, padDia);
+    assert.strictEqual(rec.ok, true);
+    const pads = makeGrid(6, 6, pitch).map((p, i) => ({
+      x: p.x, y: p.y, net: 'SIG' + i, number: 'A' + i, r: padDia / 2
+    }));
+    const plan = g.geoPlan(pads, {
+      pitch: pitch,
+      direction: rec.params.direction,
+      viaDiameter: rec.params.viaDiameter,
+      trackWidth: rec.params.trackWidth,
+      clearance: rec.params.clearance
+    });
+    assert.strictEqual(plan.conflicts.length, 0,
+      'pitch ' + pitch + ': ' + JSON.stringify(plan.conflicts.slice(0, 3)));
+  });
+});
+
+test('geoFabNotes：间距低于 0.09 单独一句（不是"已是下限"）', () => {
+  assert.deepStrictEqual(g.geoFabNotes({ viaDrill: 0.2, clearance: 0.05 }, null),
+    ['间距 0.05 mm 低于嘉立创 BGA 处最小间距 0.09 mm']);
+});
+
 console.log('\n' + passed + ' passed');

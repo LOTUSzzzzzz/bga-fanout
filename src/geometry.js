@@ -134,6 +134,10 @@ var GEO_GAP_PAIRS = {
   viaToVia: '相邻孔盘'
 };
 
+// 浮点容差（mm）：0.5 − 0.4 在浮点下是 0.09999999999999998，恰好达标不应算冲突。
+// 1e-9 mm 远小于任何工艺尺寸，只用来吸收浮点舍入。
+var GEO_GAP_EPS = 1e-9;
+
 function geoDogBoneFit(pitch, padDia, viaPad, trackWidth, clearance) {
   var nums = [pitch, padDia, viaPad, trackWidth, clearance];
   var i;
@@ -154,7 +158,7 @@ function geoDogBoneFit(pitch, padDia, viaPad, trackWidth, clearance) {
   for (var k in gaps) {
     if (!Object.prototype.hasOwnProperty.call(gaps, k)) { continue; }
     if (limiting === null || gaps[k] < gaps[limiting]) { limiting = k; }
-    if (gaps[k] < clearance) {
+    if (gaps[k] < clearance - GEO_GAP_EPS) {
       shortfalls.push({ key: k, pair: GEO_GAP_PAIRS[k], gap: gaps[k] });
     }
   }
@@ -262,7 +266,10 @@ function geoFabNotes(params, recommend) {
     notes.push('孔径 ' + geoMmText(p.viaDrill) + ' mm 属非常规工艺，费用较高（嘉立创建议 ≥0.2 mm）');
   }
   if (typeof p.clearance === 'number' && p.clearance > 0 && p.clearance < 0.10) {
-    notes.push('间距 ' + geoMmText(p.clearance) + ' mm 已是 BGA 处下限');
+    // 0.09 是嘉立创 BGA 处的最小间距：低于它不能说"已是下限"，要说低于最小值。
+    notes.push(p.clearance < 0.09
+      ? '间距 ' + geoMmText(p.clearance) + ' mm 低于嘉立创 BGA 处最小间距 0.09 mm'
+      : '间距 ' + geoMmText(p.clearance) + ' mm 已是 BGA 处下限');
   }
   if (recommend && !recommend.ok) {
     notes.push('这档 pitch 狗骨放不下，需要盘中孔（本轮不支持）');
@@ -429,7 +436,7 @@ function geoPlan(pads, opts) {
     var planShortfalls = [];
     if (isCenter) {
       var gapViaVia = (opts.pitch || 0.8) - (opts.viaDiameter || 0.4);
-      if (gapViaVia < clearance) { planShortfalls.push({ pair: '相邻孔盘', gap: gapViaVia }); }
+      if (gapViaVia < clearance - GEO_GAP_EPS) { planShortfalls.push({ pair: '相邻孔盘', gap: gapViaVia }); }
     } else {
       var fit = geoDogBoneFit(opts.pitch || 0.8, geoMinPadDia(pads, 0.195),
         opts.viaDiameter || 0.4, opts.trackWidth || 0.15, clearance);
@@ -441,8 +448,9 @@ function geoPlan(pads, opts) {
         });
       }
     }
+    var planConflicts = [];
     for (var ps = 0; ps < planShortfalls.length; ps++) {
-      conflicts.push({
+      planConflicts.push({
         number: '*',
         kind: 'plan-gap',
         gap: planShortfalls[ps].gap,
@@ -450,6 +458,8 @@ function geoPlan(pads, opts) {
         detail: planShortfalls[ps].pair
       });
     }
+    // 计划级冲突排在最前面：弹窗的冲突表只显示前 40 条，决定能否写入的那几条不能被截掉。
+    conflicts = planConflicts.concat(conflicts);
   }
 
   return { items: items, conflicts: conflicts, skipped: skipped };
