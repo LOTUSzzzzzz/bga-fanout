@@ -4,70 +4,76 @@
 <meta charset="utf-8">
 <title>BGA 自动扇出</title>
 <style>
-  html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei", system-ui, sans-serif; background: #1e1f24; color: #d5d7de; }
+  /* 浅色主题：顶部栏取客户端菜单栏主色 —— 对 pcb-now.png 采样得到纯色 #5588FF（无渐变）。 */
+  html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei", system-ui, sans-serif; background: #ffffff; color: #1f2328; }
   * { box-sizing: border-box; }
   body { display: flex; flex-direction: column; }
-  #bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid #33353d; font-size: 13px; flex-wrap: wrap; }
-  #bar .stat { color: #9aa0ab; }
-  #bar .stat b { color: #e6e8ee; font-weight: 600; }
+  #bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: #5588ff; color: #ffffff; font-size: 13px; flex-wrap: wrap; }
+  #bar .stat { color: rgba(255, 255, 255, .82); }
+  #bar .stat b { color: #ffffff; font-weight: 600; }
+  #bar button { background: rgba(255, 255, 255, .18); color: #ffffff; border: 1px solid rgba(255, 255, 255, .45); }
+  #bar button:hover { background: rgba(255, 255, 255, .30); }
+  #bar button:disabled { opacity: .45; }
   #main { flex: 1; display: flex; min-height: 0; }
-  #side { width: 268px; padding: 10px 12px; border-right: 1px solid #33353d; overflow-y: auto; font-size: 13px; }
-  #side label { display: block; margin: 8px 0 3px; color: #9aa0ab; font-size: 12px; }
-  #side input, #side select { width: 100%; background: #2b2d35; color: #e6e8ee; border: 1px solid #44464f; border-radius: 4px; padding: 4px 6px; font-size: 13px; }
+  #side { width: 268px; padding: 10px 12px; border-right: 1px solid #d0d7de; overflow-y: auto; font-size: 13px; background: #ffffff; }
+  #side label { display: block; margin: 8px 0 3px; color: #57606a; font-size: 12px; }
+  #side input, #side select { width: 100%; background: #ffffff; color: #1f2328; border: 1px solid #d0d7de; border-radius: 4px; padding: 4px 6px; font-size: 13px; }
+  #side input:focus, #side select:focus { outline: none; border-color: #5588ff; box-shadow: 0 0 0 2px rgba(85, 136, 255, .18); }
   #side .row { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
   #side .row input[type=checkbox] { width: auto; }
   #canvasWrap { flex: 1; position: relative; background: #14151a; min-width: 0; }
   canvas { display: block; width: 100%; height: 100%; }
-  #empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #6b7280; font-size: 14px; text-align: center; padding: 0 24px; }
-  button { background: #2b2d35; color: #e6e8ee; border: 1px solid #44464f; border-radius: 4px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
-  button:hover { background: #34373f; }
-  button:disabled { opacity: .4; cursor: default; }
-  #applyBtn { background: #2563eb; border-color: #2563eb; }
-  #applyBtn:disabled { background: #2b2d35; border-color: #44464f; }
-  #conflicts { max-height: 120px; overflow-y: auto; border-top: 1px solid #33353d; padding: 6px 12px; font-size: 12px; color: #f87171; }
+  #empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #8c959f; font-size: 14px; text-align: center; padding: 0 24px; }
+  button { background: #f6f8fa; color: #1f2328; border: 1px solid #d0d7de; border-radius: 4px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
+  button:hover { background: #eef1f4; }
+  button:disabled { opacity: .45; cursor: default; }
+  #applyBtn { background: #5588ff; border-color: #5588ff; color: #ffffff; }
+  #applyBtn:hover { background: #4076f5; }
+  #applyBtn:disabled { background: #f6f8fa; border-color: #d0d7de; color: #8c959f; }
+  #conflicts { max-height: 120px; overflow-y: auto; border-top: 1px solid #d0d7de; padding: 6px 12px; font-size: 12px; color: #b42318; background: #ffffff; }
   #conflicts div { padding: 2px 0; }
-  #conflicts .warn { color: #fbbf24; }
-  #conflicts .hint { color: #6b7280; }
+  #conflicts .warn { color: #9a6700; }
+  #conflicts .hint { color: #8c959f; }
   /* 网络清单 */
-  #netBox { margin-top: 12px; border-top: 1px solid #33353d; padding-top: 10px; }
-  #netSearch { width: 100%; background: #2b2d35; color: #e6e8ee; border: 1px solid #44464f; border-radius: 4px; padding: 4px 6px; font-size: 12px; }
+  #netBox { margin-top: 12px; border-top: 1px solid #d0d7de; padding-top: 10px; }
+  #netSearch { width: 100%; background: #ffffff; color: #1f2328; border: 1px solid #d0d7de; border-radius: 4px; padding: 4px 6px; font-size: 12px; }
   #netBtns { display: flex; gap: 6px; margin: 6px 0; }
   #netBtns button { flex: 1; padding: 3px 0; font-size: 12px; }
-  #netList { max-height: 240px; overflow-y: auto; font-size: 12px; border: 1px solid #2b2d35; border-radius: 4px; padding: 0 4px 4px; }
-  #netList .grp { position: sticky; top: 0; background: #1e1f24; color: #9aa0ab; margin-top: 6px; padding: 2px 0; display: flex; gap: 6px; }
-  #netList .grp .grp-sel { margin-left: auto; color: #6b7280; }
-  #netList .net { display: flex; gap: 6px; align-items: center; padding: 1px 0; color: #d5d7de; margin: 0; font-size: 12px; }
+  #netList { max-height: 240px; overflow-y: auto; font-size: 12px; border: 1px solid #d0d7de; border-radius: 4px; padding: 0 4px 4px; }
+  #netList .grp { position: sticky; top: 0; background: #ffffff; color: #57606a; margin-top: 6px; padding: 2px 0; display: flex; gap: 6px; border-bottom: 1px solid #eaeef2; }
+  #netList .grp .grp-sel { margin-left: auto; color: #8c959f; }
+  #netList .net { display: flex; gap: 6px; align-items: center; padding: 1px 0; color: #1f2328; margin: 0; font-size: 12px; }
   #netList .net input { width: auto; flex: none; }
   #netList .net .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #netList .net .ct { color: #6b7280; flex: none; }
-  #netList .emptyList { color: #6b7280; padding: 6px 2px; }
+  #netList .net .ct { color: #8c959f; flex: none; }
+  #netList .emptyList { color: #8c959f; padding: 6px 2px; }
   /* 设计规则（过孔尺寸）：六项全表，可逐项修改、显式同步回板子。
      脏格子用琥珀色边框，非法值回滚时用红色边框闪一下（1.5s 后自己恢复）。 */
-  #ruleBox { margin-top: 12px; border-top: 1px solid #33353d; padding-top: 10px; }
-  #ruleBox .rl { display: flex; align-items: baseline; gap: 6px; margin: 4px 0; font-size: 12px; color: #9aa0ab; flex-wrap: wrap; }
+  #ruleBox { margin-top: 12px; border-top: 1px solid #d0d7de; padding-top: 10px; }
+  #ruleBox .rl { display: flex; align-items: baseline; gap: 6px; margin: 4px 0; font-size: 12px; color: #57606a; flex-wrap: wrap; }
   #ruleBox .rl span.nm { flex: none; width: 56px; }
-  #ruleBox .rl span.vl { color: #e6e8ee; font-variant-numeric: tabular-nums; }
-  #ruleBox .rl .tip { color: #6b7280; font-size: 11px; }
+  #ruleBox .rl span.vl { color: #1f2328; font-variant-numeric: tabular-nums; }
+  #ruleBox .rl .tip { color: #8c959f; font-size: 11px; }
   #ruleTbl { width: 100%; border-collapse: collapse; margin-top: 4px; }
-  #ruleTbl th, #ruleTbl td { padding: 2px; text-align: center; font-weight: 400; font-size: 11px; color: #6b7280; }
-  #ruleTbl thead th { border-bottom: 1px solid #33353d; white-space: nowrap; }
-  #ruleTbl thead th .u { color: #4b5563; }
-  #ruleTbl tbody th { width: 42px; text-align: left; color: #9aa0ab; font-size: 12px; white-space: nowrap; }
+  #ruleTbl th, #ruleTbl td { padding: 2px; text-align: center; font-weight: 400; font-size: 11px; color: #57606a; }
+  #ruleTbl thead th { border-bottom: 1px solid #d0d7de; white-space: nowrap; }
+  #ruleTbl thead th .u { color: #8c959f; }
+  #ruleTbl tbody th { width: 42px; text-align: left; color: #57606a; font-size: 12px; white-space: nowrap; }
   #ruleTbl td { width: 33%; }
   #ruleTbl td input { width: 100%; min-width: 0; padding: 3px 4px; font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
-  #ruleTbl td input.dirty { border-color: #f59e0b; background: #2e2a1d; }
-  #ruleTbl td input.bad { border-color: #f87171; background: #33201f; }
+  #ruleTbl td input.dirty { border-color: #d97706; background: #fffbeb; }
+  #ruleTbl td input.bad { border-color: #cf222e; background: #fff5f5; }
   #ruleBox .ruleBtns { display: flex; gap: 6px; margin-top: 6px; }
   #ruleBox .ruleBtns button { flex: 1; padding: 4px 6px; font-size: 12px; }
-  #ruleErr { margin-top: 4px; font-size: 12px; line-height: 1.35; color: #f87171; }
+  #ruleErr { margin-top: 4px; font-size: 12px; line-height: 1.35; color: #b42318; }
   #ruleErr:empty { display: none; }
-  #ruleHint { margin-top: 4px; font-size: 12px; line-height: 1.35; color: #6b7280; }
+  #ruleHint { margin-top: 4px; font-size: 12px; line-height: 1.35; color: #8c959f; }
   #ruleHint:empty { display: none; }
   #ruleWarn { margin-top: 4px; font-size: 12px; line-height: 1.35; }
-  #ruleWarn.on { color: #f87171; }
+  #ruleWarn.on { color: #b42318; }
   /* 计划级提示（盘中孔工艺 / 参数收敛 / 孔环溢出）：与规则冲突分开一个节点，
      两件事可以同时成立，谁也不能盖掉谁。 */
-  #planWarn { margin-top: 8px; font-size: 12px; line-height: 1.35; color: #fbbf24; display: none; }
+  #planWarn { margin-top: 8px; font-size: 12px; line-height: 1.35; color: #9a6700; display: none; }
   #planWarn.on { display: block; }
 </style>
 </head>
