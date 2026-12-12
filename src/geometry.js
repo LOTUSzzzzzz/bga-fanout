@@ -121,6 +121,47 @@ function geoViaFitsPad(viaDiameter, padDiameter) {
   return viaDiameter <= padDiameter;
 }
 
+/* ---------------- 狗骨几何（0.4.0：0.65 / 0.5 mm pitch） ----------------
+ * 同一方向扇出时，阵列里每一对相邻图元的关系完全一样，所以"焊盘到孔盘"这类间隙
+ * 算一次就代表全部球，不需要两两比较。记号：p = pitch，r_pad = 焊盘半径，
+ * r_via = 孔盘半径，w = 线宽。
+ */
+var GEO_GAP_PAIRS = {
+  padToVia: '焊盘到孔盘',
+  padToTrack: '焊盘到线',
+  viaToTrack: '孔盘到线',
+  trackToTrack: '线到线',
+  viaToVia: '相邻孔盘'
+};
+
+function geoDogBoneFit(pitch, padDia, viaPad, trackWidth, clearance) {
+  var nums = [pitch, padDia, viaPad, trackWidth, clearance];
+  var i;
+  for (i = 0; i < nums.length; i++) {
+    // 任何一个不是有限正数就不猜：返回 null，让调用方明确知道"算不出来"。
+    if (typeof nums[i] !== 'number' || !isFinite(nums[i]) || nums[i] <= 0) { return null; }
+  }
+  var diag = pitch / Math.SQRT2;
+  var gaps = {
+    padToVia: diag - padDia / 2 - viaPad / 2,
+    padToTrack: diag - padDia / 2 - trackWidth / 2,
+    viaToTrack: diag - viaPad / 2 - trackWidth / 2,
+    trackToTrack: diag - trackWidth,
+    viaToVia: pitch - viaPad
+  };
+  var limiting = null;
+  var shortfalls = [];
+  for (var k in gaps) {
+    if (!Object.prototype.hasOwnProperty.call(gaps, k)) { continue; }
+    if (limiting === null || gaps[k] < gaps[limiting]) { limiting = k; }
+    if (gaps[k] < clearance) {
+      shortfalls.push({ key: k, pair: GEO_GAP_PAIRS[k], gap: gaps[k] });
+    }
+  }
+  shortfalls.sort(function (a, b) { return a.gap - b.gap; });
+  return { ok: shortfalls.length === 0, gaps: gaps, limiting: limiting, shortfalls: shortfalls };
+}
+
 function geoPlan(pads, opts) {
   opts = opts || {};
   // 'center' 不是对角狗骨：孔心与焊盘同心、不画短线，必须在方向表之外单独判。
@@ -247,6 +288,7 @@ if (typeof module !== 'undefined' && module.exports) {
     geoDistancePointSegment: geoDistancePointSegment,
     geoRadiusOf: geoRadiusOf,
     geoViaFitsPad: geoViaFitsPad,
+    geoDogBoneFit: geoDogBoneFit,
     geoPlan: geoPlan
   };
 }

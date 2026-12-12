@@ -368,4 +368,40 @@ test('geoViaFitsPad：盘径必须不大于焊盘直径', () => {
   assert.strictEqual(g.geoViaFitsPad(0.39, 0.39), true);
 });
 
+console.log('\ngeoDogBoneFit');
+
+test('0.8mm 默认参数：五项间隙数值正确，ok，最紧的是焊盘到孔盘', () => {
+  const r = g.geoDogBoneFit(0.8, 0.39, 0.4, 0.15, 0.15);
+  assert.ok(r);
+  assert.strictEqual(r.ok, true);
+  assert.ok(Math.abs(r.gaps.padToVia - 0.170685) < 1e-5);
+  assert.ok(Math.abs(r.gaps.padToTrack - 0.295685) < 1e-5);
+  assert.ok(Math.abs(r.gaps.viaToTrack - 0.290685) < 1e-5);
+  assert.ok(Math.abs(r.gaps.trackToTrack - 0.415685) < 1e-5);
+  assert.ok(Math.abs(r.gaps.viaToVia - 0.4) < 1e-9);
+  assert.strictEqual(r.limiting, 'padToVia');
+  assert.strictEqual(r.shortfalls.length, 0);
+});
+
+test('0.5mm / 0.25 焊盘 / 0.25 孔盘 / 0.10 间距：可行，焊盘到孔盘 0.1036', () => {
+  const r = g.geoDogBoneFit(0.5, 0.25, 0.25, 0.15, 0.10);
+  assert.strictEqual(r.ok, true);
+  assert.ok(Math.abs(r.gaps.padToVia - 0.103553) < 1e-5);
+  assert.strictEqual(r.limiting, 'padToVia');
+});
+
+test('0.4mm / 0.20 焊盘 / 0.25 孔盘：焊盘到孔盘与孔盘到线都不达标', () => {
+  const r = g.geoDogBoneFit(0.4, 0.2, 0.25, 0.15, 0.10);
+  assert.strictEqual(r.ok, false);
+  assert.deepStrictEqual(r.shortfalls.map((s) => s.pair), ['焊盘到孔盘', '孔盘到线']);
+});
+
+test('非法入参返回 null', () => {
+  assert.strictEqual(g.geoDogBoneFit(NaN, 0.39, 0.4, 0.15, 0.15), null);
+  assert.strictEqual(g.geoDogBoneFit(0.8, 0, 0.4, 0.15, 0.15), null);
+  assert.strictEqual(g.geoDogBoneFit(0.8, 0.39, -0.4, 0.15, 0.15), null);
+  assert.strictEqual(g.geoDogBoneFit('0.8', 0.39, 0.4, 0.15, 0.15), null);
+  assert.strictEqual(g.geoDogBoneFit(0.8, 0.39, 0.4, 0.15, undefined), null);
+});
+
 console.log('\n' + passed + ' passed');
