@@ -8,13 +8,16 @@
   html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei", system-ui, sans-serif; background: #ffffff; color: #1f2328; }
   * { box-sizing: border-box; }
   body { display: flex; flex-direction: column; }
-  /* 顶栏定高 52px（原来是 padding 撑出来的 45px）：标题 + 分隔线 + 统计项 + 按钮一行排开。 */
-  #bar { display: flex; gap: 8px; align-items: center; align-content: center; height: 52px; padding: 0 12px; background: #5588ff; color: #ffffff; font-size: 13px; flex-wrap: wrap; }
-  #barTitle { color: #ffffff; font-size: 13px; font-weight: 600; margin-right: 6px; white-space: nowrap; }
+  /* 顶栏定高 52px（原来是 padding 撑出来的 45px）：标题 + 分隔线 + 统计项 + 按钮一行排开。
+     0.3.6：820px（弹窗真实宽度）下内容放不进一行，原来 flex-wrap: wrap 会把「撤销」挤到
+     第二行、溢出定高顶栏压住画布。改成强制单行 + overflow: hidden：标题可省略号截断，
+     统计项与按钮 flex: none 不压缩，靠缩短按钮文案和缩小字号把总宽压进 760px。 */
+  #bar { display: flex; gap: 6px; align-items: center; align-content: center; height: 52px; padding: 0 10px; background: #5588ff; color: #ffffff; font-size: 13px; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
+  #barTitle { color: #ffffff; font-size: 13px; font-weight: 600; flex: none; margin-right: 6px; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
   #bar .barDiv { flex: none; width: 1px; height: 18px; background: rgba(255, 255, 255, .35); }
-  #bar .stat { color: rgba(255, 255, 255, .82); }
+  #bar .stat { color: rgba(255, 255, 255, .82); font-size: 12px; flex: none; }
   #bar .stat b { color: #ffffff; font-weight: 600; }
-  #bar button { background: rgba(255, 255, 255, .18); color: #ffffff; border: 1px solid rgba(255, 255, 255, .45); }
+  #bar button { background: rgba(255, 255, 255, .18); color: #ffffff; border: 1px solid rgba(255, 255, 255, .45); font-size: 12px; padding: 3px 9px; flex: none; }
   #bar button:hover { background: rgba(255, 255, 255, .30); }
   #bar button:disabled { opacity: .45; }
   #main { flex: 1; display: flex; min-height: 0; }
@@ -95,10 +98,10 @@
     <span class="stat">计划孔 <b id="sVia">0</b></span>
     <span class="stat">冲突 <b id="sCon">0</b></span>
     <span style="flex:1"></span>
-    <button id="hlBtn" disabled>高亮将扇出的网络</button>
+    <button id="hlBtn" disabled title="高亮将扇出的网络">高亮网络</button>
     <button id="pickBtn">选择器件</button>
     <button id="applyBtn" disabled>应用</button>
-    <button id="undoBtn" disabled>撤销本次扇出</button>
+    <button id="undoBtn" disabled title="撤销本次扇出">撤销</button>
   </div>
   <div id="main">
     <div id="side">
@@ -948,8 +951,9 @@
     el.applyBtn.title = !hasApply(st) ? '应用（写入图元）将在确认步骤中接入'
       : (blockedByConflict ? '存在间距冲突，需先勾选"允许跳过冲突球"' : '把预览的孔与线写入 PCB');
     el.undoBtn.disabled = !canUndo(st);
-    el.undoBtn.title = canUndo(st) ? '批量删除最近一次「应用」写出的过孔与短线'
-      : '还没有可撤销的扇出（先点「应用」）';
+    /* 0.3.6：按钮文案缩成「撤销」，完整含义保留在 title 里（前面这段是完整按钮名）。 */
+    el.undoBtn.title = '撤销本次扇出：' + (canUndo(st) ? '批量删除最近一次「应用」写出的过孔与短线'
+      : '还没有可撤销的扇出（先点「应用」）');
     el.hlBtn.disabled = !plan || !plan.items.length;
 
     renderConflicts(st, plan);
