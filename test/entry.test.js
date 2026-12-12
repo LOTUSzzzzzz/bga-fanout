@@ -16,6 +16,15 @@ const PAD_MIL = 15.3543;    // 0.39 mm 实测值
 
 function loadBundleText() {
   if (fs.existsSync(BUNDLE)) {
+    // 包比源码旧就拒绝：否则测试会悄悄测到上一版产物（js/ 不进版本库，谁都能留下一份陈旧的）。
+    const bundleMtime = fs.statSync(BUNDLE).mtimeMs;
+    ['geometry.js', 'eco-geom.js', 'eco-window.js', 'eco-route.js', 'eco-length.js', 'eco-verify.js', 'eco.js', 'entry.js']
+      .forEach(function (f) {
+        const p = path.join(ROOT, 'src', f);
+        if (fs.existsSync(p) && fs.statSync(p).mtimeMs > bundleMtime) {
+          throw new Error('js/index.js 比 src/' + f + ' 旧：先运行 .\\pack.ps1 再跑测试');
+        }
+      });
     return { text: fs.readFileSync(BUNDLE, 'utf8'), from: 'js/index.js (packed bundle)' };
   }
   const geo = fs.readFileSync(path.join(ROOT, 'src', 'geometry.js'), 'utf8');
