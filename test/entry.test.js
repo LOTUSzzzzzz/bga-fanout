@@ -670,19 +670,19 @@ async function main() {
     assert.strictEqual(fake.eda.__bgaFanout.revision, 1);
   });
 
-  await test('bgaRequestPick()：隐藏弹窗 + 清选 + 注册 bgaPick 鼠标监听 + 提示', async function () {
+  await test('bgaRequestPick()：不隐藏弹窗 + 清选 + 注册 bgaPick 鼠标监听 + 提示', async function () {
     const { ctx, fake } = load({ frame: 'show' });
     ctx.bgaRequestPick();
     await tick();
     assert.strictEqual(fake.eda.__bgaFanout.phase, 'picking');
-    assert.deepStrictEqual(fake.calls.iframe, [['hide', 'bgaFanout']]);
+    assert.ok(!fake.calls.iframe.some(function (c) { return c[0] === 'hide'; }), '拾取期间弹窗只折叠，不隐藏');
     assert.strictEqual(fake.calls.clearSelected, 1);
     assert.strictEqual(fake.calls.added.length, 1);
     assert.strictEqual(fake.calls.added[0].name, 'bgaPick');
     assert.strictEqual(fake.calls.added[0].evt, 'selected');
     assert.strictEqual(fake.calls.added[0].once, true);
     assert.strictEqual(fake.calls.added[0].fn, ctx.bgaOnCanvasPick);
-    assert.strictEqual(fake.calls.toasts[0].msg, '请在画布上点击目标 BGA');
+    assert.strictEqual(fake.calls.toasts[0].msg, '请在画布上点击目标 BGA（右键取消）');
     assert.strictEqual(fake.calls.toasts[0].type, 'info');
   });
 
@@ -738,9 +738,9 @@ async function main() {
     assert.strictEqual(again.cols, 29);
     assert.strictEqual(again.rows, 33);
 
-    // 拾取成功后重新打开弹窗
-    assert.strictEqual(fake.calls.iframe[0][0], 'hide');
-    assert.strictEqual(fake.calls.iframe[1][0], 'show');
+    // 拾取成功后确保弹窗可见（拾取期间不隐藏，所以这里只有 show）
+    assert.ok(!fake.calls.iframe.some(function (c) { return c[0] === 'hide'; }));
+    assert.strictEqual(fake.calls.iframe[0][0], 'show');
     assert.strictEqual(fake.calls.toasts.filter(function (t) { return t.type === 'error'; }).length, 0);
   });
 
@@ -797,17 +797,18 @@ async function main() {
     assert.strictEqual(ctx.bgaPickComponent([viaPad, comp]).primitiveId, 'comp_9');
   });
 
-  await test('hideIFrame 返回裸 true（非 promise）：bgaRequestPick 不抛，监听照常注册', async function () {
+  await test('bgaRequestPick：从不调用 hideIFrame（折叠由弹窗自己负责），监听照常注册', async function () {
     const { ctx, fake } = load({ frame: 'show', hideReturn: true });
     assert.doesNotThrow(function () { ctx.bgaRequestPick(); });
     await settle();
+    assert.ok(!fake.calls.iframe.some(function (c) { return c[0] === 'hide'; }));
     assert.strictEqual(fake.calls.added.length, 1);
     assert.strictEqual(fake.calls.added[0].name, 'bgaPick');
     assert.strictEqual(fake.listeners.bgaPick, ctx.bgaOnCanvasPick);
     assert.strictEqual(fake.eda.__bgaFanout.phase, 'picking');
   });
 
-  await test('eda.sys_IFrame 整体缺失：bgaRequestPick 也不抛（hide 归一化为 false）', async function () {
+  await test('eda.sys_IFrame 整体缺失：bgaRequestPick 也不抛（拾取不再依赖窗口接口）', async function () {
     const { ctx, fake } = load({ frame: 'none' });
     assert.doesNotThrow(function () { ctx.bgaRequestPick(); });
     await settle();
@@ -839,7 +840,7 @@ async function main() {
     assert.strictEqual(errs.length, 1);
     assert.ok(errs[0].msg.indexOf('读取选中器件失败') === 0, errs[0].msg);
 
-    // 重开窗口：先 hide（进入拾取时），失败后重新 show
+    // 失败后重新 show（拾取期间弹窗只折叠，没有 hide）
     assert.ok(fake.calls.iframe.some(function (c) { return c[0] === 'show'; }), '窗口未重开');
     assert.strictEqual(fake.listeners.bgaPick, undefined, '一次性监听不应残留');
   });
@@ -858,6 +859,43 @@ async function main() {
     assert.ok(removedAfter.indexOf('bgaPick') >= 0, '开窗时未撤销遗留监听');
     assert.strictEqual(fake.listeners.bgaPick, undefined, '遗留监听仍在，下一次普通选中会误触发拾取');
     assert.ok(fake.calls.iframe.some(function (c) { return c[0] === 'show'; }), '窗口未打开');
+  });
+
+  await test('actions.cancelPick：摘监听 + phase 复位 + toast「已取消选择器件」', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    ctx.bgaRequestPick();
+    await settle();
+    assert.strictEqual(fake.eda.__bgaFanout.phase, 'picking');
+    assert.strictEqual(ctx.bgaInstallActions().cancelPick, ctx.bgaCancelPickFromUi, 'actions.cancelPick 没装上');
+    ctx.bgaInstallActions().cancelPick();
+    await settle();
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.phase, 'idle');
+    assert.strictEqual(fake.listeners.bgaPick, undefined, '监听没摘');
+    assert.ok(fake.calls.removed.indexOf('bgaPick') >= 0);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg, '已取消选择器件');
+    assert.strictEqual(last.type, 'info');
+  });
+
+  await test('取消后迟到的拾取结果被丢弃：不载入、不报错', async function () {
+    const { ctx, fake } = load({
+      frame: 'show',
+      prims: [{ primitiveType: 'Component', primitiveId: 'comp_1' }]
+    });
+    ctx.bgaRequestPick();
+    await settle();
+    const late = fake.listeners.bgaPick;   // 选中事件已触发，读选中集的 promise 还没回来
+    assert.strictEqual(typeof late, 'function');
+    late();
+    ctx.bgaInstallActions().cancelPick();   // 同一拍里用户右键取消
+    await settle();
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.component, null, '迟到的结果被载入了');
+    assert.strictEqual(st.error, null, '迟到的结果报了错');
+    assert.strictEqual(st.phase, 'idle');
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg, '已取消选择器件');
   });
 
   await test('焊盘 pad 数组形态 [ELLIPSE, dia, dia]：半径 > 0 且保留 width/height 字段', async function () {

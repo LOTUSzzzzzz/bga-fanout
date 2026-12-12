@@ -96,6 +96,8 @@ function bgaState() {
       paramsDirty: false,
       // 当前器件的推荐参数（geoRecommend 的结果）；没有器件或识别不出方阵时为 null。
       recommend: null,
+      // 拾取序号：每次开始 / 取消拾取都加一；结果返回时序号对不上就说明已被取消，丢弃。
+      pickSeq: 0,
       error: null,
       revision: 0
     };
@@ -572,13 +574,21 @@ function bgaCancelPick() {
   try {
     eda.pcb_Event.removeEventListener('bgaPick');
   } catch (e) { /* 忽略 */ }
+  // 序号加一：在途的拾取结果（读选中集 / 读器件的 promise）回来时靠它认出"已取消"。
+  st.pickSeq = (st.pickSeq || 0) + 1;
   if (st.phase === 'picking') {
     st.phase = st.component ? 'loaded' : 'idle';
     hadPick = true;
   }
   // Task 6 才安装 actions；已经安装过就把取消入口挂上去（幂等）。
-  if (st.actions) { st.actions.cancelPick = bgaCancelPick; }
+  if (st.actions) { st.actions.cancelPick = bgaCancelPickFromUi; }
   if (hadPick) { bgaBump(); }
+}
+
+// 弹窗发起的取消（右键 / 「取消选择」按钮）：除了收口，再给用户一句明确的反馈。
+function bgaCancelPickFromUi() {
+  bgaCancelPick();
+  bgaToast('已取消选择器件', 'info');
 }
 
 function bgaRequestPick() {
@@ -587,21 +597,18 @@ function bgaRequestPick() {
   try {
     st.phase = 'picking';
     st.error = null;
+    st.pickSeq = (st.pickSeq || 0) + 1;
     bgaBump();
-    bgaHideFrame().then(function () {
-      bgaToast('请在画布上点击目标 BGA', 'info');
-      try {
-        eda.pcb_SelectControl.clearSelected();
-      } catch (e) { /* 忽略 */ }
-      if (!eda.pcb_Event.isEventListenerAlreadyExist('bgaPick')) {
-        eda.pcb_Event.addMouseEventListener('bgaPick', 'selected', bgaOnCanvasPick, true);
-      }
-    }).catch(function () {
-      st.phase = prevPhase;
-      bgaToast('无法进入拾取模式', 'error');
-    });
+    // 拾取期间弹窗只折叠、不隐藏：顶栏留着「取消选择」，画布上右键也能取消。
+    bgaToast('请在画布上点击目标 BGA（右键取消）', 'info');
+    try {
+      eda.pcb_SelectControl.clearSelected();
+    } catch (e) { /* 忽略 */ }
+    if (!eda.pcb_Event.isEventListenerAlreadyExist('bgaPick')) {
+      eda.pcb_Event.addMouseEventListener('bgaPick', 'selected', bgaOnCanvasPick, true);
+    }
   } catch (e) {
-    // 同步抛（sys_IFrame / pcb_Event 缺失或形状不符）也必须收口，不能冒到菜单处理器。
+    // 同步抛（pcb_Event / pcb_SelectControl 缺失或形状不符）也必须收口，不能冒到菜单处理器。
     st.phase = prevPhase;
     bgaToast('无法进入拾取模式', 'error');
   }
@@ -618,12 +625,15 @@ function bgaPickFailed(st, msg, type) {
 
 function bgaOnCanvasPick() {
   var st = bgaState();
+  var seq = st.pickSeq || 0;
   try { eda.pcb_Event.removeEventListener('bgaPick'); } catch (e) { /* 忽略 */ }
   // 平台可能在这里同步抛（监听已摘了）：必须归一化成 rejection，否则异常会冒进
   // 事件分发器，而 phase 永远停在 'picking'。
   bgaAsPromise(function () {
     return eda.pcb_SelectControl.getAllSelectedPrimitives();
   }).then(function (prims) {
+    // 期间用户已取消（右键 / 按钮）：迟到的结果直接丢弃，不载入、不报错。
+    if (st.pickSeq !== seq) { return null; }
     var comp = bgaPickComponent(prims || []);
     if (!comp) {
       bgaPickFailed(st, '请点在器件本体上（当前选中的不是器件）', 'warn');
@@ -637,10 +647,12 @@ function bgaOnCanvasPick() {
       return bgaShowFrame().catch(function () { /* 忽略：板数据已读到，窗口打不开不改变结论 */ });
     });
   }, function (e) {
+    if (st.pickSeq !== seq) { return; }
     // 第二参数只盖住"读选中集"这一步：消息才能和"读器件/焊盘"失败区分开，
     // 用户看到"读取选中对象失败"知道该重选，看到"读取选中器件失败"知道是板数据读不出。
     bgaPickFailed(st, '读取选中对象失败：' + (e && e.message ? e.message : e), 'error');
   }).catch(function (e) {
+    if (st.pickSeq !== seq) { return; }
     bgaPickFailed(st, '读取选中器件失败：' + (e && e.message ? e.message : e), 'error');
   });
 }
@@ -1983,7 +1995,7 @@ function bgaInstallActions() {
     setParams: bgaSetParams,
     setNets: bgaSetNets,
     highlight: bgaHighlightNets,
-    cancelPick: bgaCancelPick,
+    cancelPick: bgaCancelPickFromUi,
     apply: bgaApply,
     undoLast: bgaUndoLastApply,
     lowerRule: bgaLowerRuleToParams,
