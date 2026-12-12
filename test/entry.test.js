@@ -94,6 +94,9 @@ function makeGridPins(n, cfg) {
 //   alive:false = 从未写过（✕ 已销毁），aliveAgo:N = N 毫秒前写过（心跳已停摆）。
 // cfg.ruleConfig：pcb_Drc.getCurrentRuleConfiguration() 的返回（默认是一份真实的 viaSize 配置）；
 //   cfg.noDrcApi = 不提供 pcb_Drc；cfg.ruleGetThrows = 读规则同步抛；
+//   cfg.ruleGetReject = 读规则返回 rejected promise（异步接口）；
+//   cfg.ruleGetReturns = 原样返回该值（undefined / 怪结构由用例给，不克隆）；
+//   cfg.ruleRaw = 不克隆 ruleConfig（喂环状对象用：克隆会先被 JSON.stringify 炸掉）；
 //   cfg.ruleWriteThrows = 写规则同步抛；cfg.ruleWriteReturns = 写规则的返回值（默认 true）。
 // cfg.noModifyApi：不提供 sys_IFrame.modifyIFrame（旧客户端），用于验证折叠改高度不抛；
 //   cfg.modifyReject：modifyIFrame 拒绝，等价于平台拒绝改高度。
@@ -255,6 +258,10 @@ function newEda(cfg) {
     eda.pcb_Drc = {
       getCurrentRuleConfiguration: function () {
         if (cfg.ruleGetThrows) { throw new Error('rule read failed'); }
+        // 0.3.1：真机上这个接口还可能返回 promise / undefined / 完全不同的结构。
+        if (cfg.ruleGetReject) { return Promise.reject(new Error('rule read rejected')); }
+        if (Object.prototype.hasOwnProperty.call(cfg, 'ruleGetReturns')) { return cfg.ruleGetReturns; }
+        if (cfg.ruleRaw) { return board; }
         return JSON.parse(JSON.stringify(board));
       },
       overwriteCurrentRuleConfiguration: function (config) {
@@ -2018,6 +2025,129 @@ async function main() {
     assert.ok(Math.abs(st.viaRule.mm.diDef - before.diDef) < 1e-12, 'diDef=' + st.viaRule.mm.diDef);
     assert.strictEqual(fake.calls.logs.some(function (s) { return s.indexOf('规则写入失败') >= 0; }),
       true, '写失败没有进日志');
+  });
+
+  // ============ Task 14（0.3.1）：规则读取失败的诊断 ============
+  // 真机：规则表格六项全是"—"，但 ok=false 说不出卡在哪一步。这里锁住"失败必须留痕"：
+  // st.ruleDebug 记 stage / api 形状 / 顶层键 / 候选路径 / 前 4000 字 JSON，
+  // 只由菜单「诊断信息」输出（toast 带 stage 与候选数量，完整 JSON 进 sys_Log）；
+  // 弹窗里不再显示任何调试信息——读不到规则时整块规则区直接收起。
+
+  await test('规则诊断：pcb_Drc 缺失 -> stage=api-missing，hasDrc=false', function () {
+    const { ctx, fake } = load({ frame: 'show', noDrcApi: true });
+    const rule = ctx.bgaReadViaRule();
+
+    assert.strictEqual(rule.ok, false);
+    const d = fake.eda.__bgaFanout.ruleDebug;
+    assert.ok(d, '失败路径上没有留下 ruleDebug');
+    assert.strictEqual(d.stage, 'api-missing', JSON.stringify(d));
+    assert.strictEqual(d.api.hasDrc, false, 'api.hasDrc 应该报 false');
+    assert.strictEqual(d.api.getCurrent, 'undefined', 'getCurrent=' + d.api.getCurrent);
+    assert.strictEqual(d.api.overwrite, 'undefined', 'overwrite=' + d.api.overwrite);
+    assert.strictEqual(d.error, null);
+    assert.strictEqual(d.topType, 'undefined');
+    // 沙箱里造出来的数组原型与宿主不同：比对前先过一遍 JSON（同其它用例的做法）
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(d.topKeys)), []);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(d.candidates)), []);
+    assert.strictEqual(typeof d.sample, 'string');
+  });
+
+  await test('规则诊断：getCurrentRuleConfiguration 拒绝 -> stage=reject，error 非空', async function () {
+    const { ctx, fake } = load({ frame: 'show', ruleGetReject: true });
+    assert.strictEqual(ctx.bgaReadViaRule().ok, false);
+    await settle();
+
+    const d = fake.eda.__bgaFanout.ruleDebug;
+    assert.ok(d, '拒绝路径上没有留下 ruleDebug');
+    assert.strictEqual(d.stage, 'reject', JSON.stringify(d));
+    assert.ok(d.error && d.error.length > 0, 'error 是空的：' + JSON.stringify(d));
+    assert.ok(d.error.indexOf('rule read rejected') >= 0, d.error);
+    assert.strictEqual(d.api.hasDrc, true);
+    assert.strictEqual(d.api.getCurrent, 'function');
+    assert.strictEqual(fake.eda.__bgaFanout.viaRule.ok, false);
+  });
+
+  await test('规则诊断：结构变了（padSize/holeSize）-> stage=no-candidate，候选路径带 padSize', function () {
+    const { ctx, fake } = load({
+      frame: 'show',
+      ruleConfig: { configurations: [{ ruleContext: { padSize: 0.4, holeSize: 0.2 } }] }
+    });
+    assert.strictEqual(ctx.bgaReadViaRule().ok, false);
+
+    const d = fake.eda.__bgaFanout.ruleDebug;
+    assert.ok(d, '结构不认识时没有留下 ruleDebug');
+    assert.strictEqual(d.stage, 'no-candidate', JSON.stringify(d).slice(0, 400));
+    assert.strictEqual(d.topType, 'object');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(d.topKeys)), ['configurations']);
+    const cand = d.candidates.filter(function (c) {
+      return /configurations\[0\]\.ruleContext$/.test(c.path);
+    })[0];
+    assert.ok(cand, '候选里没有 configurations[0].ruleContext：' +
+      JSON.stringify(d.candidates.map(function (c) { return c.path; })));
+    assert.ok(cand.keys.indexOf('padSize') >= 0, '候选键里没有 padSize：' + JSON.stringify(cand.keys));
+    assert.ok(cand.keys.indexOf('holeSize') >= 0, '候选键里没有 holeSize：' + JSON.stringify(cand.keys));
+    // sample 是平台原样返回的前 4000 字，报告里直接抄它
+    assert.ok(d.sample.indexOf('padSize') >= 0, 'sample 里没有原始结构：' + d.sample);
+  });
+
+  await test('规则诊断：读到真结构 -> ok=true，ruleDebug 清空（不占常驻状态）', function () {
+    const { ctx, fake } = load({ frame: 'show', ruleConfig: makeRuleConfig() });
+    const rule = ctx.bgaReadViaRule();
+
+    assert.strictEqual(rule.ok, true);
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.ruleDebug, null, '成功时还留着诊断：' + JSON.stringify(st.ruleDebug));
+  });
+
+  await test('规则诊断：环状配置不挂死（visited 生效），仍给出 stage 与可用 sample', function () {
+    const config = { configurations: [{ ruleContext: { padSize: 0.4, holeSize: 0.2 } }] };
+    config.self = config;                    // 自引用
+    config.configurations[0].up = config;    // 反向引用：两个对象互相指
+    // ruleRaw：假桩不克隆，否则 JSON.stringify 先替我们把环炸掉，walk 根本跑不到
+    const { ctx, fake } = load({ frame: 'show', ruleConfig: config, ruleRaw: true });
+
+    let rule;
+    assert.doesNotThrow(function () { rule = ctx.bgaReadViaRule(); });
+    assert.strictEqual(rule.ok, false);
+    const d = fake.eda.__bgaFanout.ruleDebug;
+    assert.ok(d && d.stage === 'no-candidate', JSON.stringify(d));
+    assert.ok(d.candidates.length <= 20, 'candidates 上限失效：' + d.candidates.length);
+    assert.strictEqual(typeof d.sample, 'string');
+    assert.strictEqual(d.sample.indexOf('[unserializable]'), 0,
+      '环状对象应该退化成一句话而不是抛：' + d.sample);
+  });
+
+  await test('bgaDiagnose()：toast 带规则 stage + 候选数量，完整 ruleDebug 进 sys_Log', function () {
+    const { ctx, fake } = load({
+      frame: 'show',
+      ruleConfig: { configurations: [{ ruleContext: { padSize: 0.4, holeSize: 0.2 } }] }
+    });
+    ctx.bgaReadViaRule();
+    ctx.bgaDiagnose();
+
+    const toast = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(toast.type, 'info');
+    assert.ok(toast.msg.indexOf('rule:no-candidate candidates=1') >= 0, toast.msg);
+    assert.ok(toast.msg.length <= 200, 'toast 超过 200 字：' + toast.msg.length);
+    // 完整 JSON（含候选路径与 sample）只在日志里：以后排查不用再让用户开弹窗
+    const log = fake.calls.logs.filter(function (s) { return s.indexOf('ruleDebug=') >= 0; })[0];
+    assert.ok(log, JSON.stringify(fake.calls.logs));
+    const parsed = JSON.parse(log.slice(log.indexOf('ruleDebug=') + 'ruleDebug='.length));
+    assert.strictEqual(parsed.stage, 'no-candidate');
+    assert.strictEqual(parsed.candidates[0].path, 'configurations[0].ruleContext');
+    assert.deepStrictEqual(parsed.candidates[0].keys, ['padSize', 'holeSize']);
+  });
+
+  await test('弹窗侧（0.3.1）：不内联渲染诊断，读不到规则时整块规则区收起', function () {
+    const html = fs.readFileSync(path.join(ROOT, 'iframe', 'fanout.html'), 'utf8');
+    // 界面上不许出现调试信息（用户决定：先隐藏，改不了无所谓）
+    assert.strictEqual(html.indexOf('ruleDbg'), -1, '弹窗里又出现了 ruleDebug 的渲染节点');
+    // 读不到规则 -> display:none（表格 / 按钮 / 提示一起收起来）
+    assert.ok(html.indexOf("el.ruleBox.style.display = ok ? '' : 'none'") >= 0,
+      'ruleBox 没有按 ok 收放');
+    ['id="ruleBox"', 'id="ruleTbl"', 'id="ruleBtn"', 'id="ruleUndo"'].forEach(function (needle) {
+      assert.ok(html.indexOf(needle) >= 0, 'HTML 缺少 ' + needle);
+    });
   });
 
   console.log('\n' + passed + ' passed');

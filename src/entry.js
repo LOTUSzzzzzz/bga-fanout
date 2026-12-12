@@ -8,7 +8,7 @@
 var BGA = {
   // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
   // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
-  version: '0.3.0',
+  version: '0.3.1',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
@@ -82,6 +82,9 @@ function bgaState() {
       viaRule: null,
       ruleCheck: null,
       ruleRoot: null,
+      // 规则读取失败时的现场（0.3.1）：stage / api 形状 / 顶层键 / 候选路径 / 前 4000 字 JSON。
+      // 只在 ok=false 时存在；读到规则就清空（null），不占常驻状态。
+      ruleDebug: null,
       // 计划级别的软提示（盘中孔工艺、参数收敛、孔环溢出）。硬失败只写 error。
       warning: null,
       // 最近一次切到盘中孔时自动收敛的说明（空数组 = 这一轮没有收敛）。
@@ -200,6 +203,19 @@ function activate(eventName) {
   }
 }
 
+/* 一行说清"规则为什么读不到"（0.3.1）：stage + 候选对象数量。
+ * 例：no-candidate candidates=2（完整候选路径与前 4000 字 JSON 进 sys_Log）。
+ * 真机上用户只要截这一行就能定位是接口没了还是结构变了。 */
+function bgaRuleDiagText(st) {
+  var d = (st && st.ruleDebug) ? st.ruleDebug : null;
+  if (!d || !d.stage) {
+    return (st && st.viaRule && st.viaRule.ok) ? 'ok' : 'none';
+  }
+  if (d.stage === 'ok') { return 'ok'; }
+  var n = (d.candidates && d.candidates.length) ? d.candidates.length : 0;
+  return d.stage + ' candidates=' + n;
+}
+
 /* 菜单「诊断信息」：把"现在到底有什么"报给用户。
  * toast 只放 ≤190 字的摘要（一条 toast 显示不下多行），完整内容进 sys_Log。
  * 这里刻意不调 bgaState()：只是看一眼，不能顺手把状态建出来。 */
@@ -218,6 +234,9 @@ function bgaDiagnose() {
     ' hide:' + fn(api.hideIFrame) + ' close:' + fn(api.closeIFrame) + ']');
   parts.push(st ? ('state:phase=' + st.phase + ' rev=' + st.revision) : 'state:无');
   if (st && st.diag) { parts.push('diag{' + bgaDiagSeq(st.diag) + '}'); }
+  // 0.3.1：规则读取的结论（stage + 候选数量）。真机"六项全是—"就看这一段。
+  var ruleText = st ? bgaRuleDiagText(st) : 'none';
+  parts.push('rule:' + ruleText);
   parts.push('pcb_Event=' + (eda.pcb_Event ? '有' : '无'));
   parts.push('SelectControl=' + (eda.pcb_SelectControl ? '有' : '无'));
   parts.push('getAllPinsByPrimitiveId=' + fn(hasPins));
@@ -232,6 +251,10 @@ function bgaDiagnose() {
     ' pcb_SelectControl=' + (eda.pcb_SelectControl ? '有' : '无') +
     ' pcb_PrimitiveComponent.getAllPinsByPrimitiveId=' + fn(hasPins));
   lines.push('diag=' + bgaValStr(st ? st.diag : null));
+  // 0.3.1：rule= 与 toast 里的 rule: 同源；完整 ruleDebug（含候选路径与 sample）只进日志，
+  // 弹窗里不显示任何调试信息（读不到规则时整块规则区都收起来）。
+  lines.push('rule=' + (st ? bgaRuleDiagText(st) : 'none'));
+  if (st && st.ruleDebug) { lines.push('ruleDebug=' + bgaValStr(st.ruleDebug)); }
 
   try {
     if (eda.sys_Log && typeof eda.sys_Log.add === 'function') { eda.sys_Log.add(lines.join('\n')); }
@@ -999,6 +1022,133 @@ function bgaFindViaRuleNode(node, path, depth) {
   return matches[0];
 }
 
+/* ---------------- 规则读取诊断（0.3.1） ----------------
+ * 真机症状：弹窗里六项全是"—"，而 bgaReadViaRule 只会说 ok=false，排除不了任何可能：
+ * pcb_Drc 整体没有 / 函数改了名 / 同步抛 / 返回空 / 结构变了（盘径改叫 padSize、
+ * 外面套 configurations[]、或者干脆异步回包）。做法：每条失败路径都记一份 st.ruleDebug
+ * —— stage、api 形状、顶层键、≤20 条候选路径、前 4000 字 JSON，只由菜单「诊断信息」
+ * 输出（toast 带 stage 与候选数量，完整 JSON 进 sys_Log）；弹窗里不显示调试信息。
+ * 只记不判：搜索策略仍是"数值型 minRadius + minInner"，0.3.1 不改变它。
+ * 全程不抛：诊断自身出错只少一条线索，绝不影响 ok=false 的收口。
+ */
+var BGA_RULE_DEBUG_DEPTH = 6;        // 候选遍历深度上限
+var BGA_RULE_DEBUG_CANDS = 20;       // 候选对象上限
+var BGA_RULE_DEBUG_NODES = 400;      // 访问对象总数上限（防超大树把沙箱拖住）
+var BGA_RULE_DEBUG_KEYS = 30;        // topKeys 上限
+var BGA_RULE_DEBUG_KEY_MAX = 40;     // 单个候选记多少键
+var BGA_RULE_DEBUG_SAMPLE = 4000;    // sample 截断长度
+var BGA_RULE_DEBUG_CAND_RE = /radius|inner|dia|hole|drill|size/i;
+
+// 只回答"接口在不在、typeof 是什么"，一个都不调用（调用哪个由 stage 决定）。
+function bgaRuleApiShape(api) {
+  var t = function (name) {
+    try { return typeof api[name]; } catch (e) { return 'undefined'; }
+  };
+  return {
+    hasDrc: !!api,
+    getCurrent: t('getCurrentRuleConfiguration'),
+    overwrite: t('overwriteCurrentRuleConfiguration'),
+    getRuleConfiguration: t('getRuleConfiguration')
+  };
+}
+
+function bgaRuleTopType(v) {
+  if (v === undefined) { return 'undefined'; }
+  if (v === null) { return 'null'; }
+  try {
+    if (Object.prototype.toString.call(v) === '[object Array]') { return 'array'; }
+  } catch (e) { /* 退化成 typeof */ }
+  return typeof v;
+}
+
+// 顶层键：对象取前 30 个；数组只记长度（真机上"套了一层数组"用长度比下标更有用）。
+function bgaRuleTopKeys(v) {
+  try {
+    if (!v || typeof v !== 'object') { return []; }
+    if (Object.prototype.toString.call(v) === '[object Array]') { return ['#length=' + v.length]; }
+    return Object.keys(v).slice(0, BGA_RULE_DEBUG_KEYS);
+  } catch (e) { return []; }
+}
+
+// 环状对象 JSON.stringify 会抛：退化成一句话，诊断本身不许炸。
+function bgaRuleSample(v) {
+  if (v === undefined) { return ''; }
+  try {
+    var s = JSON.stringify(v);
+    return (typeof s === 'string') ? s.slice(0, BGA_RULE_DEBUG_SAMPLE) : String(v);
+  } catch (e) {
+    return '[unserializable] ' + bgaErrText(e);
+  }
+}
+
+// 键名拼路径：对象用 .key，数组用 [i]，与真机报告里"命中在哪条规则"的写法一致。
+function bgaRuleChildPath(parent, key, parentIsArray) {
+  if (parentIsArray) { return parent + '[' + key + ']'; }
+  return parent ? (parent + '.' + key) : String(key);
+}
+
+/* 收集"键名像尺寸"的对象：至少一个键命中 /radius|inner|dia|hole|drill|size/i。
+ * 只用于失败时给人看——真机上如果盘径改叫 padSize、或者外面套了 configurations[]，
+ * 这里会直接把那条路径和它的键名摊出来。环状结构靠 visited 收敛，深度/条数双上限。 */
+function bgaRuleCandidates(root) {
+  var out = [];
+  var seen = [];
+  var nodes = 0;
+
+  var walk = function (cur, p, d) {
+    if (out.length >= BGA_RULE_DEBUG_CANDS || nodes >= BGA_RULE_DEBUG_NODES) { return; }
+    if (!cur || typeof cur !== 'object') { return; }
+    if (seen.indexOf(cur) >= 0) { return; }   // 自引用/互相引用：第二次遇到直接跳过
+    seen.push(cur);
+    nodes++;
+    var isArr = false;
+    var keys = [];
+    try {
+      isArr = Object.prototype.toString.call(cur) === '[object Array]';
+      keys = Object.keys(cur);
+    } catch (e) { keys = []; }
+    var hit = false;
+    for (var i = 0; i < keys.length; i++) {
+      if (BGA_RULE_DEBUG_CAND_RE.test(keys[i])) { hit = true; break; }
+    }
+    if (hit) {
+      out.push({ path: p || '(root)', keys: keys.slice(0, BGA_RULE_DEBUG_KEY_MAX) });
+    }
+    if (d >= BGA_RULE_DEBUG_DEPTH) { return; }
+    for (var j = 0; j < keys.length; j++) {
+      var v;
+      // 取属性可能触发 getter 抛异常：单条读不到就跳过，不放弃整份配置。
+      try { v = cur[keys[j]]; } catch (e2) { continue; }
+      if (v && typeof v === 'object') {
+        walk(v, bgaRuleChildPath(p, keys[j], isArr), d + 1);
+      }
+    }
+  };
+
+  try { walk(root, '', 0); } catch (e3) { /* 诊断失败就只报已收到的部分 */ }
+  return out;
+}
+
+// 组一份 ruleDebug。api 传形状（避免重复探测），top 传平台返回的原值。
+function bgaRuleDebugMake(stage, shape, err, top) {
+  var d = {
+    stage: stage,
+    api: shape || bgaRuleApiShape(null),
+    error: (err === undefined || err === null) ? null : String(err),
+    topType: 'undefined',
+    topKeys: [],
+    candidates: [],
+    sample: ''
+  };
+  try {
+    d.topType = bgaRuleTopType(top);
+    d.topKeys = bgaRuleTopKeys(top);
+    d.sample = bgaRuleSample(top);
+    d.candidates = bgaRuleCandidates(top);
+  } catch (e) { /* 单项算不出来就留默认值 */ }
+  return d;
+}
+
 /* 本板几何上限（mm）：对角狗骨的孔心到焊盘中心距离是 pitch/√2，
  * 扣掉焊盘半径与安全间距后剩下的就是"过孔半径"的余量，直径再 ×2。
  * 入参不是有限数（或 pitch 非正）时返回 null —— 没读器件就不该报一个假的几何上限。 */
@@ -1127,43 +1277,104 @@ function bgaUpdateRuleCheck(st) {
 }
 
 /* 只读地读一次板子的过孔规则。永不抛：平台接口缺失 / 同步抛 / 结构不认识
- * 一律落成 st.viaRule = { ok: false }，界面显示"—"且按钮禁用。
- * 成功后 st.ruleRoot 保留根配置对象（写回时用它，保证写的是同一份结构）。 */
+ * 一律落成 st.viaRule = { ok: false }，弹窗把整块规则区收起来（不显示六个"—"）。
+ * 成功后 st.ruleRoot 保留根配置对象（写回时用它，保证写的是同一份结构）。
+ * 每条失败路径同时写 st.ruleDebug（0.3.1）：真机读不到时必须能回答"到底拿到了什么"。 */
 function bgaReadViaRule() {
   var st = bgaState();
   st.ruleRoot = null;
   st.viaRule = { ok: false };
+  st.ruleDebug = null;
+
+  var api = null;
+  try { api = (typeof eda === 'undefined') ? null : eda.pcb_Drc; } catch (e0) { api = null; }
+  var shape = bgaRuleApiShape(api);
+  if (!bgaFnOk(api, 'getCurrentRuleConfiguration')) {
+    // 接口不在或改了名：ruleDebug.api 里 hasDrc / 四个 typeof 就是直接答案。
+    st.ruleDebug = bgaRuleDebugMake('api-missing', shape, null, undefined);
+    try { bgaUpdateRuleCheck(st); } catch (e1) { /* 忽略：上限算不出来也不影响读取结论 */ }
+    return st.viaRule;
+  }
+
+  var root;
   try {
-    var api = (typeof eda === 'undefined') ? null : eda.pcb_Drc;
-    if (bgaFnOk(api, 'getCurrentRuleConfiguration')) {
-      var root = api.getCurrentRuleConfiguration();
-      if (root && typeof root === 'object') {
-        var hit = bgaFindViaRuleNode(root, '', 0);
-        if (hit && hit.node) {
-          var snap = bgaRuleSnapshot(hit.node);
-          st.ruleRoot = root;
-          st.viaRule = {
-            ok: true,
-            path: hit.path,
-            // raw: 规则里原样存着的半径（mil）；mm: 界面用的直径（mm 直径）。
-            raw: snap.raw,
-            mm: snap.mm,
-            // 0.2.x 的四个别名保留（规则冲突检查与旧调用点还在用它们）。
-            minDiaMm: snap.mm.diMin,
-            defDiaMm: snap.mm.diDef,
-            maxDiaMm: snap.mm.diMax,
-            minHoleMm: snap.mm.hoMin,
-            defHoleMm: snap.mm.hoDef,
-            maxHoleMm: snap.mm.hoMax
-          };
-        }
-      }
-    }
-  } catch (e) {
+    root = api.getCurrentRuleConfiguration();
+  } catch (e2) {
     st.ruleRoot = null;
     st.viaRule = { ok: false };
+    st.ruleDebug = bgaRuleDebugMake('throw', shape, bgaErrText(e2), undefined);
+    try { bgaUpdateRuleCheck(st); } catch (e3) { /* 忽略 */ }
+    return st.viaRule;
   }
-  try { bgaUpdateRuleCheck(st); } catch (e2) { /* 忽略：上限算不出来也不影响读取结论 */ }
+
+  // 平台可能返回 promise（真机未验证）。先记 empty，settle 后按同一套规则重落一次：
+  // 同步返回值和异步回包共用 bgaRuleApplyConfig，不各写一份分析。
+  var thenable = false;
+  try { thenable = !!(root && typeof root === 'object' && typeof root.then === 'function'); } catch (e4) { thenable = false; }
+  if (thenable) {
+    st.ruleDebug = bgaRuleDebugMake('empty', shape, null, root);
+    try { bgaUpdateRuleCheck(st); } catch (e5) { /* 忽略 */ }
+    try {
+      root.then(function (cfg) {
+        try { bgaRuleApplyConfig(st, shape, cfg); } catch (e6) { /* 回调里绝不让异常冒出去 */ }
+        try { bgaBump(); } catch (e7) { /* 界面重画失败也不影响结论 */ }
+      }, function (err) {
+        try {
+          st.ruleRoot = null;
+          st.viaRule = { ok: false };
+          st.ruleDebug = bgaRuleDebugMake('reject', shape, bgaErrText(err), undefined);
+          bgaUpdateRuleCheck(st);
+        } catch (e8) { /* 忽略 */ }
+        try { bgaBump(); } catch (e9) { /* 忽略 */ }
+      });
+    } catch (e10) { /* then 不可靠：保留 empty 结论，不再往下走 */ }
+    return st.viaRule;
+  }
+
+  return bgaRuleApplyConfig(st, shape, root);
+}
+
+/* 拿平台返回的配置落一次结论（同步返回值与 promise resolve 共用）。
+ * 成功 -> ok=true、清 ruleDebug；失败 -> stage=no-candidate（是对象但结构不认识）
+ * 或 empty（压根没返回对象）。深搜/取值自己抛了也算一次失败，异常留给诊断看。 */
+function bgaRuleApplyConfig(st, shape, root) {
+  st.ruleRoot = null;
+  st.viaRule = { ok: false };
+  st.ruleDebug = null;
+  var isObj = false;
+  try { isObj = !!(root && typeof root === 'object'); } catch (e0) { isObj = false; }
+  try {
+    if (isObj) {
+      var hit = bgaFindViaRuleNode(root, '', 0);
+      if (hit && hit.node) {
+        var snap = bgaRuleSnapshot(hit.node);
+        st.ruleRoot = root;
+        st.viaRule = {
+          ok: true,
+          path: hit.path,
+          // raw: 规则里原样存着的半径（mil）；mm: 界面用的直径（mm 直径）。
+          raw: snap.raw,
+          mm: snap.mm,
+          // 0.2.x 的四个别名保留（规则冲突检查与旧调用点还在用它们）。
+          minDiaMm: snap.mm.diMin,
+          defDiaMm: snap.mm.diDef,
+          maxDiaMm: snap.mm.diMax,
+          minHoleMm: snap.mm.hoMin,
+          defHoleMm: snap.mm.hoDef,
+          maxHoleMm: snap.mm.hoMax
+        };
+        st.ruleDebug = null;
+        try { bgaUpdateRuleCheck(st); } catch (e1) { /* 忽略 */ }
+        return st.viaRule;
+      }
+    }
+    st.ruleDebug = bgaRuleDebugMake(isObj ? 'no-candidate' : 'empty', shape, null, root);
+  } catch (e2) {
+    st.ruleRoot = null;
+    st.viaRule = { ok: false };
+    st.ruleDebug = bgaRuleDebugMake('throw', shape, bgaErrText(e2), root);
+  }
+  try { bgaUpdateRuleCheck(st); } catch (e3) { /* 忽略：上限算不出来也不影响读取结论 */ }
   return st.viaRule;
 }
 

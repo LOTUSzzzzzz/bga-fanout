@@ -212,6 +212,7 @@
    'pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip',
    'ruleTbl', 'rdDiMin', 'rdDiDef', 'rdDiMax', 'rdHoMin', 'rdHoDef', 'rdHoMax',
    'ruleCeil', 'ruleBtn', 'ruleUndo', 'ruleWarn', 'ruleErr', 'ruleHint', 'planWarn',
+   'ruleBox',
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
@@ -662,6 +663,10 @@
     el.ruleUndo.title = el.ruleUndo.disabled ? '还没有要撤销的改动' : '把六项恢复成规则里的当前值';
     el.ruleErr.textContent = ok ? (allErr || ruleMsg) : '';
     el.ruleHint.textContent = ok ? '' : '未读取到本板过孔规则';
+    /* 0.3.1：读不到规则就把整个规则区收起来（表格 + 几何上限 + 同步/撤销 + 提示）。
+     * 真机上平台不认这份结构，六个"—"和永远灰着的按钮只会让用户以为界面坏了；
+     * 要排查时走菜单「诊断信息」（stage + 候选数量进 toast，完整 JSON 进 sys_Log）。 */
+    if (el.ruleBox) { el.ruleBox.style.display = ok ? '' : 'none'; }
   }
 
   RULE_KEYS.forEach(function (key) {
