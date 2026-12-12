@@ -368,6 +368,32 @@ function makeGridPinsRC(rows, cols, cfg) {
   return pins;
 }
 
+// 0.5 mm pitch / 0.25 mm 焊盘的规则方阵（mil）。14x14 = 196 球，过得了生产路径的 minPads=40。
+// pitchMil / padMil 可覆盖，用来造 0.4 mm 的"无解"样本。
+const PITCH05_MIL = 19.685;   // 0.5 mm
+const PAD05_MIL = 9.8425;     // 0.25 mm
+function makeFinePins(n, cfg) {
+  cfg = cfg || {};
+  const x0 = cfg.x0 === undefined ? 1000 : cfg.x0;
+  const y0 = cfg.y0 === undefined ? 2000 : cfg.y0;
+  const pitchMil = cfg.pitchMil === undefined ? PITCH05_MIL : cfg.pitchMil;
+  const padMil = cfg.padMil === undefined ? PAD05_MIL : cfg.padMil;
+  const netOf = cfg.netOf || function (row, col) { return 'SIG_' + row + '_' + col; };
+  const pins = [];
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      pins.push({
+        padNumber: 'P' + (r * n + c),
+        x: x0 + c * pitchMil,
+        y: y0 + r * pitchMil,
+        diameter: padMil,
+        net: netOf(r, c)
+      });
+    }
+  }
+  return pins;
+}
+
 // 读器件 -> 注入方阵结论 -> 出计划：Task 7 的写入用例都从这里起步。
 async function loadPlanned(cfg) {
   const opts = Object.assign({ frame: 'show', pins: makeGridPins(3) }, cfg || {});
@@ -2007,7 +2033,10 @@ async function main() {
     ctx.bgaSetParams({ direction: 'ne' });
     assert.strictEqual(st.params.direction, 'ne');
     assert.strictEqual(st.params.viaDiameter, 0.29, '切回狗骨不得把参数放大回去');
-    assert.strictEqual(st.warning, null, 'st.warning=' + String(st.warning));
+    // 0.4.0 起狗骨模式也有软提示：这里孔径已被收敛成 0.19（< 0.2），会带一条板厂下限提示。
+    // 收敛类与 POFV 提示必须清空。
+    assert.ok(st.warning.indexOf('收敛') < 0, 'st.warning=' + String(st.warning));
+    assert.ok(st.warning.indexOf('POFV') < 0, 'st.warning=' + String(st.warning));
   });
 
   await test('盘中孔：先切中心再载入器件 -> 不偷偷改参数，改为报孔环溢出', async function () {
@@ -2339,6 +2368,160 @@ async function main() {
     ['id="ruleBox"', 'id="ruleTbl"', 'id="ruleBtn"', 'id="ruleUndo"'].forEach(function (needle) {
       assert.ok(html.indexOf(needle) >= 0, 'HTML 缺少 ' + needle);
     });
+  });
+
+  // ============ 0.4.0：0.65 / 0.5 mm pitch 狗骨 ============
+
+  await test('载入 0.5mm 器件：自动套用推荐参数（0.25/0.15、间距 0.10），无冲突', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.array.ok, true);
+    assert.ok(Math.abs(st.array.pitch - 0.5) < 1e-4, 'pitch=' + st.array.pitch);
+    assert.strictEqual(st.params.direction, 'ne');
+    assert.strictEqual(st.params.viaDiameter, 0.25);
+    assert.strictEqual(st.params.viaDrill, 0.15);
+    assert.strictEqual(st.params.trackWidth, 0.15);
+    assert.strictEqual(st.params.clearance, 0.10);
+    assert.strictEqual(st.paramsDirty, false);
+    assert.strictEqual(st.recommend.ok, true);
+    assert.strictEqual(st.plan.conflicts.length, 0, JSON.stringify(st.plan.conflicts));
+  });
+
+  await test('载入 0.8mm 器件：参数与现行默认完全一致（不回归）', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makePins() });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.params.direction, 'ne');
+    assert.strictEqual(st.params.viaDiameter, 0.4);
+    assert.strictEqual(st.params.viaDrill, 0.2);
+    assert.strictEqual(st.params.trackWidth, 0.15);
+    assert.strictEqual(st.params.clearance, 0.15);
+    assert.strictEqual(st.recommend.ok, true);
+  });
+
+  await test('手动改过参数后换器件：不再自动套用推荐值', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
+    ctx.bgaSetParams({ viaDiameter: 0.3 });
+    let st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.paramsDirty, true);
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.params.viaDiameter, 0.3, '手动值被推荐值覆盖了');
+    assert.strictEqual(st.params.clearance, 0.15, '手动值被推荐值覆盖了');
+    assert.strictEqual(st.recommend.ok, true);
+  });
+
+  await test('actions.recommend：回到推荐值并清掉 paramsDirty', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    ctx.bgaSetParams({ viaDiameter: 0.3, clearance: 0.15 });
+    assert.strictEqual(st.paramsDirty, true);
+    assert.strictEqual(ctx.bgaInstallActions().recommend, ctx.bgaRecommendParams, 'actions.recommend 没装上');
+    ctx.bgaRecommendParams();
+    assert.strictEqual(st.params.viaDiameter, 0.25);
+    assert.strictEqual(st.params.viaDrill, 0.15);
+    assert.strictEqual(st.params.clearance, 0.10);
+    assert.strictEqual(st.paramsDirty, false);
+    assert.strictEqual(st.plan.conflicts.length, 0);
+  });
+
+  await test('actions.recommend：没有器件时只提示，不改参数', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    const st = ctx.bgaState();
+    const before = JSON.stringify(st.params);
+    ctx.bgaRecommendParams();
+    assert.strictEqual(JSON.stringify(st.params), before);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('请先选择器件') >= 0, last.msg);
+  });
+
+  await test('actions.recommend：0.4mm 器件推荐无解 -> 只提示，不改参数', async function () {
+    const { ctx, fake } = load({
+      frame: 'show', pins: makeFinePins(14, { pitchMil: 15.748, padMil: 7.874 })
+    });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.recommend.ok, false);
+    assert.strictEqual(st.params.viaDiameter, 0.4, '无解时不该套用任何值');
+    const before = JSON.stringify(st.params);
+    ctx.bgaRecommendParams();
+    assert.strictEqual(JSON.stringify(st.params), before);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('盘中孔') >= 0, last.msg);
+  });
+
+  await test('skip* 与 allowSkipConflict 的变化不算手动改参数', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    ctx.bgaSetParams({ skipPower: false });
+    assert.strictEqual(st.paramsDirty, false);
+    ctx.bgaSetParams({ allowSkipConflict: true });
+    assert.strictEqual(st.paramsDirty, false);
+    // 弹窗每次 change 会把八个字段全推过来：值没变就不算改过。
+    ctx.bgaSetParams({
+      viaDrill: 0.15, viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10, direction: 'ne',
+      skipPower: true, skipNC: true, allowSkipConflict: false
+    });
+    assert.strictEqual(st.paramsDirty, false);
+  });
+
+  await test('0.5mm 器件：默认板规则下盘径与孔径都报规则冲突；降下限后都消失', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    // 几何上限 = 2 × (0.5/√2 − 0.125 − 0.10) ≈ 0.257；孔径上限 = 0.257 − 0.10 ≈ 0.157
+    assert.ok(Math.abs(st.ruleCheck.ceilingMm - 0.2571) < 1e-3, 'ceilingMm=' + st.ruleCheck.ceilingMm);
+    assert.ok(Math.abs(st.ruleCheck.holeCeilingMm - 0.1571) < 1e-3, 'holeCeilingMm=' + st.ruleCheck.holeCeilingMm);
+    assert.strictEqual(st.ruleCheck.conflict, true, '盘径下限 0.5 > 0.257');
+    assert.strictEqual(st.ruleCheck.holeConflict, true, '孔径下限 0.3 > 0.157');
+    ctx.bgaLowerRuleToParams();
+    assert.strictEqual(st.ruleCheck.conflict, false);
+    assert.strictEqual(st.ruleCheck.holeConflict, false);
+  });
+
+  await test('0.5mm 推荐参数：提示孔径 0.15 非常规；不阻止应用', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.ok(typeof st.warning === 'string' &&
+      st.warning.indexOf('孔径 0.15 mm 属非常规工艺') >= 0, String(st.warning));
+    assert.strictEqual(st.plan.conflicts.length, 0);
+  });
+
+  await test('间距低于 0.10：提示已是 BGA 处下限', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    ctx.bgaSetParams({ clearance: 0.09 });
+    assert.ok(st.warning.indexOf('间距 0.09 mm 已是 BGA 处下限') >= 0, String(st.warning));
+  });
+
+  await test('0.4mm 器件：提示需要盘中孔；参数不被自动改', async function () {
+    const { ctx, fake } = load({
+      frame: 'show', pins: makeFinePins(14, { pitchMil: 15.748, padMil: 7.874 })
+    });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.recommend.ok, false);
+    assert.strictEqual(st.params.viaDiameter, 0.4);
+    assert.ok(st.warning.indexOf('这档 pitch 狗骨放不下，需要盘中孔') >= 0, String(st.warning));
+  });
+
+  await test('计划级冲突：勾选「允许跳过冲突球」也拒绝写入', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    ctx.bgaSetParams({ viaDiameter: 0.45, allowSkipConflict: true });
+    assert.ok(st.plan.conflicts.some(function (c) { return c.kind === 'plan-gap'; }), '没有计划级冲突');
+    await ctx.bgaApply();
+    assert.strictEqual(fake.calls.vias.length, 0, '有计划级冲突却写了过孔');
+    assert.strictEqual(fake.calls.lines.length, 0, '有计划级冲突却写了短线');
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('计划级冲突') >= 0, last.msg);
+    assert.strictEqual(last.type, 'error');
   });
 
   console.log('\n' + passed + ' passed');

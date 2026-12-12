@@ -100,6 +100,8 @@
     <span id="barTitle">BGA 自动扇出</span>
     <span class="barDiv" aria-hidden="true"></span>
     <span class="stat">器件 <b id="sDev">—</b></span>
+    <span class="stat">间距 <b id="sPitch">—</b></span>
+    <span class="stat">参数 <b id="sSrc">—</b></span>
     <span class="stat">信号球 <b id="sSig">0</b></span>
     <span class="stat">电源地 <b id="sPwr">0</b></span>
     <span class="stat">计划孔 <b id="sVia">0</b></span>
@@ -185,6 +187,7 @@
       <div class="row"><input id="pSkipPower" type="checkbox" checked><span>跳过电源/地</span></div>
       <div class="row"><input id="pSkipNC" type="checkbox" checked><span>跳过无网络球</span></div>
       <div class="row"><input id="pAllowSkip" type="checkbox"><span>允许跳过冲突球</span></div>
+      <div class="row"><button id="recBtn" type="button" disabled>采用推荐参数</button></div>
       <div id="planWarn"></div>
       <div id="netBox">
         <label>网络选择</label>
@@ -251,13 +254,13 @@
   var UNIT_INPUT_MIN = { pDrill: 0.05, pVia: 0.05, pWidth: 0.01, pClear: 0 };
 
   var el = {};
-  ['sDev', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'undoBtn', 'hlBtn', 'pUnit',
+  ['sDev', 'sPitch', 'sSrc', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'undoBtn', 'hlBtn', 'pUnit',
    'barTitle', 'collapseBtn',
    'pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip',
    'rstDrill', 'rstVia', 'rstWidth', 'rstClear',
    'ruleTbl', 'rdDiMin', 'rdDiDef', 'rdDiMax', 'rdHoMin', 'rdHoDef', 'rdHoMax',
    'ruleCeil', 'ruleBtn', 'ruleUndo', 'ruleWarn', 'ruleErr', 'ruleHint', 'planWarn',
-   'ruleBox',
+   'ruleBox', 'recBtn',
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
@@ -754,8 +757,11 @@
     // 几何上限 + 冲突提示：与本板 pitch/padR/clearance 有关，识别出方阵后才有意义。
     var check = st ? (st.ruleCheck || null) : null;
     el.ruleCeil.textContent = (check && typeof check.ceilingMm === 'number') ? ruleText(check.ceilingMm) : '—';
-    if (check && check.conflict) {
-      el.ruleWarn.textContent = '⚠ 规则下限高于本板几何上限，按规则打孔会与焊盘冲突';
+    if (check && (check.conflict || check.holeConflict)) {
+      var warnParts = [];
+      if (check.conflict) { warnParts.push('规则盘径下限高于本板几何上限'); }
+      if (check.holeConflict) { warnParts.push('规则孔径下限高于本板孔径上限'); }
+      el.ruleWarn.textContent = '⚠ ' + warnParts.join('；') + '，按规则打孔会与焊盘冲突';
       el.ruleWarn.className = 'on';
     } else {
       el.ruleWarn.textContent = ok && check && typeof check.ceilingMm === 'number'
@@ -838,6 +844,10 @@
   });
 
   el.pickBtn.addEventListener('click', function () { call('pick'); });
+  el.recBtn.addEventListener('click', function () {
+    call('recommend');
+    render();
+  });
   el.hlBtn.addEventListener('click', function () {
     call('highlight');
     render();
@@ -960,7 +970,10 @@
       return;
     }
     plan.conflicts.slice(0, 40).forEach(function (c) {
-      line('球 ' + c.number + ' · ' + c.kind + ' · 实测 ' + unitFormat(c.gap, unit) +
+      // 计划级冲突没有球号：'*' 显示成"全部"，类型列显示"计划级"。
+      var who = c.number === '*' ? '全部' : ('球 ' + c.number);
+      var kind = c.kind === 'plan-gap' ? '计划级' : c.kind;
+      line(who + ' · ' + kind + ' · 实测 ' + unitFormat(c.gap, unit) +
            ' / 要求 ' + unitFormat(c.required, unit) +
            (c.detail ? ' · ' + c.detail : ''));
     });
@@ -996,6 +1009,16 @@
     var skipped = (plan && plan.skipped) ? plan.skipped : {};
 
     el.sDev.textContent = comp ? (comp.designator || comp.primitiveId || '—') : '—';
+    el.sPitch.textContent = (st.array && st.array.ok && typeof st.array.pitch === 'number')
+      ? unitFormat(st.array.pitch, unit) : '—';
+    el.sSrc.textContent = !comp ? '—'
+      : (st.paramsDirty ? '已手动修改'
+        : ((st.recommend && st.recommend.ok) ? '已套用推荐参数' : '默认'));
+    var canRec = !!(comp && st.recommend && st.recommend.ok &&
+      st.actions && typeof st.actions.recommend === 'function');
+    el.recBtn.disabled = !canRec;
+    el.recBtn.title = canRec ? '把孔径 / 盘径 / 线宽 / 间距 / 方向恢复成这档 pitch 的推荐值'
+      : (!comp ? '先选择器件' : '这档 pitch 没有可用的推荐值');
     el.empty.style.display = comp ? 'none' : 'flex';
     el.empty.textContent = EMPTY_TEXT;
 
@@ -1025,10 +1048,16 @@
     el.sVia.textContent = plan ? plan.items.length : 0;
     el.sCon.textContent = plan && plan.conflicts ? plan.conflicts.length : 0;
 
-    var blockedByConflict = !!(plan && plan.conflicts && plan.conflicts.length && !params.allowSkipConflict);
+    // 计划级冲突影响所有球，「允许跳过冲突球」救不了：按钮永远禁用。
+    var hasPlanGap = !!(plan && plan.conflicts && plan.conflicts.some(function (c) {
+      return c.kind === 'plan-gap';
+    }));
+    var blockedByConflict = hasPlanGap ||
+      !!(plan && plan.conflicts && plan.conflicts.length && !params.allowSkipConflict);
     el.applyBtn.disabled = !plan || !plan.items.length || blockedByConflict || !hasApply(st);
     el.applyBtn.title = !hasApply(st) ? '应用（写入图元）将在确认步骤中接入'
-      : (blockedByConflict ? '存在间距冲突，需先勾选"允许跳过冲突球"' : '把预览的孔与线写入 PCB');
+      : (hasPlanGap ? '存在计划级冲突（按整片阵列的间隙计算），无法逐球跳过，无法写入'
+        : (blockedByConflict ? '存在间距冲突，需先勾选"允许跳过冲突球"' : '把预览的孔与线写入 PCB'));
     el.undoBtn.disabled = !canUndo(st);
     /* 0.3.6：按钮文案缩成「撤销」，完整含义保留在 title 里（前面这段是完整按钮名）。 */
     el.undoBtn.title = '撤销本次扇出：' + (canUndo(st) ? '批量删除最近一次「应用」写出的过孔与短线'

@@ -8,7 +8,7 @@
 var BGA = {
   // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
   // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
-  version: '0.3.7',
+  version: '0.4.0',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
@@ -91,6 +91,11 @@ function bgaState() {
       // 最近一次切到盘中孔时自动收敛的说明（空数组 = 这一轮没有收敛）。
       // 与 warning 分开存：warning 每次重算，收敛说明只在"真的改了参数"时才有。
       vipNotes: [],
+      // 用户是否手动改过几何参数（孔径 / 盘径 / 线宽 / 间距 / 方向）。
+      // false 时载入器件会自动套用推荐值；true 之后换器件不再自动套用。
+      paramsDirty: false,
+      // 当前器件的推荐参数（geoRecommend 的结果）；没有器件或识别不出方阵时为 null。
+      recommend: null,
       error: null,
       revision: 0
     };
@@ -710,6 +715,17 @@ function bgaLoadComponent(comp) {
       // 旧计划必须和 component/pads/array 在同一个提交块里失效：任何一条失败路径
       // 都不允许让新器件配上上一颗的计划（几何会写到错的位置上）。
       st.plan = null;
+      // 推荐参数（0.4.0）：只在用户没手动改过参数时套用。0.8mm 档算出来就是现行默认值，
+      // 所以老用户的行为不变；0.65 / 0.5mm 档才会真的换值。纯函数都在 geometry.js。
+      st.recommend = null;
+      if (array && array.ok) {
+        var recPadDia = bgaPadDiaMm(st);
+        if (recPadDia !== null) { st.recommend = geoRecommend(array.pitch, recPadDia); }
+        // 严格判等：热更新后复用旧状态时 paramsDirty 可能是 undefined，不能当成“没改过”。
+        if (st.recommend && st.recommend.ok && st.paramsDirty === false) {
+          geoApplyRecommend(st.params, st.recommend);
+        }
+      }
       // 规则只读：换器件后顺手读一次，弹窗里的"设计规则（过孔）"才有值，
       // 几何上限也才有 pitch/padR 可算。写规则永远只由用户点按钮触发。
       bgaReadViaRule();
@@ -855,26 +871,49 @@ function bgaConvergeVipParams(st) {
   return notes;
 }
 
-/* 重算 st.warning（软提示）：盘中孔的工艺说明、参数收敛说明、孔环溢出风险。
- * 非盘中孔一律清空 —— 界面上的提示绝不能跟着上一个方向留在那儿。
- * 溢出只在"收敛没能生效"时才会出现（例如先切盘中孔、后载入更小的球）。 */
+/* 「采用推荐参数」：用户随时一键回到推荐值，并清掉 paramsDirty
+ * （之后换器件会重新自动套用）。无器件 / 无解都只提示，不改任何状态。 */
+function bgaRecommendParams() {
+  var st = bgaState();
+  var rec = st.recommend;
+  if (!st.component || !rec) {
+    bgaToast('请先选择器件', 'warn');
+    return st.params;
+  }
+  if (!rec.ok) {
+    bgaToast('这档 pitch 狗骨放不下，需要盘中孔（本轮不支持）', 'warn');
+    return st.params;
+  }
+  geoApplyRecommend(st.params, rec);
+  st.paramsDirty = false;
+  st.vipNotes = [];
+  bgaUpdatePlanWarning(st);
+  bgaComputePlan();
+  bgaBump();
+  bgaToast('已采用推荐参数', 'success');
+  return st.params;
+}
+
+/* 重算 st.warning（软提示）：任何模式都可能有提示，没有提示时为 null。
+ * center 模式保留原有的三条；板厂下限与推荐无解对所有模式生效（纯函数在 geometry.js）。
+ * 全部是软提示：不阻止应用。 */
 function bgaUpdatePlanWarning(st) {
   var s = st || bgaState();
   var p = s.params || {};
-  if (p.direction !== 'center') {
-    s.warning = null;
-    return null;
-  }
   var notes = [];
-  var vip = s.vipNotes || [];
-  for (var i = 0; i < vip.length; i++) { notes.push(vip[i]); }
-  var padDia = bgaPadDiaMm(s);
-  if (padDia !== null && !geoViaFitsPad(p.viaDiameter, padDia)) {
-    notes.push('过孔盘径大于焊盘直径，盘中孔会溢出焊盘边缘');
+  var i;
+  if (p.direction === 'center') {
+    var vip = s.vipNotes || [];
+    for (i = 0; i < vip.length; i++) { notes.push(vip[i]); }
+    var padDia = bgaPadDiaMm(s);
+    if (padDia !== null && !geoViaFitsPad(p.viaDiameter, padDia)) {
+      notes.push('过孔盘径大于焊盘直径，盘中孔会溢出焊盘边缘');
+    }
+    notes.push('盘中孔需要树脂塞孔+电镀填平（POFV）工艺，请确认板厂支持');
   }
-  // 工艺要求与"参数是否合规"无关，永远排在最后一句。
-  notes.push('盘中孔需要树脂塞孔+电镀填平（POFV）工艺，请确认板厂支持');
-  s.warning = notes.join('；');
+  var fab = geoFabNotes(p, s.recommend);
+  for (i = 0; i < fab.length; i++) { notes.push(fab[i]); }
+  s.warning = notes.length ? notes.join('；') : null;
   return s.warning;
 }
 
@@ -915,14 +954,10 @@ function bgaSetParams(params) {
   var st = bgaState();
   if (!params) { return st.params; }
   var p = st.params;
-  ['viaDrill', 'viaDiameter', 'trackWidth', 'clearance'].forEach(function (k) {
-    var v = parseFloat(params[k]);
-    if (isFinite(v) && v > 0) { p[k] = v; }
-  });
-  // 'center' 不在 GEO_DIRS 里（它不是对角狗骨，没有偏移量），必须单独放行。
-  if (params.direction === 'center' || (params.direction && GEO_DIRS[params.direction])) {
-    p.direction = params.direction;
-  }
+  // 几何参数交给 geometry.js 的纯函数合并：只有"真的变了"才置 paramsDirty。
+  // 弹窗每次 change 都把八个字段全推过来（pushParams 不做差量），只勾了「跳过电源/地」
+  // 不该被当成"用户手动改过参数"。
+  if (geoMergeParams(p, params)) { st.paramsDirty = true; }
   var skipChanged = false;
   var powerChanged = false;
   var ncChanged = false;
@@ -1331,10 +1366,14 @@ function bgaUpdateRuleCheck(st) {
   var padR = (s.pads && s.pads.length && typeof s.pads[0].r === 'number') ? s.pads[0].r : null;
   var clr = (s.params && typeof s.params.clearance === 'number') ? s.params.clearance : null;
   var ceiling = (pitch === null || padR === null || clr === null) ? null : bgaRuleCeiling(pitch, padR, clr);
+  var ruleMinHole = (s.viaRule && s.viaRule.ok) ? s.viaRule.minHoleMm : null;
   s.ruleCheck = {
     ceilingMm: ceiling,
     conflict: !!(s.viaRule && s.viaRule.ok && ceiling !== null &&
-      typeof s.viaRule.minDiaMm === 'number' && s.viaRule.minDiaMm > ceiling)
+      typeof s.viaRule.minDiaMm === 'number' && s.viaRule.minDiaMm > ceiling),
+    // 孔径下限也要查：盘径放得下不代表孔径放得下（0.5mm 档孔径上限只有 0.157）。
+    holeCeilingMm: geoRuleHoleCeiling(ceiling, BGA_VIP_RING),
+    holeConflict: geoRuleHoleConflict(ceiling, BGA_VIP_RING, ruleMinHole)
   };
   return s.ruleCheck;
 }
@@ -1743,6 +1782,12 @@ function bgaApply() {
     return Promise.resolve();
   }
   var conflicts = (plan.conflicts && plan.conflicts.length) ? plan.conflicts : [];
+  // 计划级冲突（number === '*'）影响每一个球，没有"跳过冲突球"这回事：勾了开关也一律拒绝。
+  var planGap = geoFirstPlanGap(conflicts);
+  if (planGap) {
+    bgaToast('存在计划级冲突（' + planGap + '），按整片阵列的间隙计算，无法逐球跳过，已禁止写入', 'error');
+    return Promise.resolve();
+  }
   if (conflicts.length && !st.params.allowSkipConflict) {
     bgaToast('存在冲突，已禁止写入（可勾选「允许跳过冲突球」）', 'error');
     return Promise.resolve();
@@ -1863,6 +1908,7 @@ function bgaInstallActions() {
     undoLast: bgaUndoLastApply,
     lowerRule: bgaLowerRuleToParams,
     writeRule: bgaWriteViaRule,
+    recommend: bgaRecommendParams,
     resize: bgaResizeFrame
   };
   return st.actions;
