@@ -2,7 +2,7 @@
 <html lang="zh-Hans">
 <head>
 <meta charset="utf-8">
-<title>BGA 自动扇出</title>
+<title>自定义BGA扇出</title>
 <style>
   /* 浅色主题：顶部栏取客户端菜单栏主色 —— 对 pcb-now.png 采样得到纯色 #5588FF（无渐变）。 */
   html, body { margin: 0; height: 100%; font-family: "Microsoft YaHei", system-ui, sans-serif; background: #ffffff; color: #1f2328; }
@@ -112,7 +112,7 @@
 </head>
 <body>
   <div id="bar">
-    <span id="barTitle">BGA 自动扇出</span>
+    <span id="barTitle">自定义BGA扇出</span>
     <span id="barVer"></span>
     <span style="flex:1"></span>
     <button id="hlBtn" disabled title="高亮将扇出的网络">高亮网络</button>
@@ -1168,12 +1168,12 @@
     el.empty.style.display = comp ? 'none' : 'flex';
     el.empty.textContent = EMPTY_TEXT;
 
-    // 顶栏标题带位号：选了器件才算「BGA 自动扇出 · U1」，没选就保持纯标题。
+    // 顶栏标题带位号：选了器件才算「自定义BGA扇出 · U1」，没选就保持纯标题。
     // 拾取中改成操作提示：顶栏只剩这一条，用户不用猜怎么退出。
     var picking = pickingNow(st);
     var devName = comp ? (comp.designator || comp.primitiveId || '') : '';
     el.barTitle.textContent = picking ? '点击画布上的 BGA（点「取消选择」退出）'
-      : (devName ? ('BGA 自动扇出 · ' + devName) : 'BGA 自动扇出');
+      : (devName ? ('自定义BGA扇出 · ' + devName) : '自定义BGA扇出');
     el.barVer.textContent = st.version ? ('v' + st.version) : '';
     el.pickBtn.textContent = picking ? '取消选择' : '选择器件';
     el.pickBtn.title = picking ? '取消选择器件，弹窗展开' : '在画布上点选目标 BGA';

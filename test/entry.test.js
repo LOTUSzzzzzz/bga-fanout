@@ -558,7 +558,7 @@ async function main() {
     assert.strictEqual(open[2], 820);
     assert.strictEqual(open[3], 660);
     assert.strictEqual(open[4], 'bgaFanout');
-    assert.strictEqual(open[5].title, 'BGA 自动扇出');
+    assert.strictEqual(open[5].title, '自定义BGA扇出');
     assert.strictEqual(fake.calls.toasts.length, 0);
     assert.strictEqual(fake.eda.__bgaFanout.revision, 1);
   });
@@ -2080,6 +2080,41 @@ async function main() {
     assert.strictEqual(fake.eda.__bgaFanout.version, '0.4.2');
   });
 
+  // ============ 名称：自定义BGA扇出 ============
+
+  await test('名称：扩展名、菜单、语言包、窗口标题、就绪提示、弹窗标题统一为「自定义BGA扇出」', async function () {
+    const fs = require('fs');
+    const path = require('path');
+    const NAME = '自定义BGA扇出';
+    const root = path.join(__dirname, '..');
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, 'extension.json'), 'utf8'));
+    assert.strictEqual(manifest.displayName, NAME, 'extension.json displayName');
+    assert.strictEqual(manifest.headerMenus.pcb[0].title, NAME, '菜单标题');
+    const locale = JSON.parse(fs.readFileSync(path.join(root, 'locales', 'zh-Hans.json'), 'utf8'));
+    assert.strictEqual(locale['extension.displayName'], NAME, '语言包 displayName');
+
+    const { ctx, fake } = load({ frame: 'open' });
+    ctx.openFanoutDialog();
+    await tick();
+    const open = fake.calls.iframe.filter(function (c) { return c[0] === 'open'; })[0];
+    assert.strictEqual(open[5].title, NAME, '窗口标题');
+
+    ctx.activate('onEditorPcb');
+    await settle();
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg, NAME + '插件已就绪', '就绪提示');
+
+    // 内部标识不是展示名：包名、uuid、iframe id 都保持原样
+    assert.strictEqual(manifest.name, 'bga-fanout');
+    assert.strictEqual(manifest.uuid, ctx.BGA.uuid);
+    assert.strictEqual(open[4], 'bgaFanout');
+
+    // 弹窗里不再残留旧名字
+    const html = fs.readFileSync(path.join(root, 'iframe', 'fanout.html'), 'utf8');
+    assert.ok(html.indexOf('<title>' + NAME + '</title>') >= 0, '弹窗 <title>');
+    assert.ok(html.indexOf('BGA 自动扇出') < 0, '弹窗里还留着旧名字');
+  });
+
   // ============ Task 10：设计规则（过孔）============
   // 真机：0.8mm pitch 板扇出后 DRC 报"过孔外径 15.7mil 应 ≥ 19.7mil"，下限来自
   // viaSize 规则的 minRadius（半径，mil）。规则 0.5mm 与对角狗骨几何上限 0.441mm
@@ -2230,7 +2265,7 @@ async function main() {
     assert.strictEqual(props.minimizeButton, false, 'props.minimizeButton 不是 false');
     assert.ok(!('minimizeStyle' in props), 'props 里还留着 minimizeStyle=' + props.minimizeStyle);
     // 原生的标题栏按钮可以关，但标题不能丢（真机上标题是唯一的窗口标识）
-    assert.strictEqual(props.title, 'BGA 自动扇出', 'props.title 被弄丢了');
+    assert.strictEqual(props.title, '自定义BGA扇出', 'props.title 被弄丢了');
   });
 
   await test('bgaInstallActions：actions.resize 已安装且指向 bgaResizeFrame', function () {

@@ -1,4 +1,4 @@
-/* BGA 自动扇出 - 沙箱入口（Task 7：把预览出的扇出真正写到 PCB 上）
+/* 自定义BGA扇出 - 沙箱入口（Task 7：把预览出的扇出真正写到 PCB 上）
  * 可重入：每次触发都会重新执行整个文件，顶层只放常量与函数声明，不放副作用。
  * 沙箱禁止 document / window / fetch / eval / Function / localStorage；一切走 eda.*。
  * 弹窗（iframe/fanout.html）只能通过 eda.__bgaFanout 读写状态、经 __bgaFanout.actions
@@ -213,7 +213,7 @@ function bgaDiagSeq(d) {
 
 function activate(eventName) {
   if (eventName === 'onEditorPcb') {
-    bgaToast('BGA 扇出插件已就绪', 'success');
+    bgaToast('自定义BGA扇出插件已就绪', 'success');
   }
 }
 
@@ -422,7 +422,7 @@ function bgaOpenOnce(d) {
      * （iframe/fanout.html），它只藏内容、保留顶栏。
      * 显式传 false 而不是删掉这个键：有的客户端缺省会自己画一个最小化按钮。 */
     return eda.sys_IFrame.openIFrame(BGA.html, BGA.width, BGA.height, BGA.iframeId, {
-      title: 'BGA 自动扇出',
+      title: '自定义BGA扇出',
       minimizeButton: false
     });
   }), BGA.frameTimeout).then(function (o) {
