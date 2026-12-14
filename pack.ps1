@@ -28,6 +28,11 @@ foreach ($item in @('extension.json', 'js', 'iframe', 'locales', 'assets')) {
   if (Test-Path $src) { Copy-Item $src (Join-Path $stage $item) -Recurse -Force }
 }
 
+# Detail page: the client shows the package-root readme.md on the extension's detail tab
+# (it only looks for readme.md / readme.txt / readme at the root). Source lives in docs/.
+$readme = Join-Path $root 'docs/readme.md'
+if (Test-Path $readme) { Copy-Item $readme (Join-Path $stage 'readme.md') -Force }
+
 New-Item -ItemType Directory -Force -Path (Join-Path $root 'dist') | Out-Null
 $zip = Join-Path $root ('dist/bga-fanout-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.eext')
 if (Test-Path $zip) { Remove-Item $zip -Force }

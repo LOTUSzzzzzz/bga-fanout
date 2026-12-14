@@ -7,6 +7,8 @@
   "publisher": "bga-fanout",
   "categories": "PCB",
   "keywords": ["PCB", "BGA", "扇出", "fanout", "0.8mm", "0.5mm", "0.4mm", "盘中孔"],
+  "repository": { "url": "https://github.com/LOTUSzzzzzz/bga-fanout" },
+  "homepage": "https://github.com/LOTUSzzzzzz/bga-fanout",
   "images": {},
   "engines": { "eda": ">=4.1.0" },
   "activationEvents": {
