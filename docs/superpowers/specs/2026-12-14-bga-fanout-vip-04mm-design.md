@@ -83,6 +83,7 @@ geoVipLimits(pitch, padDia, rules?)   -> { ok, maxOuter, maxVia, maxDrill, notes
 geoVipCheck(pitch, padDia, viaDrill, viaPad, rules?)
                                        -> { ok, errors, warnings, numbers: { outer, ring, holeGap, bridge } }
 geoRecommendVip(pitch, padDia, rules?) -> { ok, mode: 'vip', params: { direction: 'center', viaDiameter, viaDrill, clearance }, gaps: null, notes }
+geoVipEscapeNote(pitch, viaDrill)     -> 孔边到孔边 − 2×孔到线（0.15）小于最细线（2.5 mil）时返回一句内层逃逸提示，否则 null
 geoRecommend(pitch, padDia, opts?)     -> 狗骨有解：mode 'dogbone'（不变）；狗骨无解：改调 geoRecommendVip
 geoFabNotes(params, recommend)         -> 推荐是盘中孔且当前不是 center 时提示切换
 geoApplyRecommend(params, recommend)   -> 盘中孔推荐不带线宽（不画短线），没有就不动它
@@ -115,7 +116,15 @@ geoApplyRecommend(params, recommend)   -> 盘中孔推荐不带线宽（不画�
   - 与旧规则的区别：旧规则要求孔盘比焊盘小一圈（0.39 焊盘 → 0.29 盘径 / 0.19 孔径）；新规则允许孔盘等于焊盘（0.39 → 0.39 / 0.29，0.25 → 0.25 / 0.15）。
 - **提示**（`bgaUpdatePlanWarning`，center 模式）：`geoVipCheck` 的 `errors` 前面加"超限："，`warnings` 原样；再加 POFV 工艺说明。`geoFabNotes` 照常给孔径 <0.2、间距 <0.10 的提示。
 - **切回狗骨**：恢复切进盘中孔之前的过孔参数（`st.dogBoneVia`，0.4.1 起）；点「采用推荐参数」会清掉这份快照。
-- **弹窗**：不需要改。提示文字走 `st.warning`，"采用推荐参数"按钮只看 `st.recommend.ok`，方向下拉里已有"盘中孔"。
+- **弹窗**：提示文字走 `st.warning`，"采用推荐参数"按钮只看 `st.recommend.ok`，方向下拉里已有"盘中孔"。
+- **内层逃逸提示**（center 模式）：`geoVipEscapeNote(pitch, viaDrill)`。孔边到孔边扣掉两侧孔到线各 0.15 mm 后小于 2.5 mil 时提示"每个球都打通孔会把阵列下方的内层堵死……要靠只跨 L1–L2 的盲孔把 L3、L4 留空，或错开打孔"。0.4 / 0.15、0.5 / 0.15、0.5 / 0.20 会提示；0.65 / 0.20、0.8 / 0.20 不会。
+
+### 4.1 数值显示（2026-12-14）
+
+- 插件里显示的数值一律最多两位小数：0.201 → 0.2，0.3988 → 0.4。提示文案（`geoMmText` / `bgaMmText`）与弹窗（`unitToDisplay`，mm 与 mil 都是）用同一套取整。
+- 弹窗里没被用户动过的输入框回传**精确值**（`shownNum`）：只改别的格子不会把第三位小数悄悄抹掉。真的敲过的格子才按输入解析。
+- 冲突列表的"实测间隙"向下取整（`unitFormatGap`）：0.0999 不显示成 0.1，避免违例看起来像达标。
+- 提示里不印三位小数的数：推荐环宽 0.075 改成印"孔盘宜比孔径大 0.15 mm"。
 
 ---
 
@@ -133,8 +142,8 @@ geoApplyRecommend(params, recommend)   -> 盘中孔推荐不带线宽（不画�
 
 ## 6. 验证
 
-- `test/geometry.test.js`：86 条（原 60 + 盘中孔规则 26）。含"推荐值必须过自己的校验"与"按推荐参数调 geoPlan 四档零冲突"两条不变量。
-- `test/entry.test.js`：124 条（原 118）。含 0.4 mm / 0.25 焊盘器件的自动套用、应用（只写过孔，孔径 0.15 / 盘径 0.25）、手动改孔径后的收敛与超限提示、切回狗骨的恢复。
-- `test/rule.test.js` 14、`test/units.test.js` 13、弹窗冒烟：不变。
+- `test/geometry.test.js`：90 条（原 60 + 盘中孔规则与内层逃逸 30）。含"推荐值必须过自己的校验"与"按推荐参数调 geoPlan 四档零冲突"两条不变量。
+- `test/entry.test.js`：124 条（原 118）。含 0.4 mm / 0.25 焊盘器件的自动套用、应用（只写过孔，孔径 0.15 / 盘径 0.25）、手动改孔径后的收敛与超限提示、切回狗骨的恢复、内层逃逸提示。
+- `test/rule.test.js` 14、`test/units.test.js` 14（两位小数显示、实测间隙向下取整、弹窗接线静态检查）、弹窗冒烟（两位小数、没动过的格子回传精确值、mil 切换）。
 - 逐球间距检查与计划级检查统一用 `GEO_GAP_EPS`（0.4 − 0.125 − 0.125 = 0.1499999999999999 不再误报冲突）。
 - 未经真机验证：0.4 mm 器件在嘉立创 EDA 里的识别、写入与板厂评审。
