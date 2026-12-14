@@ -69,6 +69,8 @@ function bgaState() {
       lastApply: null,
       // 更早几次 apply 的清单（新的在最后）；lastApply 撤完就露出最后一条。
       applyHistory: [],
+      // 已撤销、可以重做的批次（最近撤销的在最后）：{ items, params }。新的「应用」会清空它。
+      redoStack: [],
       params: JSON.parse(JSON.stringify(BGA_DEFAULTS)),
       // 网络清单：netClasses 是分类结果（signal|power|ground|none），
       // allowedNets 是弹窗里勾选框的真实来源（net -> boolean）。
@@ -1841,19 +1843,29 @@ function bgaPrimitiveId(p) {
 
 // 过孔 id 与短线 id 共用一个上限：超出的不再记，避免几百次 apply 后状态无限增长。
 function bgaPushUndoId(acc, key, id) {
-  if (id === undefined || id === null || id === '') { return; }
-  if (acc.viaIds.length + acc.lineIds.length >= BGA_MAX_UNDO_IDS) { return; }
+  if (id === undefined || id === null || id === '') { return false; }
+  if (acc.viaIds.length + acc.lineIds.length >= BGA_MAX_UNDO_IDS) { return false; }
   acc[key].push(id);
+  return true;
+}
+
+// 上一次的清单挪进历史（最多留 BGA_MAX_UNDO_APPLIES 次）：连点几次「应用」也能一次撤一批。
+function bgaPushApplyHistory(st) {
+  if (!st.lastApply) { return; }
+  if (!st.applyHistory) { st.applyHistory = []; }
+  st.applyHistory.push(st.lastApply);
+  while (st.applyHistory.length > BGA_MAX_UNDO_APPLIES) { st.applyHistory.shift(); }
 }
 
 // 写一条计划项：先过孔，再短线。返回的 promise 永不 reject（Promise.all 才敢用）。
 // 过孔没写成就跳过短线：没有孔的短线是悬空的，还要多记一次失败，坏处更大。
 // 成功的图元 id 记进 acc.viaIds / acc.lineIds，供"撤销本次扇出"批量删除。
-function bgaWriteItem(st, it, toMil, acc) {
+// params 是写的时候用的那组尺寸（viaDrill / viaDiameter / trackWidth），重做要按它写回去。
+function bgaWriteItem(params, it, toMil, acc) {
   var via;
   try {
     via = eda.pcb_PrimitiveVia.create(it.net, toMil(it.via.x), toMil(it.via.y),
-      toMil(st.params.viaDrill), toMil(st.params.viaDiameter));
+      toMil(params.viaDrill), toMil(params.viaDiameter));
   } catch (e) {
     // 同步抛（接口缺失/参数被拒）与异步 reject 等价：这一项记失败，继续下一项。
     acc.viaFail++;
@@ -1863,7 +1875,8 @@ function bgaWriteItem(st, it, toMil, acc) {
     // 平台成功时可能 resolve undefined / null，只有明确的 false 才算失败。
     if (v === false) { acc.viaFail++; return; }
     acc.viaOk++;
-    bgaPushUndoId(acc, 'viaIds', bgaPrimitiveId(v));
+    // 记进撤销清单的才同时记进重做清单：没记 id 的图元撤销删不掉，重做再写一遍就成了重复。
+    if (bgaPushUndoId(acc, 'viaIds', bgaPrimitiveId(v)) && acc.items) { acc.items.push(it); }
     // 盘中孔（center）的计划项没有短线：孔铜直接连焊盘，这里一条线都不写。
     // 跳过不是失败，也不能记 lineOk —— 计数必须如实反映"写了几段线"。
     if (!it.trace) { return; }
@@ -1871,7 +1884,7 @@ function bgaWriteItem(st, it, toMil, acc) {
     try {
       line = eda.pcb_PrimitiveLine.create(it.net, BGA_TOP_LAYER,
         toMil(it.trace.x1), toMil(it.trace.y1), toMil(it.trace.x2), toMil(it.trace.y2),
-        toMil(st.params.trackWidth));
+        toMil(params.trackWidth));
     } catch (e2) {
       acc.lineFail++;
       return;
@@ -1890,14 +1903,14 @@ function bgaWriteItem(st, it, toMil, acc) {
 
 // 分批跑：每批 Promise.all，批与批之间串行。单条不 reject，所以一批里坏一条
 // 不会把整批拖成失败。
-function bgaWriteBatch(st, list, toMil, acc) {
+function bgaWriteBatch(params, list, toMil, acc) {
   var at = 0;
   var run = function () {
     if (at >= list.length) { return Promise.resolve(); }
     var batch = list.slice(at, at + BGA_WRITE_BATCH);
     at += BGA_WRITE_BATCH;
     return Promise.all(batch.map(function (it) {
-      return bgaWriteItem(st, it, toMil, acc);
+      return bgaWriteItem(params, it, toMil, acc);
     })).then(run);
   };
   return run();
@@ -1936,8 +1949,10 @@ function bgaApply() {
   }
 
   var toMil = function (v) { return eda.sys_Unit.mmToMil(v); };
-  var acc = { viaOk: 0, lineOk: 0, viaFail: 0, lineFail: 0, viaIds: [], lineIds: [] };
-  return bgaWriteBatch(st, list, toMil, acc).then(function () {
+  var acc = { viaOk: 0, lineOk: 0, viaFail: 0, lineFail: 0, viaIds: [], lineIds: [], items: [] };
+  // 写的时候用哪组参数要记下来：重做按当时的尺寸写回去，而不是按"现在的"参数。
+  var params = { viaDrill: st.params.viaDrill, viaDiameter: st.params.viaDiameter, trackWidth: st.params.trackWidth };
+  return bgaWriteBatch(params, list, toMil, acc).then(function () {
     var failed = acc.viaFail + acc.lineFail;
     var msg = '已生成 ' + acc.viaOk + ' 个过孔、' + acc.lineOk + ' 段短线' + (failed ? '，失败 ' + failed : '');
     bgaToast(msg, failed ? 'warn' : 'success');
@@ -1946,13 +1961,9 @@ function bgaApply() {
     // 一条都没写出去就别覆盖上一次的撤销清单：旧扇出仍然可以撤。
     var kept = acc.viaIds.length + acc.lineIds.length;
     if (kept) {
-      // 上一次的清单挪进历史：连点几次「应用」也能一次撤一批。
-      if (st.lastApply) {
-        if (!st.applyHistory) { st.applyHistory = []; }
-        st.applyHistory.push(st.lastApply);
-        while (st.applyHistory.length > BGA_MAX_UNDO_APPLIES) { st.applyHistory.shift(); }
-      }
-      st.lastApply = { vias: acc.viaIds, lines: acc.lineIds, at: bgaNow(), count: kept };
+      bgaPushApplyHistory(st);
+      st.lastApply = { vias: acc.viaIds, lines: acc.lineIds, at: bgaNow(), count: kept, items: acc.items, params: params };
+      st.redoStack = [];   // 新的应用之后，更早撤销的那批不能再重做
     }
     bgaBump();
   }, function (e) {
@@ -2084,7 +2095,12 @@ function bgaUndoLastApply() {
       // 失败的必须留着：否则"再点一次"就再也删不掉这些图元。
       st.lastApply = { vias: keepVias, lines: keepLines, at: bgaNow(), count: keepVias.length + keepLines.length };
     } else {
-      // 全部撤掉：露出上一次的清单，可以接着撤。
+      // 全部撤掉：这一批进重做栈（带着当时的计划项与参数），再露出上一次的清单。
+      if (last.items && last.items.length) {
+        if (!st.redoStack) { st.redoStack = []; }
+        st.redoStack.push({ items: last.items, params: last.params || null });
+        while (st.redoStack.length > BGA_MAX_UNDO_APPLIES) { st.redoStack.shift(); }
+      }
       st.lastApply = (st.applyHistory && st.applyHistory.length) ? st.applyHistory.pop() : null;
     }
     bgaToast(msg, failed ? 'warn' : 'success');
@@ -2096,6 +2112,48 @@ function bgaUndoLastApply() {
     var text = bgaErrText(e);
     bgaLogLine('[bga-fanout] 撤销异常：' + text);
     bgaToast('撤销失败：' + text, 'error');
+  });
+}
+
+/* 重做最近一次撤销的扇出：把刚撤掉的那一批（计划项 + 当时的尺寸）原样写回板子。
+ *  - 没有可重做的 → 只提示，不写图元；
+ *  - 写出去的图元重新记进撤销清单（上一次的清单挪进历史），所以重做之后还能再撤；
+ *  - 一条都没写出来 → 放回重做栈，用户可以再点一次；
+ *  - 永不抛。 */
+function bgaRedoLastApply() {
+  var st;
+  try {
+    st = bgaState();
+  } catch (e) {
+    return Promise.resolve();
+  }
+  var stack = st.redoStack || [];
+  var redo = stack.length ? stack[stack.length - 1] : null;
+  if (!redo || !redo.items || !redo.items.length) {
+    bgaToast('没有可重做的扇出', 'info');
+    return Promise.resolve();
+  }
+  var params = redo.params || {
+    viaDrill: st.params.viaDrill, viaDiameter: st.params.viaDiameter, trackWidth: st.params.trackWidth
+  };
+  var toMil = function (v) { return eda.sys_Unit.mmToMil(v); };
+  var acc = { viaOk: 0, lineOk: 0, viaFail: 0, lineFail: 0, viaIds: [], lineIds: [], items: [] };
+  return bgaWriteBatch(params, redo.items, toMil, acc).then(function () {
+    var failed = acc.viaFail + acc.lineFail;
+    var kept = acc.viaIds.length + acc.lineIds.length;
+    var msg = '已重做 ' + acc.viaOk + ' 个过孔、' + acc.lineOk + ' 段短线' + (failed ? '，失败 ' + failed : '');
+    if (kept) {
+      stack.pop();
+      bgaPushApplyHistory(st);
+      st.lastApply = { vias: acc.viaIds, lines: acc.lineIds, at: bgaNow(), count: kept, items: acc.items, params: params };
+    }
+    bgaToast(msg, failed ? 'warn' : 'success');
+    bgaLogLine('[bga-fanout] 重做结果：' + msg);
+    bgaBump();
+  }, function (e) {
+    var text = bgaErrText(e);
+    bgaLogLine('[bga-fanout] 重做异常：' + text);
+    bgaToast('重做失败：' + text, 'error');
   });
 }
 
@@ -2115,6 +2173,7 @@ function bgaInstallActions() {
     cancelPick: bgaCancelPickFromUi,
     apply: bgaApply,
     undoLast: bgaUndoLastApply,
+    redoLast: bgaRedoLastApply,
     lowerRule: bgaLowerRuleToParams,
     writeRule: bgaWriteViaRule,
     recommend: bgaRecommendParams,

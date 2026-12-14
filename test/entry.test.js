@@ -1937,6 +1937,132 @@ async function main() {
     assert.strictEqual(fake.calls.toasts.length, 0, JSON.stringify(fake.calls.toasts));
   });
 
+  // ============ 重做（撤销的逆操作）============
+
+  await test('撤销后可以重做：把刚撤掉的过孔与短线原样写回，并重新记入撤销清单', async function () {
+    const { ctx, fake, st } = await loadPlanned();
+    await ctx.bgaApply();
+    const viasBefore = fake.calls.vias.map(function (v) { return JSON.stringify(v); });
+    const linesBefore = fake.calls.lines.map(function (l) { return JSON.stringify(l); });
+    await ctx.bgaUndoLastApply();
+    await settle();
+    assert.strictEqual(st.lastApply, null);
+    assert.strictEqual(st.redoStack.length, 1);
+
+    await ctx.bgaRedoLastApply();
+    await settle();
+
+    assert.strictEqual(fake.calls.vias.length, 18);
+    assert.strictEqual(fake.calls.lines.length, 18);
+    assert.deepStrictEqual(fake.calls.vias.slice(9).map(function (v) { return JSON.stringify(v); }), viasBefore);
+    assert.deepStrictEqual(fake.calls.lines.slice(9).map(function (l) { return JSON.stringify(l); }), linesBefore);
+    assert.strictEqual(st.redoStack.length, 0);
+    assert.strictEqual(st.lastApply.vias.length, 9);
+    assert.strictEqual(st.lastApply.lines.length, 9);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg, '已重做 9 个过孔、9 段短线', last.msg);
+    assert.strictEqual(last.type, 'success');
+  });
+
+  await test('重做用当时的参数：撤销之后改了参数，重做仍写回原来的尺寸', async function () {
+    const { ctx, fake, st } = await loadPlanned();
+    await ctx.bgaApply();                       // 默认 0.4 / 0.2 / 线宽 0.15
+    await ctx.bgaUndoLastApply();
+    await settle();
+    ctx.bgaSetParams({ viaDiameter: 0.3, viaDrill: 0.15, trackWidth: 0.09 });
+    await ctx.bgaRedoLastApply();
+    await settle();
+    const v = fake.calls.vias[fake.calls.vias.length - 1];
+    assert.ok(Math.abs(v.dia - 0.4 / MIL2MM) < 1e-6 && Math.abs(v.drill - 0.2 / MIL2MM) < 1e-6, JSON.stringify(v));
+    const l = fake.calls.lines[fake.calls.lines.length - 1];
+    assert.ok(Math.abs(l.width - 0.15 / MIL2MM) < 1e-6, JSON.stringify(l));
+  });
+
+  await test('重做后再撤销：撤掉的是重做写出的那一批；可以再重做', async function () {
+    const { ctx, fake, st } = await loadPlanned();
+    await ctx.bgaApply();
+    await ctx.bgaUndoLastApply();
+    await settle();
+    await ctx.bgaRedoLastApply();
+    await settle();
+    const redoVias = [...st.lastApply.vias];
+    await ctx.bgaUndoLastApply();
+    await settle();
+    assert.strictEqual(st.lastApply, null);
+    assert.strictEqual(st.redoStack.length, 1);
+    const deleted = fake.calls.viaDeletes[fake.calls.viaDeletes.length - 1];
+    assert.deepStrictEqual([...deleted], redoVias, '撤销删掉的应是重做写出的那批');
+    await ctx.bgaRedoLastApply();
+    await settle();
+    assert.strictEqual(fake.calls.vias.length, 27);
+    assert.strictEqual(st.redoStack.length, 0);
+  });
+
+  await test('没有可重做的 -> 只提示，不写图元', async function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    await ctx.bgaRedoLastApply();
+    await settle();
+    assert.strictEqual(fake.calls.vias.length, 0);
+    assert.strictEqual(fake.calls.lines.length, 0);
+    assert.strictEqual(fake.calls.toasts[0].msg, '没有可重做的扇出');
+    assert.strictEqual(fake.calls.toasts[0].type, 'info');
+  });
+
+  await test('新的应用会清空重做栈', async function () {
+    const { ctx, st } = await loadPlanned();
+    await ctx.bgaApply();
+    await ctx.bgaUndoLastApply();
+    await settle();
+    assert.strictEqual(st.redoStack.length, 1);
+    await ctx.bgaApply();
+    await settle();
+    assert.strictEqual(st.redoStack.length, 0, '新的应用之后不该还能重做更早撤销的那批');
+  });
+
+  await test('撤销只撤掉一部分时不进重做栈', async function () {
+    const { ctx, st } = await loadPlanned({ viaDeleteRejectIds: ['via3'] });
+    await ctx.bgaApply();
+    await ctx.bgaUndoLastApply();
+    await settle();
+    assert.ok(st.lastApply, '部分失败时清单应留着');
+    assert.strictEqual((st.redoStack || []).length, 0, '部分撤销的批次不该进重做栈');
+  });
+
+  await test('重做时一个都写不出来 -> 放回重做栈，可再点一次', async function () {
+    const cfg = { frame: 'show', pins: makeGridPins(3) };
+    const { ctx, fake } = load(cfg);
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    st.array = ctx.geoDetectArray(st.pads, { minPads: 9 });
+    ctx.bgaComputePlan();
+    await ctx.bgaApply();
+    await ctx.bgaUndoLastApply();
+    await settle();
+    const allNets = [];
+    for (let r = 0; r < 3; r++) { for (let c = 0; c < 3; c++) { allNets.push('SIG_' + r + '_' + c); } }
+    cfg.viaFailNets = allNets;
+    await ctx.bgaRedoLastApply();
+    await settle();
+    assert.strictEqual(st.redoStack.length, 1, '一条都没写出来，重做栈应保留');
+    assert.strictEqual(st.lastApply, null);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg.indexOf('已重做 0 个过孔、0 段短线'), 0, last.msg);
+    assert.ok(last.msg.indexOf('失败 9') >= 0, last.msg);
+    cfg.viaFailNets = null;
+    await ctx.bgaRedoLastApply();
+    await settle();
+    // create 的调用次数：首次应用 9 + 第一次重做全部失败 9 + 第二次重做成功 9
+    assert.strictEqual(fake.calls.vias.length, 27, '过孔 create 调用次数 ' + fake.calls.vias.length);
+    assert.strictEqual(st.redoStack.length, 0);
+    assert.strictEqual(st.lastApply.vias.length, 9);
+  });
+
+  await test('bgaInstallActions：安装 actions.redoLast 并指向 bgaRedoLastApply', async function () {
+    const { ctx } = load({ frame: 'show' });
+    const actions = ctx.bgaInstallActions();
+    assert.strictEqual(actions.redoLast, ctx.bgaRedoLastApply);
+  });
+
   // ============ Task 10：设计规则（过孔）============
   // 真机：0.8mm pitch 板扇出后 DRC 报"过孔外径 15.7mil 应 ≥ 19.7mil"，下限来自
   // viaSize 规则的 minRadius（半径，mil）。规则 0.5mm 与对角狗骨几何上限 0.441mm

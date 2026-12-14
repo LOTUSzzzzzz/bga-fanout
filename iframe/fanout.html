@@ -117,6 +117,7 @@
     <button id="pickBtn">选择器件</button>
     <button id="applyBtn" disabled>应用</button>
     <button id="undoBtn" disabled title="撤销本次扇出">撤销</button>
+    <button id="redoBtn" disabled title="重做上一次撤销的扇出">重做</button>
     <button id="collapseBtn" title="收起，只保留顶栏">收起 ▴</button>
   </div>
   <div id="stats">
@@ -289,7 +290,7 @@
   var UNIT_INPUT_MIN = { pDrill: 0.05, pVia: 0.05, pWidth: 0.01, pClear: 0 };
 
   var el = {};
-  ['sDev', 'sPitch', 'sSrc', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'undoBtn', 'hlBtn', 'pUnit',
+  ['sDev', 'sPitch', 'sSrc', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'undoBtn', 'redoBtn', 'hlBtn', 'pUnit',
    'barTitle', 'collapseBtn',
    'pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip',
    'rstDrill', 'rstVia', 'rstWidth', 'rstClear',
@@ -420,6 +421,14 @@
     if (!last) { return false; }
     var n = ((last.vias && last.vias.length) || 0) + ((last.lines && last.lines.length) || 0);
     return n > 0;
+  }
+
+  /* 重做按钮只在"真的有一批撤销掉的扇出"时可用；没装 redoLast 的旧入口永远灰着。 */
+  function canRedo(st) {
+    if (!st || !st.actions || typeof st.actions.redoLast !== 'function') { return false; }
+    var stack = st.redoStack;
+    return !!(stack && stack.length && stack[stack.length - 1] && stack[stack.length - 1].items &&
+      stack[stack.length - 1].items.length);
   }
 
   function esc(s) {
@@ -932,6 +941,10 @@
     call('undoLast'); // 0.2.3：自建撤销（平台无事务，只能批量删自己记住的图元）
     render();
   });
+  el.redoBtn.addEventListener('click', function () {
+    call('redoLast'); // 把刚撤销的那一批按当时的尺寸写回板子
+    render();
+  });
 
   /* ---------------- 预览画布 ---------------- */
 
@@ -1199,6 +1212,9 @@
     /* 0.3.6：按钮文案缩成「撤销」，完整含义保留在 title 里（前面这段是完整按钮名）。 */
     el.undoBtn.title = '撤销本次扇出：' + (canUndo(st) ? '批量删除最近一次「应用」写出的过孔与短线'
       : '还没有可撤销的扇出（先点「应用」）');
+    el.redoBtn.disabled = !canRedo(st);
+    el.redoBtn.title = '重做上一次撤销的扇出：' + (canRedo(st) ? '把刚撤掉的过孔与短线按当时的尺寸写回板子'
+      : '还没有可重做的扇出（先点「撤销」）');
     el.hlBtn.disabled = !plan || !plan.items.length;
 
     renderConflicts(st, plan);
