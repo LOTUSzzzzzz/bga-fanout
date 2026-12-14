@@ -2063,6 +2063,23 @@ async function main() {
     assert.strictEqual(actions.redoLast, ctx.bgaRedoLastApply);
   });
 
+  // ============ 版本号（0.4.2）============
+
+  await test('版本号：extension.json 与 BGA.version 一致，且是 0.4.2', function () {
+    const manifest = JSON.parse(require('fs').readFileSync(require('path').join(__dirname, '..', 'extension.json'), 'utf8'));
+    assert.strictEqual(manifest.version, '0.4.2');
+    const { ctx } = load({ frame: 'show' });
+    assert.strictEqual(ctx.BGA.version, '0.4.2');
+    assert.strictEqual(manifest.version, ctx.BGA.version, '两处版本号必须同步');
+  });
+
+  await test('版本号：开窗时写进状态，弹窗据此显示', function () {
+    const { ctx, fake } = load({ frame: 'show' });
+    fake.eda.__bgaFanout = { revision: 0 };   // 旧版留下的状态对象没有 version 字段
+    ctx.bgaInstallActions();
+    assert.strictEqual(fake.eda.__bgaFanout.version, '0.4.2');
+  });
+
   // ============ Task 10：设计规则（过孔）============
   // 真机：0.8mm pitch 板扇出后 DRC 报"过孔外径 15.7mil 应 ≥ 19.7mil"，下限来自
   // viaSize 规则的 minRadius（半径，mil）。规则 0.5mm 与对角狗骨几何上限 0.441mm

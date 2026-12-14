@@ -14,6 +14,7 @@
      统计项与按钮 flex: none 不压缩，靠缩短按钮文案和缩小字号把总宽压进 760px。 */
   #bar { display: flex; gap: 6px; align-items: center; align-content: center; height: 52px; flex: none; padding: 0 10px; background: #5588ff; color: #ffffff; font-size: 13px; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
   #barTitle { color: #ffffff; font-size: 13px; font-weight: 600; flex: none; margin-right: 6px; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+  #barVer { color: rgba(255, 255, 255, .8); font-size: 11px; flex: none; white-space: nowrap; }
   #bar .barDiv { flex: none; width: 1px; height: 18px; background: rgba(255, 255, 255, .35); }
   /* 0.4.1：统计项从顶栏挪到下面这一行。顶栏只留标题与按钮，820px 下不再截断。 */
   #stats { display: flex; gap: 12px; align-items: center; height: 30px; flex: none; padding: 0 10px; background: #f6f8fa; border-bottom: 1px solid #d0d7de; color: #57606a; font-size: 12px; white-space: nowrap; overflow: hidden; }
@@ -112,6 +113,7 @@
 <body>
   <div id="bar">
     <span id="barTitle">BGA 自动扇出</span>
+    <span id="barVer"></span>
     <span style="flex:1"></span>
     <button id="hlBtn" disabled title="高亮将扇出的网络">高亮网络</button>
     <button id="pickBtn">选择器件</button>
@@ -291,7 +293,7 @@
 
   var el = {};
   ['sDev', 'sPitch', 'sSrc', 'sSig', 'sPwr', 'sVia', 'sCon', 'pickBtn', 'applyBtn', 'undoBtn', 'redoBtn', 'hlBtn', 'pUnit',
-   'barTitle', 'collapseBtn',
+   'barTitle', 'barVer', 'collapseBtn',
    'pDrill', 'pVia', 'pWidth', 'pClear', 'pDir', 'pSkipPower', 'pSkipNC', 'pAllowSkip',
    'rstDrill', 'rstVia', 'rstWidth', 'rstClear',
    'ruleTbl', 'rdDiMin', 'rdDiDef', 'rdDiMax', 'rdHoMin', 'rdHoDef', 'rdHoMax',
@@ -1172,6 +1174,7 @@
     var devName = comp ? (comp.designator || comp.primitiveId || '') : '';
     el.barTitle.textContent = picking ? '点击画布上的 BGA（点「取消选择」退出）'
       : (devName ? ('BGA 自动扇出 · ' + devName) : 'BGA 自动扇出');
+    el.barVer.textContent = st.version ? ('v' + st.version) : '';
     el.pickBtn.textContent = picking ? '取消选择' : '选择器件';
     el.pickBtn.title = picking ? '取消选择器件，弹窗展开' : '在画布上点选目标 BGA';
     if (collapsedByPick && !picking) { collapsedByPick = false; expandDialog(); }

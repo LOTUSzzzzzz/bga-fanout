@@ -8,7 +8,7 @@
 var BGA = {
   // 版本号必须和 extension.json 的 version 同步：诊断信息里要报出来，
   // 用户反馈"还是打不开"时先确认他装的到底是哪一版。
-  version: '0.4.1',
+  version: '0.4.2',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
   width: 820,
@@ -2165,6 +2165,8 @@ function bgaRedoLastApply() {
  * writeRule 自 0.3.0 起安装（表格六项逐项写回，同样只由按钮触发）。 */
 function bgaInstallActions() {
   var st = bgaState();
+  // 版本号每次开窗都重写一遍：热更新后状态对象可能是旧版留下的，没有这个字段。
+  st.version = BGA.version;
   st.actions = {
     pick: bgaRequestPick,
     setParams: bgaSetParams,
