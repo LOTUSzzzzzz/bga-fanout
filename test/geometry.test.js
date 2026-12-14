@@ -431,12 +431,28 @@ test('0.5mm / 0.25 焊盘：0.25/0.15 孔、间距 0.10', () => {
   assert.ok(Math.abs(r.gaps.padToVia - 0.103553) < 1e-5);
 });
 
-test('0.4mm / 0.20 焊盘：无解，提示需要盘中孔', () => {
+test('0.4mm / 0.20 焊盘：狗骨无解，改推盘中孔（mode=vip）', () => {
   const r = g.geoRecommend(0.4, 0.2);
-  assert.strictEqual(r.ok, false);
-  assert.strictEqual(r.params, null);
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.mode, 'vip');
+  assert.strictEqual(r.params.direction, 'center');
+  assert.strictEqual(r.params.viaDiameter, 0.25);
+  assert.strictEqual(r.params.viaDrill, 0.15);
   assert.strictEqual(r.gaps, null);
   assert.ok(r.notes.some((n) => n.indexOf('盘中孔') >= 0));
+});
+
+test('0.4mm / 0.25 焊盘：盘中孔 0.15 / 0.25（目标极限组合）', () => {
+  const r = g.geoRecommend(0.4, 0.25);
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.mode, 'vip');
+  assert.deepStrictEqual(r.params, { direction: 'center', viaDiameter: 0.25, viaDrill: 0.15, clearance: 0.10 });
+});
+
+test('狗骨有解的档位仍是 dogbone（0.8 / 0.65 / 0.5，以及焊盘够小的 0.45 / 0.18）', () => {
+  [[0.8, 0.39], [0.65, 0.35], [0.5, 0.25], [0.45, 0.18]].forEach((pair) => {
+    assert.strictEqual(g.geoRecommend(pair[0], pair[1]).mode, 'dogbone', 'pitch ' + pair[0]);
+  });
 });
 
 test('非法入参：无解且给出原因', () => {
@@ -523,7 +539,8 @@ test('geoFabNotes：孔径 < 0.2 与间距 < 0.10 各一句；推荐无解单独
   assert.deepStrictEqual(g.geoFabNotes({ viaDrill: 0.2, clearance: 0.09 }, null),
     ['间距 0.09 mm 已是 BGA 处下限']);
   assert.deepStrictEqual(g.geoFabNotes({ viaDrill: 0.2, clearance: 0.15 }, { ok: false }),
-    ['这档 pitch 狗骨放不下，需要盘中孔（本轮不支持）']);
+    ['这档 pitch 狗骨放不下，盘中孔也放不下']);
+  assert.deepStrictEqual(g.geoFabNotes({ viaDrill: 0.2, clearance: 0.15 }, { ok: false, notes: ['X'] }), ['X']);
   // 参数缺失 / 非数值不产生提示（不能把 undefined 当成 0 报"低于下限"）
   assert.deepStrictEqual(g.geoFabNotes({}, null), []);
   assert.deepStrictEqual(g.geoFabNotes({ viaDrill: NaN, clearance: '0.05' }, null), []);
@@ -548,9 +565,20 @@ test('geoApplyRecommend：只写几何五项；无解时不动', () => {
   assert.strictEqual(p.skipPower, true);
   assert.strictEqual(p.allowSkipConflict, false);
   const q = { direction: 'ne', viaDiameter: 0.4, viaDrill: 0.2, trackWidth: 0.15, clearance: 0.15 };
-  assert.strictEqual(g.geoApplyRecommend(q, g.geoRecommend(0.4, 0.2)), false);
-  assert.strictEqual(q.viaDiameter, 0.4);
   assert.strictEqual(g.geoApplyRecommend(q, null), false);
+  assert.strictEqual(q.viaDiameter, 0.4);
+});
+
+test('geoApplyRecommend：盘中孔推荐只写方向 / 孔径 / 盘径 / 间距，线宽不动', () => {
+  const p = { direction: 'ne', viaDiameter: 0.4, viaDrill: 0.2, trackWidth: 0.15, clearance: 0.15,
+              skipPower: true, skipNC: true, allowSkipConflict: false };
+  assert.strictEqual(g.geoApplyRecommend(p, g.geoRecommend(0.4, 0.25)), true);
+  assert.strictEqual(p.direction, 'center');
+  assert.strictEqual(p.viaDiameter, 0.25);
+  assert.strictEqual(p.viaDrill, 0.15);
+  assert.strictEqual(p.clearance, 0.10);
+  assert.strictEqual(p.trackWidth, 0.15, '盘中孔不画短线，线宽不该被改');
+  assert.strictEqual(p.skipPower, true);
 });
 
 test('geoMergeParams：只有几何参数真的变了才返回 true', () => {
@@ -617,8 +645,8 @@ test('计划级冲突排在冲突表最前面（弹窗只显示前 40 条）', (
   assert.ok(kinds.slice(firstOther).every((k) => k !== 'plan-gap'));
 });
 
-test('不变量：按推荐参数调 geoPlan，0.8 / 0.65 / 0.5 三档都零冲突', () => {
-  [[0.8, 0.39], [0.65, 0.35], [0.5, 0.25]].forEach((pair) => {
+test('不变量：按推荐参数调 geoPlan，0.8 / 0.65 / 0.5 / 0.4 四档都零冲突', () => {
+  [[0.8, 0.39], [0.65, 0.35], [0.5, 0.25], [0.4, 0.25], [0.4, 0.20]].forEach((pair) => {
     const pitch = pair[0];
     const padDia = pair[1];
     const rec = g.geoRecommend(pitch, padDia);
@@ -641,6 +669,174 @@ test('不变量：按推荐参数调 geoPlan，0.8 / 0.65 / 0.5 三档都零冲�
 test('geoFabNotes：间距低于 0.09 单独一句（不是"已是下限"）', () => {
   assert.deepStrictEqual(g.geoFabNotes({ viaDrill: 0.2, clearance: 0.05 }, null),
     ['间距 0.05 mm 低于嘉立创 BGA 处最小间距 0.09 mm']);
+});
+
+console.log('\n盘中孔规则（0.4 mm）');
+
+test('GEO_VIP_RULES：嘉立创公开的盘中孔最小值', () => {
+  assert.deepStrictEqual(g.GEO_VIP_RULES, {
+    minViaDrill: 0.15, maxViaDrill: 0.55, minViaPad: 0.25, minRing: 0.05, recRing: 0.075,
+    minHoleGap: 0.20, bridge: 0.10, minPad: 0.20, enigPadMax: 0.25
+  });
+});
+
+test('geoVipLimits：0.4mm / 0.25 焊盘 -> 外径上限 0.30、盘径上限 0.25、孔径上限 0.15', () => {
+  const r = g.geoVipLimits(0.4, 0.25);
+  assert.strictEqual(r.ok, true);
+  assert.ok(Math.abs(r.maxOuter - 0.30) < 1e-9);
+  assert.strictEqual(r.maxVia, 0.25);
+  assert.ok(Math.abs(r.maxDrill - 0.15) < 1e-9);
+  assert.deepStrictEqual(r.notes, []);
+});
+
+test('geoVipLimits：焊盘比最小孔盘还小时，盘径上限取最小孔盘 0.25（0.4 / 0.20）', () => {
+  const r = g.geoVipLimits(0.4, 0.20);
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.maxVia, 0.25);
+  assert.ok(Math.abs(r.maxDrill - 0.15) < 1e-9);
+});
+
+test('geoVipLimits：0.8mm / 0.39 焊盘 -> 盘径上限 0.39（等于焊盘）、孔径上限 0.29', () => {
+  const r = g.geoVipLimits(0.8, 0.39);
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.maxVia, 0.39);
+  assert.ok(Math.abs(r.maxDrill - 0.29) < 1e-9);
+});
+
+test('geoVipLimits：0.3mm 放不下最小孔盘 -> ok=false 并说明原因', () => {
+  const r = g.geoVipLimits(0.3, 0.2);
+  assert.strictEqual(r.ok, false);
+  assert.ok(r.notes.length > 0);
+});
+
+test('geoVipLimits：非法入参 ok=false', () => {
+  assert.strictEqual(g.geoVipLimits(NaN, 0.25).ok, false);
+  assert.strictEqual(g.geoVipLimits(0.4, 0).ok, false);
+  assert.strictEqual(g.geoVipLimits('0.4', 0.25).ok, false);
+});
+
+test('geoVipCheck：目标组合 0.4 / 0.25 / 孔 0.15 / 盘 0.25 -> 无超限；提示环宽低于推荐值、需沉金', () => {
+  const r = g.geoVipCheck(0.4, 0.25, 0.15, 0.25);
+  assert.strictEqual(r.ok, true);
+  assert.deepStrictEqual(r.errors, []);
+  assert.ok(Math.abs(r.numbers.ring - 0.05) < 1e-9);
+  assert.ok(Math.abs(r.numbers.holeGap - 0.25) < 1e-9);
+  assert.ok(Math.abs(r.numbers.outer - 0.25) < 1e-9);
+  assert.ok(r.warnings.some((w) => w.indexOf('环宽') >= 0 && w.indexOf('0.075') >= 0), JSON.stringify(r.warnings));
+  assert.ok(r.warnings.some((w) => w.indexOf('沉金') >= 0), JSON.stringify(r.warnings));
+  assert.ok(!r.warnings.some((w) => w.indexOf('溢出') >= 0));
+});
+
+test('geoVipCheck：孔径 0.10 低于板厂 0.15 -> 超限', () => {
+  const r = g.geoVipCheck(0.4, 0.25, 0.10, 0.25);
+  assert.strictEqual(r.ok, false);
+  assert.ok(r.errors.some((e) => e.indexOf('孔径') >= 0 && e.indexOf('0.15') >= 0), JSON.stringify(r.errors));
+});
+
+test('geoVipCheck：孔盘 0.20 低于板厂 0.25 -> 超限（环宽 0.025 也不够）', () => {
+  const r = g.geoVipCheck(0.4, 0.25, 0.15, 0.20);
+  assert.strictEqual(r.ok, false);
+  assert.ok(r.errors.some((e) => e.indexOf('孔盘') >= 0), JSON.stringify(r.errors));
+  assert.ok(r.errors.some((e) => e.indexOf('环宽') >= 0), JSON.stringify(r.errors));
+});
+
+test('geoVipCheck：孔径 0.20 配盘 0.25 -> 环宽 0.025 超限', () => {
+  const r = g.geoVipCheck(0.4, 0.25, 0.20, 0.25);
+  assert.strictEqual(r.ok, false);
+  assert.ok(r.errors.some((e) => e.indexOf('环宽') >= 0), JSON.stringify(r.errors));
+});
+
+test('geoVipCheck：孔盘 0.30（顶到阻焅桥允许的外径）-> 不超限，提示盘径大于焊盘', () => {
+  const r = g.geoVipCheck(0.4, 0.25, 0.15, 0.30);
+  assert.strictEqual(r.ok, true);
+  assert.ok(r.warnings.some((w) => w.indexOf('过孔盘径大于焊盘直径') >= 0), JSON.stringify(r.warnings));
+});
+
+test('geoVipCheck：孔盘 0.31 超出阻焅桥 -> 超限', () => {
+  const r = g.geoVipCheck(0.4, 0.25, 0.15, 0.31);
+  assert.strictEqual(r.ok, false);
+  assert.ok(r.errors.some((e) => e.indexOf('阻焅桥') >= 0), JSON.stringify(r.errors));
+});
+
+test('geoVipCheck：焊盘 0.18 低于板厂 BGA 下限 0.20 -> 超限', () => {
+  const r = g.geoVipCheck(0.4, 0.18, 0.15, 0.25);
+  assert.strictEqual(r.ok, false);
+  assert.ok(r.errors.some((e) => e.indexOf('焊盘') >= 0 && e.indexOf('0.2') >= 0), JSON.stringify(r.errors));
+});
+
+test('geoVipCheck：非法入参 -> ok=false 且 errors 非空', () => {
+  const r = g.geoVipCheck(0.4, 0.25, undefined, 0.25);
+  assert.strictEqual(r.ok, false);
+  assert.ok(r.errors.length > 0);
+  assert.strictEqual(g.geoVipCheck(NaN, 0.25, 0.15, 0.25).ok, false);
+});
+
+test('geoRecommendVip：0.4 / 0.25 -> 盘中孔 0.15 / 0.25、间距 0.10，且过得了自己的校验', () => {
+  const r = g.geoRecommendVip(0.4, 0.25);
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.mode, 'vip');
+  assert.deepStrictEqual(r.params, { direction: 'center', viaDiameter: 0.25, viaDrill: 0.15, clearance: 0.10 });
+  assert.ok(r.notes.some((n) => n.indexOf('盘中孔') >= 0));
+  const chk = g.geoVipCheck(0.4, 0.25, r.params.viaDrill, r.params.viaDiameter);
+  assert.deepStrictEqual(chk.errors, []);
+});
+
+test('geoRecommendVip：0.4 / 0.20 -> 孔盘取板厂最小 0.25（大于焊盘，notes 说明）', () => {
+  const r = g.geoRecommendVip(0.4, 0.20);
+  assert.strictEqual(r.ok, true);
+  assert.deepStrictEqual(r.params, { direction: 'center', viaDiameter: 0.25, viaDrill: 0.15, clearance: 0.10 });
+  assert.ok(r.notes.some((n) => n.indexOf('大于焊盘') >= 0), JSON.stringify(r.notes));
+});
+
+test('geoRecommendVip：0.65 / 0.35 -> 0.20 / 0.35（环宽 0.075）；0.8 / 0.39 -> 0.24 / 0.39', () => {
+  assert.deepStrictEqual(g.geoRecommendVip(0.65, 0.35).params,
+    { direction: 'center', viaDiameter: 0.35, viaDrill: 0.2, clearance: 0.10 });
+  assert.deepStrictEqual(g.geoRecommendVip(0.8, 0.39).params,
+    { direction: 'center', viaDiameter: 0.39, viaDrill: 0.24, clearance: 0.10 });
+});
+
+test('geoRecommendVip：0.3mm 放不下 -> ok=false，params=null', () => {
+  const r = g.geoRecommendVip(0.3, 0.2);
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.params, null);
+  assert.ok(r.notes.length > 0);
+});
+
+test('geoFabNotes：推荐是盘中孔且当前不是 center -> 提示切到盘中孔；已是 center 则不提', () => {
+  const rec = g.geoRecommend(0.4, 0.25);
+  assert.deepStrictEqual(g.geoFabNotes({ viaDrill: 0.2, clearance: 0.15, direction: 'ne' }, rec),
+    ['这档 pitch 狗骨放不下，需要盘中孔（点「采用推荐参数」切换）']);
+  assert.deepStrictEqual(g.geoFabNotes({ viaDrill: 0.2, clearance: 0.15, direction: 'center' }, rec), []);
+});
+
+test('geoPlan：0.4mm 阵列 + 盘中孔推荐（0.15 / 0.25、间距 0.10）-> 零冲突，每球一个孔、没有短线', () => {
+  const pads = makeGrid(8, 8, 0.4).map((p, i) => ({ x: p.x, y: p.y, net: 'SIG' + i, number: 'A' + i, r: 0.125 }));
+  const r = g.geoPlan(pads, { pitch: 0.4, direction: 'center', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10 });
+  assert.strictEqual(r.items.length, 64);
+  assert.ok(r.items.every((it) => it.trace === null));
+  assert.strictEqual(r.conflicts.length, 0, JSON.stringify(r.conflicts.slice(0, 3)));
+});
+
+test('geoPlan：0.4mm 阵列 + 盘中孔 0.15 / 0.30（盘径顶到阻焅桥上限）-> 零冲突', () => {
+  const pads = makeGrid(8, 8, 0.4).map((p, i) => ({ x: p.x, y: p.y, net: 'SIG' + i, number: 'A' + i, r: 0.125 }));
+  const r = g.geoPlan(pads, { pitch: 0.4, direction: 'center', viaDiameter: 0.30, trackWidth: 0.15, clearance: 0.10 });
+  assert.strictEqual(r.conflicts.length, 0, JSON.stringify(r.conflicts.slice(0, 3)));
+});
+
+test('geoPlan：0.4mm 阵列 + 盘中孔 0.15 / 0.25 + 间距 0.15（孔盘到相邻焊盘恰好 0.15）-> 零冲突', () => {
+  // 0.4 − 0.125 − 0.125 在浮点下是 0.1499999999999999：逐球检查也要有容差，
+  // 否则每个球都会报一条假冲突。
+  const pads = makeGrid(8, 8, 0.4).map((p, i) => ({ x: p.x, y: p.y, net: 'SIG' + i, number: 'A' + i, r: 0.125 }));
+  const r = g.geoPlan(pads, { pitch: 0.4, direction: 'center', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.15 });
+  assert.strictEqual(r.conflicts.length, 0, JSON.stringify(r.conflicts.slice(0, 3)));
+});
+
+test('geoPlan：0.4mm 阵列 + 盘中孔 0.15 / 0.25 + 间距 0.16 -> 相邻孔盘 plan-gap 与逐球 via-pad 都有', () => {
+  const pads = makeGrid(8, 8, 0.4).map((p, i) => ({ x: p.x, y: p.y, net: 'SIG' + i, number: 'A' + i, r: 0.125 }));
+  const r = g.geoPlan(pads, { pitch: 0.4, direction: 'center', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.16 });
+  assert.ok(r.conflicts.some((c) => c.kind === 'plan-gap' && c.detail === '相邻孔盘'),
+    JSON.stringify(r.conflicts.slice(0, 3)));
+  assert.ok(r.conflicts.some((c) => c.kind === 'via-pad'), JSON.stringify(r.conflicts.slice(0, 3)));
 });
 
 console.log('\n' + passed + ' passed');

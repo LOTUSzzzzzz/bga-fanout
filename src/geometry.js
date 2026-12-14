@@ -135,6 +135,7 @@ var GEO_GAP_PAIRS = {
 };
 
 // 浮点容差（mm）：0.5 − 0.4 在浮点下是 0.09999999999999998，恰好达标不应算冲突。
+// 逐球检查与计划级检查用同一个容差（0.4 − 0.125 − 0.125 = 0.1499999999999999）。
 // 1e-9 mm 远小于任何工艺尺寸，只用来吸收浮点舍入。
 var GEO_GAP_EPS = 1e-9;
 
@@ -178,10 +179,10 @@ var GEO_VIA_CANDIDATES = [
 var GEO_CLEARANCE_CANDIDATES = [0.15, 0.10];
 var GEO_TRACK_CANDIDATES = [0.15, 0.09];
 
-function geoRecommend(pitch, padDia) {
+function geoRecommend(pitch, padDia, opts) {
   if (typeof pitch !== 'number' || typeof padDia !== 'number' ||
       !isFinite(pitch) || !isFinite(padDia) || pitch <= 0 || padDia <= 0) {
-    return { ok: false, params: null, gaps: null, notes: ['参数无效，无法给出推荐值'] };
+    return { ok: false, mode: null, params: null, gaps: null, notes: ['参数无效，无法给出推荐值'] };
   }
   for (var i = 0; i < GEO_VIA_CANDIDATES.length; i++) {
     for (var j = 0; j < GEO_CLEARANCE_CANDIDATES.length; j++) {
@@ -193,6 +194,7 @@ function geoRecommend(pitch, padDia) {
         if (fit && fit.ok) {
           return {
             ok: true,
+            mode: 'dogbone',
             params: {
               direction: 'ne',
               viaDiameter: v.pad,
@@ -207,11 +209,155 @@ function geoRecommend(pitch, padDia) {
       }
     }
   }
+  // 狗骨放不下（0.4 mm 档）：改推盘中孔。仍然放不下时由 geoRecommendVip 给出原因。
+  return geoRecommendVip(pitch, padDia, opts && opts.rules);
+}
+
+/* ---------------- 盘中孔规则（0.4 mm pitch） ----------------
+ * 嘉立创公开的盘中孔（栟脂 / 铜浆塞孔 + 电镀盖帽）最小值，2026-12-14 取自官网
+ * 「工艺参数」与「盘中孔设计指引及规则」。这些是板厂公开的下限，不是推荐值：
+ * 满足它们只说明“能做”，不代表是常规工艺。 */
+var GEO_VIP_RULES = {
+  minViaDrill: 0.15,   // 盘中孔孔径范围 0.15–0.55 mm
+  maxViaDrill: 0.55,
+  minViaPad: 0.25,     // 最小孔盘
+  minRing: 0.05,       // 环宽必须值：孔盘须比孔径大 0.10 mm
+  recRing: 0.075,      // 环宽推荐值：孔盘宜比孔径大 0.15 mm
+  minHoleGap: 0.20,    // 孔边到孔边
+  bridge: 0.10,        // 阻焅桥（绿等；黑 / 白油 0.13）
+  minPad: 0.20,        // BGA 最小焊盘
+  enigPadMax: 0.25     // 焊盘 ≤0.25 mm 只能沉金
+};
+
+function geoVipRules(rules) {
+  var r = rules || {};
+  var out = {};
+  for (var k in GEO_VIP_RULES) {
+    if (Object.prototype.hasOwnProperty.call(GEO_VIP_RULES, k)) {
+      out[k] = (typeof r[k] === 'number' && isFinite(r[k])) ? r[k] : GEO_VIP_RULES[k];
+    }
+  }
+  return out;
+}
+
+function geoVipRound3(v) { return Math.round(v * 1000) / 1000; }
+
+// 盘中孔的尺寸上限（mm）。入参不是有限正数时 ok=false —— 没有器件就不该报一个假的上限。
+//   maxOuter：铜皮外径上限 = pitch − 阻焅桥（焊盘与孔盘都受它约束）
+//   maxVia  ：孔盘上限 = min(max(焊盘, 最小孔盘), maxOuter)
+//             —— 孔盘可以等于焊盘；焊盘比板厂最小孔盘还小时取最小孔盘
+//   maxDrill：孔径上限 = min(pitch − 孔边距, maxVia − 2×最小环宽, 板厂最大孔径)
+function geoVipLimits(pitch, padDia, rules) {
+  var R = geoVipRules(rules);
+  var out = { ok: false, maxOuter: null, maxVia: null, maxDrill: null, notes: [] };
+  if (typeof pitch !== 'number' || typeof padDia !== 'number' ||
+      !isFinite(pitch) || !isFinite(padDia) || pitch <= 0 || padDia <= 0) {
+    out.notes.push('参数无效，无法给出盘中孔上限');
+    return out;
+  }
+  out.maxOuter = pitch - R.bridge;
+  out.maxVia = Math.min(Math.max(padDia, R.minViaPad), out.maxOuter);
+  out.maxDrill = Math.min(pitch - R.minHoleGap, out.maxVia - 2 * R.minRing, R.maxViaDrill);
+  if (padDia < R.minPad - GEO_GAP_EPS) {
+    out.notes.push('焊盘 ' + geoMmText(padDia) + ' mm 低于板厂 BGA 焊盘下限 ' + geoMmText(R.minPad) + ' mm');
+  }
+  if (out.maxOuter < R.minViaPad - GEO_GAP_EPS) {
+    out.notes.push('这档 pitch 连最小的盘中孔也放不下：阻焅桥 ' + geoMmText(R.bridge) +
+      ' mm 要求铜皮外径 ≤ ' + geoMmText(out.maxOuter) + ' mm，小于板厂最小孔盘 ' + geoMmText(R.minViaPad) + ' mm');
+  } else if (out.maxDrill < R.minViaDrill - GEO_GAP_EPS) {
+    out.notes.push('这档 pitch 的孔径上限 ' + geoMmText(out.maxDrill) + ' mm 低于板厂盘中孔下限 ' +
+      geoMmText(R.minViaDrill) + ' mm');
+  }
+  out.ok = out.notes.length === 0;
+  return out;
+}
+
+// 盘中孔参数对照板厂规则的校验。errors = 板厂做不了（超限）；
+// warnings = 能做但不推荐 / 有附加条件。
+function geoVipCheck(pitch, padDia, viaDrill, viaPad, rules) {
+  var R = geoVipRules(rules);
+  var out = { ok: false, errors: [], warnings: [], numbers: null };
+  var nums = [pitch, padDia, viaDrill, viaPad];
+  for (var i = 0; i < nums.length; i++) {
+    if (typeof nums[i] !== 'number' || !isFinite(nums[i]) || nums[i] <= 0) {
+      out.errors.push('参数无效，无法校验盘中孔');
+      return out;
+    }
+  }
+  var E = GEO_GAP_EPS;
+  var outer = Math.max(padDia, viaPad);
+  var ring = (viaPad - viaDrill) / 2;
+  var holeGap = pitch - viaDrill;
+  out.numbers = { outer: outer, ring: ring, holeGap: holeGap, bridge: pitch - outer };
+  if (viaDrill < R.minViaDrill - E || viaDrill > R.maxViaDrill + E) {
+    out.errors.push('孔径 ' + geoMmText(viaDrill) + ' mm 不在板厂盘中孔范围 ' +
+      geoMmText(R.minViaDrill) + '–' + geoMmText(R.maxViaDrill) + ' mm');
+  }
+  if (viaPad < R.minViaPad - E) {
+    out.errors.push('孔盘 ' + geoMmText(viaPad) + ' mm 低于板厂最小孔盘 ' + geoMmText(R.minViaPad) + ' mm');
+  }
+  if (ring < R.minRing - E) {
+    out.errors.push('环宽 ' + geoMmText(ring) + ' mm 低于必须值 ' + geoMmText(R.minRing) +
+      ' mm（孔盘须比孔径大 ' + geoMmText(2 * R.minRing) + ' mm）');
+  }
+  if (holeGap < R.minHoleGap - E) {
+    out.errors.push('孔边到孔边 ' + geoMmText(holeGap) + ' mm 低于板厂下限 ' + geoMmText(R.minHoleGap) + ' mm');
+  }
+  if (outer > pitch - R.bridge + E) {
+    out.errors.push('铜皮外径 ' + geoMmText(outer) + ' mm 超出阻焅桥 ' + geoMmText(R.bridge) +
+      ' mm 允许的 ' + geoMmText(pitch - R.bridge) + ' mm');
+  }
+  if (padDia < R.minPad - E) {
+    out.errors.push('焊盘 ' + geoMmText(padDia) + ' mm 低于板厂 BGA 焊盘下限 ' + geoMmText(R.minPad) + ' mm');
+  }
+  if (viaPad > padDia + E) {
+    out.warnings.push('过孔盘径大于焊盘直径，盘中孔会溢出焊盘边缘');
+  }
+  if (ring < R.recRing - E) {
+    out.warnings.push('环宽 ' + geoMmText(ring) + ' mm 低于推荐值 ' + geoMmText(R.recRing) +
+      ' mm（孔盘宜比孔径大 ' + geoMmText(2 * R.recRing) + ' mm）');
+  }
+  if (padDia <= R.enigPadMax + E) {
+    out.warnings.push('焊盘 ' + geoMmText(padDia) + ' mm 只能沉金，不能喷锡');
+  }
+  out.ok = out.errors.length === 0;
+  return out;
+}
+
+// 盘中孔推荐：孔盘取焊盘大小（焊盘比最小孔盘小时取最小孔盘），
+// 孔径取“孔盘 − 推荐环宽”但不小于板厂下限；间距取阻焅桥
+// （计划里相邻孔盘的间隙就按它查）。推荐里没有线宽：盘中孔不画短线。
+function geoRecommendVip(pitch, padDia, rules) {
+  var R = geoVipRules(rules);
+  var lim = geoVipLimits(pitch, padDia, rules);
+  if (!lim.ok) {
+    return {
+      ok: false, mode: 'vip', params: null, gaps: null,
+      notes: lim.notes.length ? lim.notes : ['这档 pitch 放不下盘中孔']
+    };
+  }
+  var viaPad = geoVipRound3(lim.maxVia);
+  var drill = Math.max(R.minViaDrill, viaPad - 2 * R.recRing);
+  drill = geoVipRound3(Math.min(drill, pitch - R.minHoleGap, R.maxViaDrill));
+  if (drill < R.minViaDrill - GEO_GAP_EPS) {
+    return {
+      ok: false, mode: 'vip', params: null, gaps: null,
+      notes: ['这档 pitch 的孔径上限 ' + geoMmText(drill) + ' mm 低于板厂盘中孔下限 ' +
+        geoMmText(R.minViaDrill) + ' mm']
+    };
+  }
+  var notes = ['这档 pitch 狗骨放不下，改用盘中孔：孔 ' + geoMmText(drill) + ' / 盘 ' +
+    geoMmText(viaPad) + ' mm'];
+  if (viaPad > padDia + GEO_GAP_EPS) {
+    notes.push('孔盘 ' + geoMmText(viaPad) + ' mm 大于焊盘 ' + geoMmText(padDia) +
+      ' mm（板厂不建议孔盘比焊盘大）');
+  }
   return {
-    ok: false,
-    params: null,
+    ok: true,
+    mode: 'vip',
+    params: { direction: 'center', viaDiameter: viaPad, viaDrill: drill, clearance: R.bridge },
     gaps: null,
-    notes: ['这档 pitch 狗骨放不下，需要盘中孔（本轮不支持）']
+    notes: notes
   };
 }
 
@@ -272,7 +418,12 @@ function geoFabNotes(params, recommend) {
       : '间距 ' + geoMmText(p.clearance) + ' mm 已是 BGA 处下限');
   }
   if (recommend && !recommend.ok) {
-    notes.push('这档 pitch 狗骨放不下，需要盘中孔（本轮不支持）');
+    // 狗骨与盘中孔都放不下：优先说推荐自己给的原因。
+    notes.push((recommend.notes && recommend.notes.length)
+      ? recommend.notes[0]
+      : '这档 pitch 狗骨放不下，盘中孔也放不下');
+  } else if (recommend && recommend.mode === 'vip' && p.direction !== 'center') {
+    notes.push('这档 pitch 狗骨放不下，需要盘中孔（点「采用推荐参数」切换）');
   }
   return notes;
 }
@@ -285,7 +436,8 @@ function geoApplyRecommend(params, recommend) {
   params.direction = r.direction;
   params.viaDiameter = r.viaDiameter;
   params.viaDrill = r.viaDrill;
-  params.trackWidth = r.trackWidth;
+  // 盘中孔推荐不带线宽（不画短线）：没有就不动它。
+  if (typeof r.trackWidth === 'number') { params.trackWidth = r.trackWidth; }
   params.clearance = r.clearance;
   return true;
 }
@@ -403,12 +555,12 @@ function geoPlan(pads, opts) {
       if (padSameNet) { continue; }
       var opR = geoRadiusOf(op, 0.195);
       var g1 = geoGapCircles(via, op, opR);
-      if (g1 < clearance) { pushConflict(item, 'via-pad', g1, 'via vs pad ' + (op.number || '')); }
+      if (g1 < clearance - GEO_GAP_EPS) { pushConflict(item, 'via-pad', g1, 'via vs pad ' + (op.number || '')); }
       // 盘中孔没有短线（trace === null）：跳过 trace-pad，否则会拿 null 去取坐标。
       // via-pad 仍然照查 —— 上方 op === p 的恒等跳过与同网跳过已经放过"孔所在的那个焊盘"。
       if (trace) {
         var g2 = geoDistancePointSegment(op.x, op.y, trace.x1, trace.y1, trace.x2, trace.y2) - opR - halfTrack;
-        if (g2 < clearance) { pushConflict(item, 'trace-pad', g2, 'trace vs pad ' + (op.number || '')); }
+        if (g2 < clearance - GEO_GAP_EPS) { pushConflict(item, 'trace-pad', g2, 'trace vs pad ' + (op.number || '')); }
       }
     }
     for (k = 0; k < obsVias.length; k++) {
@@ -417,7 +569,7 @@ function geoPlan(pads, opts) {
       if (ovSameNet) { continue; }
       var ovR = geoRadiusOf(ov, viaR);
       var g3 = geoGapCircles(via, ov, ovR);
-      if (g3 < clearance) { pushConflict(item, 'via-via', g3, 'via vs via'); }
+      if (g3 < clearance - GEO_GAP_EPS) { pushConflict(item, 'via-via', g3, 'via vs via'); }
     }
     for (k = 0; k < obsTracks.length; k++) {
       var ot = obsTracks[k];
@@ -425,7 +577,7 @@ function geoPlan(pads, opts) {
       if (otSameNet) { continue; }
       var g4 = geoDistancePointSegment(via.x, via.y, ot.x1, ot.y1, ot.x2, ot.y2) - viaR -
         (ot.width || opts.trackWidth || 0.15) / 2;
-      if (g4 < clearance) { pushConflict(item, 'via-track', g4, 'via vs track'); }
+      if (g4 < clearance - GEO_GAP_EPS) { pushConflict(item, 'via-track', g4, 'via vs track'); }
     }
   }
 
@@ -477,6 +629,10 @@ if (typeof module !== 'undefined' && module.exports) {
     geoViaFitsPad: geoViaFitsPad,
     geoDogBoneFit: geoDogBoneFit,
     geoRecommend: geoRecommend,
+    GEO_VIP_RULES: GEO_VIP_RULES,
+    geoVipLimits: geoVipLimits,
+    geoVipCheck: geoVipCheck,
+    geoRecommendVip: geoRecommendVip,
     geoMinPadDia: geoMinPadDia,
     geoMmText: geoMmText,
     geoRuleHoleCeiling: geoRuleHoleCeiling,
