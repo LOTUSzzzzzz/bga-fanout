@@ -2068,6 +2068,8 @@ async function main() {
     assert.ok(st.warning.indexOf('POFV') >= 0, st.warning);
     // 计划必须按收敛后的盘径算：r = 0.39/2，否则预览与写入对不上
     assert.ok(Math.abs(st.plan.items[0].via.r - 0.195) < 1e-9, 'via.r=' + st.plan.items[0].via.r);
+    // 0.8mm 孔间距够宽：不该提示内层被堵死
+    assert.ok(st.warning.indexOf('堵死') < 0, String(st.warning));
   });
 
 
@@ -2216,6 +2218,9 @@ async function main() {
     assert.ok(st.warning.indexOf('POFV') >= 0, String(st.warning));
     assert.ok(st.warning.indexOf('环宽') >= 0, String(st.warning));
     assert.ok(st.warning.indexOf('非常规') >= 0, String(st.warning));
+    // 内层逃逸提示：每个球都打通孔时相邻孔之间走不下一根线
+    assert.ok(st.warning.indexOf('堵死') >= 0 && st.warning.indexOf('错开打孔') >= 0, String(st.warning));
+    assert.ok(st.warning.indexOf('0.25 mm') >= 0, String(st.warning));
     assert.ok(st.warning.indexOf('收敛') < 0, String(st.warning));
     assert.ok(st.warning.indexOf('超限') < 0, String(st.warning));
   });

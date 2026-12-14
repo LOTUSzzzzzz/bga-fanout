@@ -546,9 +546,12 @@ test('geoFabNotes：孔径 < 0.2 与间距 < 0.10 各一句；推荐无解单独
   assert.deepStrictEqual(g.geoFabNotes({ viaDrill: NaN, clearance: '0.05' }, null), []);
 });
 
-test('geoMmText：最多 3 位小数、去掉尾随零', () => {
+test('geoMmText：最多 2 位小数、去掉尾随零（0.201 -> 0.2，0.3988 -> 0.4）', () => {
   assert.strictEqual(g.geoMmText(0.4), '0.4');
-  assert.strictEqual(g.geoMmText(0.441), '0.441');
+  assert.strictEqual(g.geoMmText(0.441), '0.44');
+  assert.strictEqual(g.geoMmText(0.201), '0.2');
+  assert.strictEqual(g.geoMmText(0.3988), '0.4');
+  assert.strictEqual(g.geoMmText(0.5004), '0.5');
   assert.strictEqual(g.geoMmText(10), '10');
   assert.strictEqual(g.geoMmText(0.15), '0.15');
   assert.strictEqual(g.geoMmText(NaN), '—');
@@ -722,7 +725,9 @@ test('geoVipCheck：目标组合 0.4 / 0.25 / 孔 0.15 / 盘 0.25 -> 无超限�
   assert.ok(Math.abs(r.numbers.ring - 0.05) < 1e-9);
   assert.ok(Math.abs(r.numbers.holeGap - 0.25) < 1e-9);
   assert.ok(Math.abs(r.numbers.outer - 0.25) < 1e-9);
-  assert.ok(r.warnings.some((w) => w.indexOf('环宽') >= 0 && w.indexOf('0.075') >= 0), JSON.stringify(r.warnings));
+  // 推荐环宽 0.075 是三位小数：提示里不印它，改印两位小数能精确表示的"孔盘宜比孔径大 0.15 mm"
+  assert.ok(r.warnings.some((w) => w.indexOf('环宽') >= 0 && w.indexOf('0.15') >= 0), JSON.stringify(r.warnings));
+  assert.ok(!r.warnings.some((w) => w.indexOf('0.075') >= 0), JSON.stringify(r.warnings));
   assert.ok(r.warnings.some((w) => w.indexOf('沉金') >= 0), JSON.stringify(r.warnings));
   assert.ok(!r.warnings.some((w) => w.indexOf('溢出') >= 0));
 });
@@ -837,6 +842,32 @@ test('geoPlan：0.4mm 阵列 + 盘中孔 0.15 / 0.25 + 间距 0.16 -> 相邻孔�
   assert.ok(r.conflicts.some((c) => c.kind === 'plan-gap' && c.detail === '相邻孔盘'),
     JSON.stringify(r.conflicts.slice(0, 3)));
   assert.ok(r.conflicts.some((c) => c.kind === 'via-pad'), JSON.stringify(r.conflicts.slice(0, 3)));
+});
+
+test('geoVipEscapeNote：0.4 / 孔 0.15 -> 孔边到孔边 0.25，提示内层会被堵死', () => {
+  const n = g.geoVipEscapeNote(0.4, 0.15);
+  assert.ok(typeof n === 'string', String(n));
+  assert.ok(n.indexOf('0.25') >= 0, n);
+  assert.ok(n.indexOf('堵死') >= 0, n);
+  assert.ok(n.indexOf('盲孔') >= 0 && n.indexOf('L1') >= 0 && n.indexOf('L2') >= 0, n);
+  assert.ok(n.indexOf('错开打孔') >= 0, n);
+});
+
+test('geoVipEscapeNote：0.5 / 孔 0.15、0.5 / 孔 0.20 同样走不下一根线', () => {
+  assert.ok(typeof g.geoVipEscapeNote(0.5, 0.15) === 'string');
+  assert.ok(typeof g.geoVipEscapeNote(0.5, 0.20) === 'string');
+});
+
+test('geoVipEscapeNote：孔间距够宽（0.65 / 0.20、0.8 / 0.20、0.8 / 0.40）-> null', () => {
+  assert.strictEqual(g.geoVipEscapeNote(0.65, 0.2), null);
+  assert.strictEqual(g.geoVipEscapeNote(0.8, 0.2), null);
+  assert.strictEqual(g.geoVipEscapeNote(0.8, 0.4), null);
+});
+
+test('geoVipEscapeNote：非法入参 -> null', () => {
+  assert.strictEqual(g.geoVipEscapeNote(NaN, 0.15), null);
+  assert.strictEqual(g.geoVipEscapeNote(0.4, undefined), null);
+  assert.strictEqual(g.geoVipEscapeNote(0, 0.15), null);
 });
 
 console.log('\n' + passed + ' passed');

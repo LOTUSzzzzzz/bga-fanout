@@ -60,26 +60,28 @@ test('mm -> mil / mil -> mm 互为倒数（整数密尔不丢精度）', () => {
 
 console.log('\nunitToDisplay / unitFromDisplay');
 
-test('显示值按单位取整：mm 4 位、mil 3 位', () => {
+test('显示值按单位取整：mm 与 mil 都最多 2 位小数', () => {
   assert.strictEqual(H.unitToDisplay(0.15, 'mm'), 0.15);
-  assert.strictEqual(H.unitToDisplay(0.123456, 'mm'), 0.1235);
-  assert.strictEqual(H.unitToDisplay(0.2, 'mil'), 7.874);
+  assert.strictEqual(H.unitToDisplay(0.123456, 'mm'), 0.12);
+  assert.strictEqual(H.unitToDisplay(0.201, 'mm'), 0.2);
+  assert.strictEqual(H.unitToDisplay(0.3988, 'mm'), 0.4);
+  assert.strictEqual(H.unitToDisplay(0.2, 'mil'), 7.87);
   assert.strictEqual(H.unitToDisplay(0, 'mil'), 0);
 });
 
-test('往返：mil 显示值换回 mm 误差 < 1e-6', () => {
+test('往返：mil 显示值换回 mm 的误差不超过半个显示粒度（0.005 mil = 1.27e-4 mm）', () => {
   const shown = H.unitToDisplay(0.2, 'mil');
-  assert.strictEqual(shown, 7.874);
-  near(H.unitFromDisplay(shown, 'mil'), 0.2, 1e-6, 'mil round-trip');
+  assert.strictEqual(shown, 7.87);
+  near(H.unitFromDisplay(shown, 'mil'), 0.2, 1.3e-4, 'mil round-trip');
 });
 
-test('往返：四个默认参数在两种单位下都不漂（mil 容差 = 半个显示粒度）', () => {
-  // mil 只显示 3 位小数，粒度 0.001 mil = 1.27e-5 mm，所以往返误差上限就是半个粒度。
-  // 任务点名的 0.2 mm 更严：7.874 mil 换回来是 0.1999996，误差 4e-7 < 1e-6。
+test('往返：默认参数在两种单位下都不漂（容差 = 半个显示粒度）', () => {
+  // 显示只有两位小数：mm 的粒度是 0.01 mm，mil 的粒度是 0.01 mil = 2.54e-4 mm。
+  // 输入框里没被用户动过的格子不回传显示值（见弹窗的 shownNum），所以这个粒度只在用户真敲过时才有意义。
   [0.2, 0.4, 0.15, 0.05, 0.635].forEach((mm) => {
     ['mm', 'mil'].forEach((unit) => {
       const back = H.unitFromDisplay(H.unitToDisplay(mm, unit), unit);
-      near(back, mm, unit === 'mil' ? 1.3e-5 : 1e-6, mm + 'mm @' + unit);
+      near(back, mm, unit === 'mil' ? 1.3e-4 : 5.1e-3, mm + 'mm @' + unit);
     });
   });
 });
@@ -94,21 +96,33 @@ console.log('\nunitFormat');
 
 test('带单位后缀的字符串；尾部零去掉', () => {
   assert.strictEqual(H.unitFormat(0.2, 'mm'), '0.2 mm');
-  assert.strictEqual(H.unitFormat(0.2, 'mil'), '7.874 mil');
+  assert.strictEqual(H.unitFormat(0.2, 'mil'), '7.87 mil');
   assert.strictEqual(H.unitFormat(0.15, 'mm'), '0.15 mm');
-  assert.strictEqual(H.unitFormat(0.15, 'mil'), '5.906 mil');
+  assert.strictEqual(H.unitFormat(0.15, 'mil'), '5.91 mil');
 });
 
-test('mm 最多 4 位、mil 最多 3 位，都不补零', () => {
-  assert.strictEqual(H.unitFormat(0.123456, 'mm'), '0.1235 mm');
-  assert.strictEqual(H.unitFormat(0.0254, 'mm'), '0.0254 mm');
-  assert.strictEqual(H.unitFormat(0.0001, 'mm'), '0.0001 mm');
-  assert.strictEqual(H.unitFormat(0.1, 'mil'), '3.937 mil');
+test('mm 与 mil 都最多 2 位小数，都不补零', () => {
+  assert.strictEqual(H.unitFormat(0.123456, 'mm'), '0.12 mm');
+  assert.strictEqual(H.unitFormat(0.201, 'mm'), '0.2 mm');
+  assert.strictEqual(H.unitFormat(0.3988, 'mm'), '0.4 mm');
+  assert.strictEqual(H.unitFormat(0.0254, 'mm'), '0.03 mm');
+  assert.strictEqual(H.unitFormat(0.0001, 'mm'), '0 mm');
+  assert.strictEqual(H.unitFormat(0.1, 'mil'), '3.94 mil');
   assert.strictEqual(H.unitFormat(0, 'mm'), '0 mm');
 });
 
 test('换算后的字符串能被 unitFromDisplay 读回（格式可用于冲突列表）', () => {
-  near(H.unitFromDisplay(parseFloat(H.unitFormat(0.15, 'mil')), 'mil'), 0.15, 1.3e-5);
+  near(H.unitFromDisplay(parseFloat(H.unitFormat(0.15, 'mil')), 'mil'), 0.15, 1.3e-4);
+});
+
+console.log('\nunitFormatGap');
+
+test('实测间隙向下取整到两位小数：0.0999 不显示成 0.1', () => {
+  assert.strictEqual(H.unitFormatGap(0.0999, 'mm'), '0.09 mm');
+  assert.strictEqual(H.unitFormatGap(0.15, 'mm'), '0.15 mm');
+  assert.strictEqual(H.unitFormatGap(0.05, 'mm'), '0.05 mm');
+  assert.strictEqual(H.unitFormatGap(-0.05, 'mm'), '-0.05 mm');
+  assert.strictEqual(H.unitFormatGap(0.0999, 'mil'), '3.93 mil');
 });
 
 console.log('\n弹窗接线（静态检查）');
@@ -125,26 +139,28 @@ test('#side 里有 单位 下拉，且两个选项都在', () => {
   assert.ok(html.indexOf('id="pUnit"') < html.indexOf('id="pDrill"'), '单位下拉必须在参数输入之前');
 });
 
-test('四个数值输入的 step 会随单位切换', () => {
+test('四个数值输入的 step 固定 0.01（显示两位小数）', () => {
   ['pDrill', 'pVia', 'pWidth', 'pClear'].forEach((id) => {
     const re = new RegExp('id="' + id + '"[^>]*step="0\\.01"');
-    assert.ok(re.test(html), id + ' 缺少毫米默认 step=0.01');
+    assert.ok(re.test(html), id + ' 缺少默认 step=0.01');
   });
-  assert.ok(/unit\s*===\s*'mil'\s*\?\s*'0\.1'\s*:\s*'0\.01'/.test(html),
-    '没有按单位切换 step 的表达式');
+  assert.ok(/el\[id\]\.step\s*=\s*'0\.01'/.test(html), '没有把 step 固定成 0.01');
+  assert.ok(!/unit\s*===\s*'mil'\s*\?\s*'0\.1'/.test(html), 'step 仍随单位切换');
 });
 
-test('编辑输入时先把显示值换回 mm 再 setParams', () => {
+test('编辑输入时先把显示值换回 mm 再 setParams；没动过的格子回传精确值', () => {
   // pushParams 里不能直接把输入框的点值当毫米喂给沙箱
-  const body = html.slice(html.indexOf('function pushParams'), html.indexOf('function pushParams') + 900);
-  assert.ok(/unitFromDisplay/.test(body), 'pushParams 没有用 unitFromDisplay');
+  const body = html.slice(html.indexOf('function numToMm'), html.indexOf('function pushParams') + 700);
+  assert.ok(/unitFromDisplay/.test(body), '回传前没有用 unitFromDisplay 换回 mm');
+  assert.ok(/readNumInput\('pDrill'\)/.test(body), 'pushParams 没有走 readNumInput');
+  assert.ok(/if \(s && raw === s\.text\) \{ return s\.mm; \}/.test(body), '没有"没动过就回传精确值"的判断');
   assert.ok(!/viaDrill:\s*parseFloat\(el\.pDrill\.value\)/.test(body),
     'pushParams 仍把显示值直接当 mm');
 });
 
-test('冲突列表用 unitFormat 输出 gap / required', () => {
+test('冲突列表：实测 gap 走 unitFormatGap（向下取整），要求走 unitFormat', () => {
   const body = html.slice(html.indexOf('function renderConflicts'), html.indexOf('function renderConflicts') + 1400);
-  assert.ok(/unitFormat\(c\.gap,\s*unit\)/.test(body), 'gap 没有走 unitFormat');
+  assert.ok(/unitFormatGap\(c\.gap,\s*unit\)/.test(body), 'gap 没有走 unitFormatGap');
   assert.ok(/unitFormat\(c\.required,\s*unit\)/.test(body), 'required 没有走 unitFormat');
 });
 

@@ -944,6 +944,9 @@ function bgaUpdatePlanWarning(st) {
       var chk = geoVipCheck(pitch, padDia, p.viaDrill, p.viaDiameter);
       for (i = 0; i < chk.errors.length; i++) { notes.push('超限：' + chk.errors[i]); }
       for (i = 0; i < chk.warnings.length; i++) { notes.push(chk.warnings[i]); }
+      // 内层逃逸：孔间距窄到相邻孔之间走不下一根线时提醒（每个球都打通孔会堵死内层）。
+      var esc = geoVipEscapeNote(pitch, p.viaDrill);
+      if (esc) { notes.push(esc); }
     } else if (padDia !== null && !geoViaFitsPad(p.viaDiameter, padDia)) {
       notes.push('过孔盘径大于焊盘直径，盘中孔会溢出焊盘边缘');
     }
@@ -1474,10 +1477,11 @@ function bgaValidateRuleField(value, key, others) {
 }
 /* RULE-HELPERS-END */
 
-// 给 toast 用的 mm 文本：最多 3 位小数、去掉尾随零（0.4 / 0.441 / 10）。
+// 给 toast 用的 mm 文本：最多 2 位小数、去掉尾随零（0.4 / 0.201 -> 0.2 / 0.3988 -> 0.4 / 10）。
+// 取整方式与 geometry.js 的 geoMmText、弹窗的 unitToDisplay 一致。
 function bgaMmText(v) {
   if (typeof v !== 'number' || !isFinite(v)) { return '—'; }
-  var s = v.toFixed(3);
+  var s = (Math.round(v * 100) / 100).toFixed(2);
   return s.replace(/\.?0+$/, '') || '0';
 }
 

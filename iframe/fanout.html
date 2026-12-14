@@ -265,14 +265,22 @@
     var f = Math.pow(10, digits);
     return Math.round(v * f) / f;
   }
-  function unitToDisplay(mm, unit) { /* number -> rounded number in unit */
-    return unitRound(unit === 'mil' ? unitMmToMil(mm) : mm, unit === 'mil' ? 3 : 4);
+  function unitToDisplay(mm, unit) { /* number -> rounded number in unit（最多两位小数） */
+    return unitRound(unit === 'mil' ? unitMmToMil(mm) : mm, 2);
   }
   function unitFromDisplay(value, unit) { /* number in unit -> mm */
     return unit === 'mil' ? unitMilToMm(value) : value;
   }
-  function unitFormat(mm, unit) { /* number -> string with suffix, e.g. "0.2 mm" / "7.874 mil" */
+  function unitFormat(mm, unit) { /* number -> string with suffix, e.g. "0.2 mm" / "7.87 mil" */
     return unitToDisplay(mm, unit) + ' ' + (unit === 'mil' ? 'mil' : 'mm');
+  }
+  // 实测间隙：向下取整到两位小数。0.0999 四舍五入会显示成 0.1，和"要求 0.1"看起来一样，
+  // 明明违例却像达标；宁可显示得小一点也不谎报。
+  function unitFormatGap(mm, unit) {
+    var v = unit === 'mil' ? unitMmToMil(mm) : mm;
+    var suffix = unit === 'mil' ? ' mil' : ' mm';
+    if (!isFinite(v)) { return v + suffix; }
+    return (Math.floor(v * 100 + 1e-9) / 100) + suffix;
   }
   /* UNIT-HELPERS-END */
 
@@ -511,19 +519,34 @@
 
   /* ---------------- 参数表单 ---------------- */
 
+  // 输入框里是"显示单位"下的数字，进沙箱前必须换回毫米。
+  function numToMm(raw) {
+    var n = parseFloat(raw);
+    if (unit !== 'mil' || !isFinite(n)) { return n; }
+    // 0.1 mil = 0.00254 mm，取到 1e-4 mm 不丢可见精度，还顺手去掉 0.1999996 这类浮点尾数
+    return unitRound(unitFromDisplay(n, 'mil'), 4);
+  }
+  // 输入框只显示两位小数；没被用户动过的格子回传时必须用精确值，
+  // 否则改一个别的格子就会把第三位小数悄悄抹掉。
+  var shownNum = {};
+  function setNumInput(id, mm) {
+    var text = String(unitToDisplay(mm, unit));
+    el[id].value = text;
+    shownNum[id] = { text: text, mm: mm };
+  }
+  function readNumInput(id) {
+    var raw = el[id].value;
+    var s = shownNum[id];
+    if (s && raw === s.text) { return s.mm; }
+    return numToMm(raw);
+  }
+
   function pushParams() {
-    // 输入框里是"显示单位"下的数字，进沙箱前必须换回毫米。
-    function toMm(raw) {
-      var n = parseFloat(raw);
-      if (unit !== 'mil' || !isFinite(n)) { return n; }
-      // 0.1 mil = 0.00254 mm，取到 1e-4 mm 不丢可见精度，还顺手去掉 0.1999996 这类浮点尾数
-      return unitRound(unitFromDisplay(n, 'mil'), 4);
-    }
     call('setParams', {
-      viaDrill: toMm(el.pDrill.value),
-      viaDiameter: toMm(el.pVia.value),
-      trackWidth: toMm(el.pWidth.value),
-      clearance: toMm(el.pClear.value),
+      viaDrill: readNumInput('pDrill'),
+      viaDiameter: readNumInput('pVia'),
+      trackWidth: readNumInput('pWidth'),
+      clearance: readNumInput('pClear'),
       direction: el.pDir.value,
       skipPower: el.pSkipPower.checked,
       skipNC: el.pSkipNC.checked,
@@ -784,7 +807,7 @@
       inp = ruleInputOf(k);
       dirty = ok && ruleIsDirty(k, mm);
       inp.disabled = !ok || !writable;
-      inp.step = unit === 'mil' ? '0.1' : '0.001';
+      inp.step = '0.01';
       if (!ok) { v = null; } else if (dirty) { v = ruleDraft[k]; } else { v = mm[k]; }
       text = (typeof v === 'number' && isFinite(v)) ? String(unitToDisplay(v, unit)) : '';
       // 正在编辑的格子不覆写（否则光标与刚敲的字符都会被挪走）
@@ -878,6 +901,7 @@
     var fieldId = PARAM_RESET[btnId];
     // 按钮恒可用（mil 模式下也一样）：值按当前显示单位换算后再写进输入框。
     el[btnId].addEventListener('click', function () {
+      delete shownNum[fieldId];   // 恢复默认要按默认值解析，不能被"没动过"拦住
       el[fieldId].value = unitToDisplay(PARAM_DEFAULT_MM[fieldId], unit);
       pushParams();
     });
@@ -1074,7 +1098,7 @@
       // 计划级冲突没有球号：'*' 显示成"全部"，类型列显示"计划级"。
       var who = c.number === '*' ? '全部' : ('球 ' + c.number);
       var kind = c.kind === 'plan-gap' ? '计划级' : c.kind;
-      var row = line(who + ' · ' + kind + ' · 实测 ' + unitFormat(c.gap, unit) +
+      var row = line(who + ' · ' + kind + ' · 实测 ' + unitFormatGap(c.gap, unit) +
            ' / 要求 ' + unitFormat(c.required, unit) +
            (c.detail ? ' · ' + c.detail : ''));
       if (c.number !== '*') {
@@ -1141,13 +1165,13 @@
 
     el.pUnit.value = unit;
     ['pDrill', 'pVia', 'pWidth', 'pClear'].forEach(function (id) {
-      el[id].step = unit === 'mil' ? '0.1' : '0.01';
+      el[id].step = '0.01';
       el[id].min = unitToDisplay(UNIT_INPUT_MIN[id], unit);
     });
-    el.pDrill.value = unitToDisplay(params.viaDrill, unit);
-    el.pVia.value = unitToDisplay(params.viaDiameter, unit);
-    el.pWidth.value = unitToDisplay(params.trackWidth, unit);
-    el.pClear.value = unitToDisplay(params.clearance, unit);
+    setNumInput('pDrill', params.viaDrill);
+    setNumInput('pVia', params.viaDiameter);
+    setNumInput('pWidth', params.trackWidth);
+    setNumInput('pClear', params.clearance);
     el.pDir.value = params.direction || 'ne';
     el.pSkipPower.checked = params.skipPower !== false;
     el.pSkipNC.checked = params.skipNC !== false;

@@ -314,14 +314,31 @@ function geoVipCheck(pitch, padDia, viaDrill, viaPad, rules) {
     out.warnings.push('过孔盘径大于焊盘直径，盘中孔会溢出焊盘边缘');
   }
   if (ring < R.recRing - E) {
-    out.warnings.push('环宽 ' + geoMmText(ring) + ' mm 低于推荐值 ' + geoMmText(R.recRing) +
-      ' mm（孔盘宜比孔径大 ' + geoMmText(2 * R.recRing) + ' mm）');
+    // 推荐环宽 0.075 是三位小数，提示只显示两位：改印"孔盘宜比孔径大 0.15 mm"。
+    out.warnings.push('环宽 ' + geoMmText(ring) + ' mm 低于推荐值（孔盘宜比孔径大 ' +
+      geoMmText(2 * R.recRing) + ' mm）');
   }
   if (padDia <= R.enigPadMax + E) {
     out.warnings.push('焊盘 ' + geoMmText(padDia) + ' mm 只能沉金，不能喷锡');
   }
   out.ok = out.errors.length === 0;
   return out;
+}
+
+// 内层逃逸提示用的两个公开下限：孔到线 0.15 mm、最细线 2.5 mil。
+var GEO_VIP_HOLE_TO_TRACK = 0.15;
+var GEO_VIP_MIN_TRACK = 0.0635;
+
+// 每个球都打通孔时，相邻孔之间还能不能走线：净宽 = 孔边到孔边 − 两侧孔到线。
+// 走不下一根最细的线就返回一句提示，否则 null（入参无效也返回 null）。
+function geoVipEscapeNote(pitch, viaDrill) {
+  if (typeof pitch !== 'number' || typeof viaDrill !== 'number' ||
+      !isFinite(pitch) || !isFinite(viaDrill) || pitch <= 0 || viaDrill <= 0) { return null; }
+  var holeGap = pitch - viaDrill;
+  if (holeGap - 2 * GEO_VIP_HOLE_TO_TRACK >= GEO_VIP_MIN_TRACK - GEO_GAP_EPS) { return null; }
+  return '孔边到孔边只有 ' + geoMmText(holeGap) + ' mm，扣掉两侧孔到线各 ' + geoMmText(GEO_VIP_HOLE_TO_TRACK) +
+    ' mm 走不下一根线：每个球都打通孔会把阵列下方的内层堵死。' +
+    '内层布线要靠只跨 L1–L2 的盲孔把 L3、L4 留空，或错开打孔。';
 }
 
 // 盘中孔推荐：孔盘取焊盘大小（焊盘比最小孔盘小时取最小孔盘），
@@ -379,10 +396,11 @@ function geoMinPadDia(pads, fallbackRadius) {
  * 由 UI 窗口在 entry.js 里接线（CONTRIBUTING.md 的文件所有权）。
  */
 
-// mm 文本：最多 3 位小数、去掉尾随零（0.4 / 0.441 / 10）。给提示文案用。
+// mm 文本：最多 2 位小数、去掉尾随零（0.4 / 0.201 -> 0.2 / 0.3988 -> 0.4 / 10）。给提示文案用。
+// 先 Math.round 再 toFixed：与弹窗 unitToDisplay 的取整方式一致。
 function geoMmText(v) {
   if (typeof v !== 'number' || !isFinite(v)) { return '—'; }
-  var s = v.toFixed(3);
+  var s = (Math.round(v * 100) / 100).toFixed(2);
   return s.replace(/\.?0+$/, '') || '0';
 }
 
@@ -632,6 +650,7 @@ if (typeof module !== 'undefined' && module.exports) {
     GEO_VIP_RULES: GEO_VIP_RULES,
     geoVipLimits: geoVipLimits,
     geoVipCheck: geoVipCheck,
+    geoVipEscapeNote: geoVipEscapeNote,
     geoRecommendVip: geoRecommendVip,
     geoMinPadDia: geoMinPadDia,
     geoMmText: geoMmText,
