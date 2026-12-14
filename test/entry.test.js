@@ -2054,27 +2054,29 @@ async function main() {
     assert.strictEqual(st.lastApply.lines.length, 0, '没有写线却记了 lineId');
   });
 
-  await test('bgaSetParams({direction:"center"})：盘径 0.4 按焊盘 0.39 收敛为 0.29，warning 说明原因', async function () {
+
+  await test('bgaSetParams({direction:"center"})：盘径 0.4 按焊盘 0.39 收敛为 0.39（孔盘可以等于焊盘），warning 说明原因', async function () {
     const { ctx, fake, st } = await loadPlanned();
     assert.strictEqual(st.warning, null, '狗骨模式不该有 warning');
 
     ctx.bgaSetParams({ direction: 'center', viaDiameter: 0.4 });
 
-    assert.strictEqual(st.params.viaDiameter, 0.29, '盘径没收敛到 0.39 − 2×0.05');
+    assert.strictEqual(st.params.viaDiameter, 0.39, '盘径应收敛到焊盘大小');
     assert.ok(typeof st.warning === 'string' && st.warning.indexOf('收敛') >= 0, String(st.warning));
-    assert.ok(st.warning.indexOf('0.4') >= 0 && st.warning.indexOf('0.29') >= 0, st.warning);
+    assert.ok(st.warning.indexOf('0.4') >= 0 && st.warning.indexOf('0.39') >= 0, st.warning);
     // 工艺说明永远在（收敛提示不能把它挤掉）
     assert.ok(st.warning.indexOf('POFV') >= 0, st.warning);
-    // 计划必须按收敛后的盘径算：r = 0.29/2，否则预览与写入对不上
-    assert.ok(Math.abs(st.plan.items[0].via.r - 0.145) < 1e-9, 'via.r=' + st.plan.items[0].via.r);
+    // 计划必须按收敛后的盘径算：r = 0.39/2，否则预览与写入对不上
+    assert.ok(Math.abs(st.plan.items[0].via.r - 0.195) < 1e-9, 'via.r=' + st.plan.items[0].via.r);
   });
 
-  await test('盘中孔：孔径 0.35 一并收敛到 0.19（= 盘径上限 0.29 − 0.1）', async function () {
+
+  await test('盘中孔：孔径 0.35 一并收敛到 0.29（= 盘径 0.39 − 2×环宽 0.05）', async function () {
     const { ctx, fake, st } = await loadPlanned();
     ctx.bgaSetParams({ direction: 'center', viaDiameter: 0.4, viaDrill: 0.35 });
 
-    assert.strictEqual(st.params.viaDiameter, 0.29);
-    assert.strictEqual(st.params.viaDrill, 0.19, '孔径=' + st.params.viaDrill);
+    assert.strictEqual(st.params.viaDiameter, 0.39);
+    assert.strictEqual(st.params.viaDrill, 0.29, '孔径=' + st.params.viaDrill);
     // 两处收敛都要说出来，不能只报第一处
     assert.ok(st.warning.indexOf('盘径') >= 0, st.warning);
     assert.ok(st.warning.indexOf('孔径') >= 0, st.warning);
@@ -2092,11 +2094,12 @@ async function main() {
     assert.ok(st.warning.indexOf('POFV') >= 0, st.warning);
   });
 
+
   await test('切回 ne：过孔参数恢复到切中心之前的那一组（0.4 / 0.2）', async function () {
     const { ctx, fake, st } = await loadPlanned();
     ctx.bgaSetParams({ direction: 'center', viaDiameter: 0.4 });
-    assert.strictEqual(st.params.viaDiameter, 0.29);
-    assert.strictEqual(st.params.viaDrill, 0.19);
+    assert.strictEqual(st.params.viaDiameter, 0.39);
+    assert.strictEqual(st.params.viaDrill, 0.2, '0.2 不超过 0.29，不该被收敛');
 
     ctx.bgaSetParams({ direction: 'ne' });
     assert.strictEqual(st.params.direction, 'ne');
@@ -2127,30 +2130,32 @@ async function main() {
     assert.strictEqual(st.params.viaDrill, 0.2);
   });
 
+
   await test('狗骨里先改过孔值再切盘中孔，切回恢复改后的值', async function () {
     const { ctx, st } = await loadPlanned();
     ctx.bgaSetParams({ viaDiameter: 0.35, viaDrill: 0.2 });
     ctx.bgaSetParams({ direction: 'center' });
-    assert.strictEqual(st.params.viaDiameter, 0.29);
+    assert.strictEqual(st.params.viaDiameter, 0.35, '0.35 不超过焊盘 0.39，不该被收敛');
     ctx.bgaSetParams({ direction: 'se' });
     assert.strictEqual(st.params.viaDiameter, 0.35);
     assert.strictEqual(st.params.viaDrill, 0.2);
   });
 
-  await test('0.5mm 器件：推荐 0.25 / 0.15 -> 盘中孔收敛 -> 切回恢复推荐值', async function () {
+
+  await test('0.5mm 器件：推荐 0.25 / 0.15 -> 盘中孔不再收敛（孔盘等于焊盘）-> 切回恢复推荐值', async function () {
     const { ctx, fake } = load({ frame: 'show', pins: makeFinePins(14) });
     await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
     const st = fake.eda.__bgaFanout;
     assert.strictEqual(st.params.viaDiameter, 0.25);
     assert.strictEqual(st.params.viaDrill, 0.15);
     ctx.bgaSetParams({ direction: 'center' });
-    assert.strictEqual(st.params.viaDiameter, 0.15, '盘中孔应把盘径收进 0.25 的焊盘');
-    // 孔径上限 = 盘径上限 0.15 − 0.1；bgaFloor2 向下取整，浮点下实际落在 0.04，这里只钉"不超过上限"。
-    assert.ok(st.params.viaDrill > 0 && st.params.viaDrill <= 0.05, '孔径=' + st.params.viaDrill);
+    assert.strictEqual(st.params.viaDiameter, 0.25, '孔盘等于焊盘 0.25，不该被收敛');
+    assert.strictEqual(st.params.viaDrill, 0.15, '孔径 = 0.25 − 2×0.05，不该被收敛');
     ctx.bgaSetParams({ direction: 'ne' });
     assert.strictEqual(st.params.viaDiameter, 0.25);
     assert.strictEqual(st.params.viaDrill, 0.15);
   });
+
 
   await test('采用推荐参数后，切回狗骨不再恢复更早的那一组', async function () {
     // 用 957 球的 0.8mm 器件：loadPlanned 的 3x3 小样本识别不出方阵，没有推荐值。
@@ -2159,7 +2164,7 @@ async function main() {
     const st = fake.eda.__bgaFanout;
     ctx.bgaSetParams({ viaDiameter: 0.3, viaDrill: 0.2 });
     ctx.bgaSetParams({ direction: 'center' });
-    assert.strictEqual(st.params.viaDiameter, 0.29);
+    assert.strictEqual(st.params.viaDiameter, 0.3, '0.3 不超过焊盘 0.39，不该被收敛');
     ctx.bgaRecommendParams();   // 回到狗骨并套推荐值 0.4 / 0.2
     assert.strictEqual(st.params.direction, 'ne');
     assert.strictEqual(st.params.viaDiameter, 0.4);
@@ -2182,6 +2187,90 @@ async function main() {
     st = fake.eda.__bgaFanout;
     assert.strictEqual(st.params.viaDiameter, 0.4, '换器件不得偷偷改参数');
     assert.ok(st.warning.indexOf('过孔盘径大于焊盘直径，盘中孔会溢出焊盘边缘') >= 0, String(st.warning));
+  });
+
+
+  // ============ 0.4 mm 盘中孔（目标极限：焊盘 0.25、孔 0.15 / 盘 0.25）============
+
+  const PITCH04_MIL = 15.748;   // 0.4 mm
+  const PAD025_MIL = 9.8425;    // 0.25 mm
+  async function loadVip04(extra) {
+    const { ctx, fake } = load(Object.assign({
+      frame: 'show', pins: makeFinePins(14, { pitchMil: PITCH04_MIL, padMil: PAD025_MIL })
+    }, extra || {}));
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    return { ctx: ctx, fake: fake, st: fake.eda.__bgaFanout };
+  }
+
+  await test('0.4mm / 0.25 焊盘器件：自动套用目标极限组合（孔 0.15 / 盘 0.25、间距 0.10），计划零冲突，warning 提示沉金与 POFV', async function () {
+    const { st } = await loadVip04();
+    assert.strictEqual(st.params.direction, 'center');
+    assert.strictEqual(st.params.viaDiameter, 0.25);
+    assert.strictEqual(st.params.viaDrill, 0.15);
+    assert.strictEqual(st.params.clearance, 0.10);
+    assert.strictEqual(st.params.trackWidth, 0.15, '盘中孔不画短线，线宽不该被改');
+    assert.strictEqual(st.plan.items.length, 196);
+    assert.ok(st.plan.items.every(function (it) { return it.trace === null; }));
+    assert.strictEqual(st.plan.conflicts.length, 0, JSON.stringify(st.plan.conflicts.slice(0, 3)));
+    assert.ok(st.warning.indexOf('沉金') >= 0, String(st.warning));
+    assert.ok(st.warning.indexOf('POFV') >= 0, String(st.warning));
+    assert.ok(st.warning.indexOf('环宽') >= 0, String(st.warning));
+    assert.ok(st.warning.indexOf('非常规') >= 0, String(st.warning));
+    assert.ok(st.warning.indexOf('收敛') < 0, String(st.warning));
+    assert.ok(st.warning.indexOf('超限') < 0, String(st.warning));
+  });
+
+  await test('0.4mm / 0.25：应用只写过孔（孔径 0.15、盘径 0.25），不写短线', async function () {
+    const { ctx, fake, st } = await loadVip04();
+    await ctx.bgaApply();
+    assert.strictEqual(fake.calls.vias.length, 196);
+    assert.strictEqual(fake.calls.lines.length, 0);
+    const v = fake.calls.vias[0];
+    assert.ok(Math.abs(v.drill - 0.15 / MIL2MM) < 1e-6, 'drill=' + v.drill);
+    assert.ok(Math.abs(v.dia - 0.25 / MIL2MM) < 1e-6, 'dia=' + v.dia);
+    assert.strictEqual(st.lastApply.vias.length, 196);
+  });
+
+  await test('0.4mm / 0.25：手动把孔径改成 0.2 -> 收敛回 0.15（环宽 0.05），warning 说明', async function () {
+    const { ctx, st } = await loadVip04();
+    ctx.bgaSetParams({ viaDrill: 0.2 });
+    assert.strictEqual(st.params.viaDrill, 0.15);
+    assert.ok(st.warning.indexOf('孔径') >= 0 && st.warning.indexOf('收敛') >= 0, String(st.warning));
+    assert.strictEqual(st.plan.conflicts.length, 0);
+  });
+
+  await test('0.4mm / 0.25：把孔径改成 0.1（低于板厂 0.15）-> 只降不升，warning 报超限', async function () {
+    const { ctx, st } = await loadVip04();
+    ctx.bgaSetParams({ viaDrill: 0.1 });
+    assert.strictEqual(st.params.viaDrill, 0.1, '收敛只降不升');
+    assert.ok(st.warning.indexOf('超限') >= 0 && st.warning.indexOf('0.15') >= 0, String(st.warning));
+  });
+
+  await test('0.4mm / 0.25：手动选盘中孔方向（默认 0.4 / 0.2）-> 收敛到 0.15 / 0.25；切回狗骨恢复并提示需要盘中孔', async function () {
+    const { ctx, st } = await loadVip04();
+    ctx.bgaSetParams({ direction: 'ne', viaDiameter: 0.4, viaDrill: 0.2 });
+    ctx.bgaSetParams({ direction: 'center' });
+    assert.strictEqual(st.params.viaDiameter, 0.25);
+    assert.strictEqual(st.params.viaDrill, 0.15);
+    ctx.bgaSetParams({ direction: 'ne' });
+    assert.strictEqual(st.params.viaDiameter, 0.4, '切回狗骨恢复切之前的值');
+    assert.strictEqual(st.params.viaDrill, 0.2);
+    assert.ok(st.warning.indexOf('需要盘中孔') >= 0, String(st.warning));
+  });
+
+  await test('0.4mm：点「采用推荐参数」后再切回狗骨，不恢复更早的过孔值', async function () {
+    const { ctx, st } = await loadVip04();
+    ctx.bgaSetParams({ direction: 'ne', viaDiameter: 0.3, viaDrill: 0.2 });
+    ctx.bgaSetParams({ direction: 'center' });     // 快照 {0.3, 0.2}
+    ctx.bgaSetParams({ direction: 'ne' });          // 恢复 0.3 / 0.2
+    assert.strictEqual(st.params.viaDiameter, 0.3);
+    ctx.bgaRecommendParams();                        // 直接进 center（不经过 bgaSetParams）
+    assert.strictEqual(st.params.direction, 'center');
+    assert.strictEqual(st.params.viaDiameter, 0.25);
+    ctx.bgaSetParams({ direction: 'ne' });
+    // 推荐时清掉了快照：切回狗骨保留推荐值，不会把更早的 0.3 / 0.2 带回来
+    assert.strictEqual(st.params.viaDiameter, 0.25, '不该恢复更早的 0.3');
+    assert.strictEqual(st.params.viaDrill, 0.15, '不该恢复更早的 0.2');
   });
 
   // ============ Task 13（0.3.0）：过孔规则六项全表化 ============
@@ -2567,17 +2656,22 @@ async function main() {
     assert.ok(last.msg.indexOf('请先选择器件') >= 0, last.msg);
   });
 
-  await test('actions.recommend：0.4mm 器件推荐无解 -> 只提示，不改参数', async function () {
+
+  await test('actions.recommend：0.4mm 器件 -> 套用盘中孔推荐（孔 0.15 / 盘 0.25、方向 center）', async function () {
     const { ctx, fake } = load({
-      frame: 'show', pins: makeFinePins(14, { pitchMil: 15.748, padMil: 7.874 })
+      frame: 'show', pins: makeFinePins(14, { pitchMil: 15.748, padMil: 9.8425 })
     });
     await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
     const st = fake.eda.__bgaFanout;
-    assert.strictEqual(st.recommend.ok, false);
-    assert.strictEqual(st.params.viaDiameter, 0.4, '无解时不该套用任何值');
-    const before = JSON.stringify(st.params);
+    assert.strictEqual(st.recommend.ok, true);
+    assert.strictEqual(st.recommend.mode, 'vip');
+    // 用户先手动改乱，再点「采用推荐参数」
+    ctx.bgaSetParams({ viaDiameter: 0.3, viaDrill: 0.2, direction: 'ne' });
     ctx.bgaRecommendParams();
-    assert.strictEqual(JSON.stringify(st.params), before);
+    assert.strictEqual(st.params.direction, 'center');
+    assert.strictEqual(st.params.viaDiameter, 0.25);
+    assert.strictEqual(st.params.viaDrill, 0.15);
+    assert.strictEqual(st.params.clearance, 0.10);
     const last = fake.calls.toasts[fake.calls.toasts.length - 1];
     assert.ok(last.msg.indexOf('盘中孔') >= 0, last.msg);
   });
@@ -2629,15 +2723,22 @@ async function main() {
     assert.ok(st.warning.indexOf('间距 0.09 mm 已是 BGA 处下限') >= 0, String(st.warning));
   });
 
-  await test('0.4mm 器件：提示需要盘中孔；参数不被自动改', async function () {
+
+  await test('0.4mm / 0.20 焊盘器件：自动套用盘中孔 0.15 / 0.25（孔盘大于焊盘，warning 说明），计划零冲突', async function () {
     const { ctx, fake } = load({
       frame: 'show', pins: makeFinePins(14, { pitchMil: 15.748, padMil: 7.874 })
     });
     await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
     const st = fake.eda.__bgaFanout;
-    assert.strictEqual(st.recommend.ok, false);
-    assert.strictEqual(st.params.viaDiameter, 0.4);
-    assert.ok(st.warning.indexOf('这档 pitch 狗骨放不下，需要盘中孔') >= 0, String(st.warning));
+    assert.strictEqual(st.recommend.ok, true);
+    assert.strictEqual(st.recommend.mode, 'vip');
+    assert.strictEqual(st.params.direction, 'center');
+    assert.strictEqual(st.params.viaDiameter, 0.25);
+    assert.strictEqual(st.params.viaDrill, 0.15);
+    assert.strictEqual(st.plan.conflicts.length, 0, JSON.stringify(st.plan.conflicts.slice(0, 3)));
+    assert.ok(st.warning.indexOf('过孔盘径大于焊盘直径') >= 0, String(st.warning));
+    assert.ok(st.warning.indexOf('沉金') >= 0, String(st.warning));
+    assert.ok(st.warning.indexOf('POFV') >= 0, String(st.warning));
   });
 
   await test('计划级冲突：勾选「允许跳过冲突球」也拒绝写入', async function () {

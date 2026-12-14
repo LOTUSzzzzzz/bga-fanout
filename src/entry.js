@@ -44,12 +44,10 @@ var BGA_TOP_LAYER = 1;
 // 客户端。10 条一批是"够快 + 单条失败还能各自记账"的折中。
 var BGA_WRITE_BATCH = 10;
 
-/* 盘中孔（via-in-pad / POFV）的参数收敛（0.2.6）。
- * 孔环必须留在焊盘内部：单边至少要留一圈环宽，否则孔环会从焊盘边缘溢出去，
- * 板厂也没法做树脂塞孔 + 电镀填平。0.05mm 是 0.8mm pitch / 0.39mm 焊盘下的经验下限
- * （0.39 − 2×0.05 = 0.29mm 盘径，孔径再留 0.1mm 余量 -> 0.19mm）。 */
+/* 过孔规则检查用的环宽（0.2.6）：孔径上限 = 盘径几何上限 − 2×环宽。
+ * 盘中孔自己的尺寸规则（环宽、阻焊桥、孔边距、板厂下限）在 geometry.js 的 GEO_VIP_RULES 里，
+ * 由 bgaConvergeVipParams / bgaUpdatePlanWarning 统一调用。 */
 var BGA_VIP_RING = 0.05;
-var BGA_VIP_DRILL_GAP = 0.1;
 
 /* 自建撤销（0.2.3）。平台没有事务/命令组 API，apply 写出去的每个图元都是独立的
  * undo 步骤（实测 380 孔 + 380 线要按 760 次 Ctrl+Z）。因此由扩展记住"最近一次
@@ -858,38 +856,45 @@ function bgaPadDiaMm(st) {
 // 向下取整到 0.01mm：收敛只能往小里取，宁可再紧一点也不能超出焊盘。
 function bgaFloor2(v) { return Math.floor(v * 100) / 100; }
 
-/* center 模式下把过孔参数压进焊盘，返回收敛说明（没收敛就是空数组）。
- *  - 只降不升：狗骨模式一个字都不改；收敛值只属于盘中孔，切回狗骨时由
- *    bgaSetParams 用 st.dogBoneVia 恢复切之前的那一组；
- *  - 没有器件（读不到焊盘）就不收敛 —— 上限算不出来时宁可不动作；
- *  - 退化焊盘（收敛结果 < 0.01mm）同样不动作：把盘径写成 0 比溢出更糟。 */
+/* center 模式下把过孔参数压进板厂规则，返回收敛说明（没收敛就是空数组）。
+ *  0.4mm 起盘中孔的规则（geometry.js 的 geoVipLimits）：
+ *   - 孔盘不超过焊盘（焊盘比板厂最小孔盘还小时取最小孔盘），也不超过 pitch − 阻焊桥；
+ *   - 孔径不超过 pitch − 孔边距，也不超过 孔盘 − 2×最小环宽；
+ *  - 只降不升：收敛值只属于盘中孔，切回狗骨时由 bgaSetParams 用 st.dogBoneVia 恢复；
+ *  - 没有器件 / 识别不出间距（上限算不出来）就不动作；
+ *  - 这档 pitch 连最小的盘中孔也放不下时不动作，由 warning 说明原因。 */
 function bgaConvergeVipParams(st) {
   var notes = [];
   var p = st ? st.params : null;
   if (!p || p.direction !== 'center') { return notes; }
   var padDia = bgaPadDiaMm(st);
-  if (padDia === null) { return notes; }
+  var pitch = (st.array && st.array.ok && typeof st.array.pitch === 'number') ? st.array.pitch : null;
+  if (padDia === null || pitch === null) { return notes; }
+  var lim = geoVipLimits(pitch, padDia);
+  if (!lim.ok) { return notes; }
+  var R = GEO_VIP_RULES;
 
-  var maxVia = padDia - 2 * BGA_VIP_RING;
-  if (maxVia > 0 && p.viaDiameter > maxVia) {
-    var toVia = bgaFloor2(maxVia);
+  if (p.viaDiameter > lim.maxVia + 1e-9) {
+    var toVia = bgaFloor2(lim.maxVia);
     if (toVia >= 0.01) {
       var fromVia = p.viaDiameter;
       p.viaDiameter = toVia;
       notes.push('已把盘径从 ' + bgaMmText(fromVia) + ' 收敛为 ' + bgaMmText(toVia) +
-        ' mm（焊盘 ' + bgaMmText(padDia) + ' − 环宽 ' + (2 * BGA_VIP_RING).toFixed(2) + '）');
+        ' mm（孔盘不超过焊盘 ' + bgaMmText(padDia) + '，也不超过间距 ' + bgaMmText(pitch) +
+        ' − 阻焊桥 ' + bgaMmText(R.bridge) + '）');
     }
   }
 
-  // 孔径上限跟**盘径上限**走（不是跟最终盘径）：0.29 盘径最多配 0.19 孔径。
-  var maxDrill = maxVia - BGA_VIP_DRILL_GAP;
-  if (maxDrill > 0 && p.viaDrill > maxDrill) {
+  // 孔径上限跟**收敛后的盘径**走：0.25 盘径最多配 0.15 孔径（环宽 0.05）。
+  var maxDrill = Math.min(pitch - R.minHoleGap, p.viaDiameter - 2 * R.minRing);
+  if (p.viaDrill > maxDrill + 1e-9) {
     var toDrill = bgaFloor2(maxDrill);
     if (toDrill >= 0.01) {
       var fromDrill = p.viaDrill;
       p.viaDrill = toDrill;
       notes.push('已把孔径从 ' + bgaMmText(fromDrill) + ' 收敛为 ' + bgaMmText(toDrill) +
-        ' mm（上限 = 盘径 ' + bgaMmText(maxVia) + ' − ' + bgaMmText(BGA_VIP_DRILL_GAP) + '）');
+        ' mm（上限 = 盘径 ' + bgaMmText(p.viaDiameter) + ' − 2×环宽 ' + bgaMmText(R.minRing) +
+        '，且孔边到孔边 ≥ ' + bgaMmText(R.minHoleGap) + '）');
     }
   }
   return notes;
@@ -905,16 +910,19 @@ function bgaRecommendParams() {
     return st.params;
   }
   if (!rec.ok) {
-    bgaToast('这档 pitch 狗骨放不下，需要盘中孔（本轮不支持）', 'warn');
+    bgaToast((rec.notes && rec.notes.length) ? rec.notes[0] : '这档 pitch 放不下', 'warn');
     return st.params;
   }
   geoApplyRecommend(st.params, rec);
   st.paramsDirty = false;
   st.vipNotes = [];
+  // 推荐可能直接把方向切进盘中孔（不经过 bgaSetParams）：留着旧快照的话，下次切回狗骨
+  // 会把过期的过孔值带回来。
+  st.dogBoneVia = null;
   bgaUpdatePlanWarning(st);
   bgaComputePlan();
   bgaBump();
-  bgaToast('已采用推荐参数', 'success');
+  bgaToast(rec.mode === 'vip' ? '已采用盘中孔推荐参数' : '已采用推荐参数', 'success');
   return st.params;
 }
 
@@ -930,7 +938,13 @@ function bgaUpdatePlanWarning(st) {
     var vip = s.vipNotes || [];
     for (i = 0; i < vip.length; i++) { notes.push(vip[i]); }
     var padDia = bgaPadDiaMm(s);
-    if (padDia !== null && !geoViaFitsPad(p.viaDiameter, padDia)) {
+    var pitch = (s.array && s.array.ok && typeof s.array.pitch === 'number') ? s.array.pitch : null;
+    if (padDia !== null && pitch !== null) {
+      // 板厂规则：超限（做不了）与提示（能做但不推荐 / 有附加条件）分开报。
+      var chk = geoVipCheck(pitch, padDia, p.viaDrill, p.viaDiameter);
+      for (i = 0; i < chk.errors.length; i++) { notes.push('超限：' + chk.errors[i]); }
+      for (i = 0; i < chk.warnings.length; i++) { notes.push(chk.warnings[i]); }
+    } else if (padDia !== null && !geoViaFitsPad(p.viaDiameter, padDia)) {
       notes.push('过孔盘径大于焊盘直径，盘中孔会溢出焊盘边缘');
     }
     notes.push('盘中孔需要树脂塞孔+电镀填平（POFV）工艺，请确认板厂支持');
