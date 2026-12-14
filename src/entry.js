@@ -51,9 +51,10 @@ var BGA_VIP_RING = 0.05;
 
 /* 自建撤销（0.2.3）。平台没有事务/命令组 API，apply 写出去的每个图元都是独立的
  * undo 步骤（实测 380 孔 + 380 线要按 760 次 Ctrl+Z）。因此由扩展记住"最近一次
- * 扇出创建了哪些图元"，用批量 delete 一次撤掉。
- * 只保留最近一次；上限防止反复 apply 后状态无限增长。 */
+ * 扇出创建了哪些图元"，再批量 delete 撤掉。
+ * 每次 apply 的 id 总数有上限；applyHistory 最多留 5 次更早的应用，连点「撤销」可以一批批往回撤。 */
 var BGA_MAX_UNDO_IDS = 5000;
+var BGA_MAX_UNDO_APPLIES = 5;
 
 function bgaState() {
   if (!eda[BGA.stateKey]) {
@@ -66,6 +67,8 @@ function bgaState() {
       plan: null,
       // 最近一次 apply 写出的图元 id（自建撤销用）。null = 没有可撤销的扇出。
       lastApply: null,
+      // 更早几次 apply 的清单（新的在最后）；lastApply 撤完就露出最后一条。
+      applyHistory: [],
       params: JSON.parse(JSON.stringify(BGA_DEFAULTS)),
       // 网络清单：netClasses 是分类结果（signal|power|ground|none），
       // allowedNets 是弹窗里勾选框的真实来源（net -> boolean）。
@@ -1943,6 +1946,12 @@ function bgaApply() {
     // 一条都没写出去就别覆盖上一次的撤销清单：旧扇出仍然可以撤。
     var kept = acc.viaIds.length + acc.lineIds.length;
     if (kept) {
+      // 上一次的清单挪进历史：连点几次「应用」也能一次撤一批。
+      if (st.lastApply) {
+        if (!st.applyHistory) { st.applyHistory = []; }
+        st.applyHistory.push(st.lastApply);
+        while (st.applyHistory.length > BGA_MAX_UNDO_APPLIES) { st.applyHistory.shift(); }
+      }
       st.lastApply = { vias: acc.viaIds, lines: acc.lineIds, at: bgaNow(), count: kept };
     }
     bgaBump();
@@ -1954,12 +1963,14 @@ function bgaApply() {
   });
 }
 
-/* 撤销本次扇出（0.2.3）：平台没有事务，只能记住 apply 写出的图元 id 再批量删。
+/* 撤销最近一次「应用」（0.2.3）：平台没有事务，只能记住 apply 写出的图元 id 再删掉。
  * 规则：
  *  - 没有 lastApply（或 id 全空）→ 只提示，绝不调 delete；
- *  - 过孔、短线各一次 delete（批量，不逐条）；
- *  - 全部成功 → 清掉 lastApply；部分失败 → 只留失败那一类 id，用户可再点一次；
- *  - 永不抛：同步异常（接口缺失/参数被拒）也要归一化成"失败了 N 个"。 */
+ *  - 删除分四档往下救：整批（10 个一批）→ 单元素数组 → 裸 id → 按对象（get 读回来再删）。
+ *    真机上批量 delete 的失败形态没有验证过（可能 reject、可能 resolve false、可能只认某一种参数形式），
+ *    所以任何一档的 false / reject 都算失败并继续往下试，失败原因拼成一句给用户看；
+ *  - 全部成功 → 露出上一次的清单（applyHistory），可以接着撤；部分失败 → 只留失败的 id，可再点一次；
+ *  - 永不抛：同步异常（接口缺失 / 参数被拒）也要归一化成"失败了 N 个"。 */
 function bgaUndoLastApply() {
   var st;
   try {
@@ -1975,42 +1986,113 @@ function bgaUndoLastApply() {
     return Promise.resolve();
   }
 
-  var res = { viaOk: 0, viaFail: 0, lineOk: 0, lineFail: 0 };
-  var jobs = [];
-  if (vias.length) {
-    jobs.push(bgaAsPromise(function () {
-      return eda.pcb_PrimitiveVia.delete(vias);
-    }).then(function () {
-      res.viaOk = vias.length;
-    }, function () {
-      res.viaFail = vias.length;
-    }));
-  }
-  if (lines.length) {
-    jobs.push(bgaAsPromise(function () {
-      return eda.pcb_PrimitiveLine.delete(lines);
-    }).then(function () {
-      res.lineOk = lines.length;
-    }, function () {
-      res.lineFail = lines.length;
-    }));
+  var res = { viaOk: 0, viaFail: 0, lineOk: 0, lineFail: 0, why: [] };
+  var noteWhy = function (text) {
+    var t = bgaClip(text, 160);   // 平台给的错误可能很长，提示里只留一句能读的
+    if (text && res.why.length < 3 && res.why.indexOf(t) < 0) { res.why.push(t); }
+  };
+
+  // 删一个 id：单元素数组 -> 裸 id -> 读回对象再删。成功返回 null，失败返回原因。
+  function dropOne(api, id) {
+    var why = '';
+    var fail = function (text) {
+      if (!text) { return; }
+      if (!why) { why = text; } else if (why.slice(-text.length) !== text) { why += '；' + text; }
+    };
+    var asObject = function () {
+      if (typeof api.get !== 'function') { return Promise.resolve(why || '删除失败'); }
+      return bgaAsPromise(function () { return api.get(id); }).then(function (obj) {
+        if (!obj) { fail('按 id 读不到该图元'); return why || '删除失败'; }
+        return bgaAsPromise(function () { return api.delete(obj); }).then(function (v) {
+          if (v === false) { fail('按对象删除返回 false'); return why; }
+          return null;
+        }, function (e) {
+          fail('按对象删除失败：' + bgaErrText(e));
+          return why;
+        });
+      }, function (e) {
+        fail('读图元失败：' + bgaErrText(e));
+        return why;
+      });
+    };
+    var asBare = function () {
+      return bgaAsPromise(function () { return api.delete(id); }).then(function (v) {
+        if (v !== false) { return null; }
+        fail('delete 返回 false');
+        return asObject();
+      }, function (e) {
+        fail(bgaErrText(e));
+        return asObject();
+      });
+    };
+    return bgaAsPromise(function () { return api.delete([id]); }).then(function (v) {
+      if (v !== false) { return null; }
+      fail('delete 返回 false');
+      return asBare();
+    }, function (e) {
+      fail(bgaErrText(e));
+      return asBare();
+    });
   }
 
-  return Promise.all(jobs).then(function () {
-    var keepVias = res.viaFail ? vias : [];
-    var keepLines = res.lineFail ? lines : [];
+  // 删一批 id：整批成功就过；整批失败（reject 或 false）就逐个补删。返回没删掉的 id。
+  function dropMany(api, ids, okKey, failKey) {
+    var left = [];
+    var at = 0;
+    var oneByOne = function (list, k) {
+      if (k >= list.length) { return Promise.resolve(); }
+      var id = list[k];
+      return dropOne(api, id).then(function (why) {
+        if (why === null) { res[okKey]++; } else { res[failKey]++; left.push(id); noteWhy(why); }
+        return oneByOne(list, k + 1);
+      });
+    };
+    var runBatch = function () {
+      if (at >= ids.length) { return Promise.resolve(); }
+      var batch = ids.slice(at, at + BGA_WRITE_BATCH);
+      at += BGA_WRITE_BATCH;
+      return bgaAsPromise(function () { return api.delete(batch); }).then(function (v) {
+        if (v !== false) { res[okKey] += batch.length; return runBatch(); }
+        return oneByOne(batch, 0);
+      }, function () {
+        return oneByOne(batch, 0);
+      });
+    };
+    return runBatch().then(function () { return left; });
+  }
+
+  var keepVias = [];
+  var keepLines = [];
+  var chain = Promise.resolve();
+  if (vias.length) {
+    chain = chain.then(function () {
+      return dropMany(eda.pcb_PrimitiveVia, vias, 'viaOk', 'viaFail');
+    }).then(function (left) { keepVias = left; });
+  }
+  if (lines.length) {
+    chain = chain.then(function () {
+      return dropMany(eda.pcb_PrimitiveLine, lines, 'lineOk', 'lineFail');
+    }).then(function (left) { keepLines = left; });
+  }
+
+  return chain.then(function () {
     var failed = res.viaFail + res.lineFail;
     var msg = '已撤销 ' + res.viaOk + ' 个过孔、' + res.lineOk + ' 段短线' +
       (failed ? '，失败 ' + failed + ' 个（可再点一次重试）' : '');
-    // 失败的那一类必须留着：否则"再点一次"就再也删不掉这些图元。
-    st.lastApply = (keepVias.length || keepLines.length)
-      ? { vias: keepVias, lines: keepLines, at: bgaNow(), count: keepVias.length + keepLines.length }
-      : null;
+    if (failed && res.why.length) { msg += '；原因：' + res.why.join('；'); }
+    if (failed) {
+      // 失败的必须留着：否则"再点一次"就再也删不掉这些图元。
+      st.lastApply = { vias: keepVias, lines: keepLines, at: bgaNow(), count: keepVias.length + keepLines.length };
+    } else {
+      // 全部撤掉：露出上一次的清单，可以接着撤。
+      st.lastApply = (st.applyHistory && st.applyHistory.length) ? st.applyHistory.pop() : null;
+    }
     bgaToast(msg, failed ? 'warn' : 'success');
-    bgaLogLine('[bga-fanout] 撤销结果：' + msg);
+    bgaLogLine('[bga-fanout] 撤销结果：' + msg +
+      (failed ? '｜失败过孔 id：' + keepVias.slice(0, 10).join(',') + '｜失败短线 id：' + keepLines.slice(0, 10).join(',') : ''));
     bgaBump();
   }).catch(function (e) {
-    // 两个 delete 各自都有失败分支，理论上到不了这里；兜住它，调用方永远拿不到 rejection。
+    // 每一档 delete 都有失败分支，理论上到不了这里；兜住它，调用方永远拿不到 rejection。
     var text = bgaErrText(e);
     bgaLogLine('[bga-fanout] 撤销异常：' + text);
     bgaToast('撤销失败：' + text, 'error');

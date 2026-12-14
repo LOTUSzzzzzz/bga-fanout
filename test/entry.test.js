@@ -127,7 +127,7 @@ function newEda(cfg) {
     // Task 7 写入图元：每次 create 的参数原样记账，供"写了什么/写了多少"断言。
     vias: [], lines: [],
     // Task 9 自建撤销：delete 收到的 id 数组原样记账（一次调用一条）。
-    viaDeletes: [], lineDeletes: [],
+    viaDeletes: [], lineDeletes: [], viaGets: [],
     // Task 10 设计规则：overwriteCurrentRuleConfiguration 收到的配置对象原样记账。
     ruleWrites: [],
     // Task 11 顶栏折叠：modifyIFrame 收到的 (id, opts) 原样记账；order 记调用先后，
@@ -244,11 +244,35 @@ function newEda(cfg) {
         return { id: 'via' + seq };
       });
     },
-    // Task 9：批量删除。断言"一次调用传整份 id 数组"，cfg.viaDeleteReject 模拟接口失败。
+    // Task 9：删除。calls.viaDeletes 记下每次收到的参数（原样）。
+    //   cfg.viaDeleteReject      每次都 reject
+    //   cfg.viaDeleteFalse       resolve false（平台用返回值表示失败）
+    //   cfg.viaDeleteRejectOver  数组长度 > N 时 reject（模拟批量上限）
+    //   cfg.viaDeleteBareOnly    数组形式一律 reject，裸 id 字符串才成功
+    //   cfg.viaDeleteObjectOnly  数组与裸 id 都 reject，只有对象（get 读回来的）成功
+    //   cfg.viaDeleteRejectIds   这些 id 的任何形式都 reject
     delete: function (ids) {
       calls.viaDeletes.push(ids);
+      const isArr = Array.isArray(ids);
+      const isObj = !isArr && !!ids && typeof ids === 'object';
+      const list = isArr ? ids : [ids];
+      const bad = cfg.viaDeleteRejectIds || [];
+      const hit = list.some(function (id) {
+        return bad.indexOf(id) >= 0 || (!!id && typeof id === 'object' && bad.indexOf(id.id) >= 0);
+      });
       if (cfg.viaDeleteReject) { return Promise.reject(new Error('via delete failed')); }
+      if (hit) { return Promise.reject(new Error('via delete: bad id ' + (isObj ? ids.id : list[0]))); }
+      if (cfg.viaDeleteRejectOver !== undefined && isArr && ids.length > cfg.viaDeleteRejectOver) {
+        return Promise.reject(new Error('via delete: too many ids'));
+      }
+      if (cfg.viaDeleteBareOnly && isArr) { return Promise.reject(new Error('via delete: array not supported')); }
+      if (cfg.viaDeleteObjectOnly && !isObj) { return Promise.reject(new Error('via delete: id not supported')); }
+      if (cfg.viaDeleteFalse) { return Promise.resolve(false); }
       return Promise.resolve(true);
+    },
+    get: function (id) {
+      calls.viaGets.push(id);
+      return Promise.resolve({ id: id, primitiveId: id });
     }
   };
   eda.pcb_PrimitiveLine = {
@@ -262,6 +286,7 @@ function newEda(cfg) {
     delete: function (ids) {
       calls.lineDeletes.push(ids);
       if (cfg.lineDeleteReject) { return Promise.reject(new Error('line delete failed')); }
+      if (cfg.lineDeleteFalse) { return Promise.resolve(false); }
       return Promise.resolve(true);
     }
   };
@@ -1792,13 +1817,111 @@ async function main() {
     await settle();
 
     assert.strictEqual(fake.calls.viaDeletes.length, 1);
-    assert.strictEqual(fake.calls.lineDeletes.length, 1);
+    // 整批失败后逐个补删：每个 id 试"单元素数组"和"裸 id"两次 -> 1 + 9×2
+    assert.strictEqual(fake.calls.lineDeletes.length, 19, '短线 delete 调用次数 ' + fake.calls.lineDeletes.length);
     assert.ok(st.lastApply, '部分失败时 lastApply 被整个清空了（失败的图元再也撤不掉）');
     assert.deepStrictEqual([...st.lastApply.vias], [], '已删掉的过孔 id 还留着，重试会重复删除');
     assert.deepStrictEqual([...st.lastApply.lines], lineIds, '失败的短线 id 没保留');
     const last = fake.calls.toasts[fake.calls.toasts.length - 1];
     assert.ok(last.msg.indexOf('失败 9') >= 0, last.msg);
+    assert.ok(last.msg.indexOf('line delete failed') >= 0, '提示里没有平台给的原因：' + last.msg);
     assert.strictEqual(last.type, 'warn', '部分失败却报了 ' + last.type);
+  });
+
+  await test('bgaUndoLastApply：delete 返回 false 也算失败（不再报成功）', async function () {
+    const { ctx, fake, st } = await loadPlanned({ viaDeleteFalse: true, lineDeleteFalse: true });
+    await ctx.bgaApply();
+    const viaIds = [...st.lastApply.vias];
+    await ctx.bgaUndoLastApply();
+    await settle();
+    assert.ok(st.lastApply, '全部失败时撤销清单被清空了');
+    assert.deepStrictEqual([...st.lastApply.vias], viaIds);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('失败 18') >= 0, last.msg);
+    assert.strictEqual(last.type, 'warn');
+  });
+
+  await test('bgaUndoLastApply：批量被拒 -> 逐个补删（单元素数组 -> 裸 id），全部救回', async function () {
+    const { ctx, fake, st } = await loadPlanned({ viaDeleteBareOnly: true });
+    await ctx.bgaApply();
+    await ctx.bgaUndoLastApply();
+    await settle();
+    assert.strictEqual(st.lastApply, null, '补删全部成功后清单应清空');
+    // 先试一批（9 个）；失败后每个 id 试"单元素数组"和"裸 id"两次 -> 1 + 9×2
+    assert.strictEqual(fake.calls.viaDeletes.length, 19, '过孔 delete 调用次数 ' + fake.calls.viaDeletes.length);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg, '已撤销 9 个过孔、9 段短线', last.msg);
+    assert.strictEqual(last.type, 'success');
+  });
+
+  await test('bgaUndoLastApply：按 id 删不掉但能按对象删（get 读回来）-> 救回', async function () {
+    const { ctx, fake, st } = await loadPlanned({ viaDeleteObjectOnly: true });
+    await ctx.bgaApply();
+    await ctx.bgaUndoLastApply();
+    await settle();
+    assert.strictEqual(st.lastApply, null);
+    assert.deepStrictEqual(fake.calls.viaGets,
+      ['via1', 'via2', 'via3', 'via4', 'via5', 'via6', 'via7', 'via8', 'via9']);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.type, 'success', last.msg);
+  });
+
+  await test('bgaUndoLastApply：个别 id 删不掉 -> 只留那几个，提示带原因', async function () {
+    const { ctx, fake, st } = await loadPlanned({ viaDeleteRejectIds: ['via3'] });
+    await ctx.bgaApply();
+    await ctx.bgaUndoLastApply();
+    await settle();
+    assert.ok(st.lastApply);
+    assert.deepStrictEqual([...st.lastApply.vias], ['via3']);
+    assert.deepStrictEqual([...st.lastApply.lines], []);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('失败 1') >= 0, last.msg);
+    assert.ok(last.msg.indexOf('bad id via3') >= 0, '提示里没有平台给的原因：' + last.msg);
+    assert.strictEqual(last.type, 'warn');
+  });
+
+  await test('bgaUndoLastApply：批量有上限（>10 个被拒）-> 121 个过孔按 10 个一批全删掉', async function () {
+    const { ctx, fake, st } = await loadPlanned({ pins: makeGridPinsRC(11, 11), viaDeleteRejectOver: 10 });
+    assert.strictEqual(st.plan.items.length, 121);
+    await ctx.bgaApply();
+    await ctx.bgaUndoLastApply();
+    await settle();
+    assert.strictEqual(st.lastApply, null);
+    const batches = fake.calls.viaDeletes.filter(function (ids) { return Array.isArray(ids); });
+    assert.strictEqual(batches.length, 13, '121 个应分成 13 批（12×10 + 1），实际 ' + batches.length);
+    assert.ok(batches.every(function (ids) { return ids.length <= 10; }));
+    assert.strictEqual(batches[12].length, 1, '最后一批应只剩 1 个');
+    const total = fake.calls.viaDeletes.reduce(function (n, ids) { return n + (Array.isArray(ids) ? ids.length : 1); }, 0);
+    assert.strictEqual(total, 121, '删的 id 总数 ' + total);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg, '已撤销 121 个过孔、121 段短线', last.msg);
+  });
+
+  await test('连续应用两次 -> 撤销两次各撤一批，第三次提示没有可撤销的扇出', async function () {
+    const { ctx, fake, st } = await loadPlanned();
+    await ctx.bgaApply();
+    const firstVias = [...st.lastApply.vias];
+    await ctx.bgaApply();
+    const secondVias = [...st.lastApply.vias];
+    assert.notDeepStrictEqual(firstVias, secondVias);
+    await ctx.bgaUndoLastApply();
+    await settle();
+    assert.deepStrictEqual([...st.lastApply.vias], firstVias, '撤掉第二批后应露出第一批');
+    await ctx.bgaUndoLastApply();
+    await settle();
+    assert.strictEqual(st.lastApply, null);
+    await ctx.bgaUndoLastApply();   // 第三次：没有可撤的了
+    await settle();
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg, '没有可撤销的扇出');
+  });
+
+  await test('撤销历史最多保留 5 次：应用 7 次后一共能撤 6 次', async function () {
+    const { ctx, st } = await loadPlanned();
+    for (let i = 0; i < 7; i++) { await ctx.bgaApply(); }
+    let n = 0;
+    while (st.lastApply && n < 12) { await ctx.bgaUndoLastApply(); await settle(); n++; }
+    assert.strictEqual(n, 6, '能撤的次数 ' + n);
   });
 
   await test('bgaInstallActions：安装 actions.undoLast 并指向 bgaUndoLastApply', async function () {
