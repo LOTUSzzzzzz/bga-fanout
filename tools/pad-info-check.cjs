@@ -118,8 +118,13 @@ function check(label, ok, detail) {
           return Promise.resolve({ ok: false, reason: 'layers', items: [] });
         }
         var names = [];
-        var step = mode === 'pairs' ? 2 : 1;
-        for (var a = 0; a + 1 < n; a += step) { names.push((a + 1) + '-' + (a + 2)); }
+        for (var a = 0; a + 1 < n; a++) {
+          for (var b = a + 1; b < n; b++) {
+            if (mode === 'adjacent' && b > a + 1) { break; }
+            if (a === 0 && b === n - 1) { continue; }
+            names.push((a + 1) + '-' + (b + 1));
+          }
+        }
         var items = names.map(function (nm) {
           var q = nm.split('-');
           return {
@@ -359,10 +364,13 @@ function check(label, ok, detail) {
     });
   }
   var dlg = await dlgState();
-  allOk = check('10 层板点生成：弹出对话框，列出 9 条相邻层规则',
-    dlg.display === 'flex' && dlg.rows.length === 9 && dlg.rows[0].indexOf('1-2') >= 0 &&
+  var has19 = dlg.rows.some(function (r) { return r.indexOf('1-9') === 0; });
+  var has110 = dlg.rows.some(function (r) { return r.indexOf('1-10') === 0; });
+  allOk = check('10 层板点生成：弹出对话框，列出全部 44 对（1-2、1-3、…、9-10，不含 1-10）',
+    dlg.display === 'flex' && dlg.rows.length === 44 && dlg.rows[0].indexOf('1-2') >= 0 &&
+    dlg.rows[1].indexOf('1-3') >= 0 && has19 && !has110 &&
     dlg.rows[0].indexOf('顶层') >= 0 && dlg.rows[0].indexOf('内层1') >= 0 && dlg.rows[0].indexOf('盲孔') >= 0 &&
-    dlg.rows[8].indexOf('9-10') >= 0 && dlg.rows[8].indexOf('底层') >= 0, JSON.stringify(dlg.rows)) && allOk;
+    dlg.rows[43].indexOf('9-10') >= 0 && dlg.rows[43].indexOf('底层') >= 0, 'rows=' + dlg.rows.length + ' 1-9=' + has19 + ' 1-10=' + has110) && allOk;
   allOk = check('规则列表可以滚动（内容比可视区高）', dlg.scrollHeight > dlg.clientHeight + 1,
     'scrollHeight=' + dlg.scrollHeight + ' clientHeight=' + dlg.clientHeight) && allOk;
   if (process.env.PADINFO_SHOT === '1') {
@@ -370,11 +378,11 @@ function check(label, ok, detail) {
     await page.screenshot({ path: shotDlg });
     console.log('  screenshot: ' + shotDlg);
   }
-  await page.check('#blindModePairs');
+  await page.check('#blindModeAdjacent');
   await page.waitForTimeout(600);
   var pairs = await dlgState();
-  allOk = check('切到「每两层一组」：5 条（1-2、3-4、5-6、7-8、9-10）',
-    pairs.display === 'flex' && pairs.rows.length === 5 && pairs.rows[1].indexOf('3-4') >= 0, JSON.stringify(pairs.rows)) && allOk;
+  allOk = check('切到「只要相邻两层」：9 条（1-2、2-3、…、9-10）',
+    pairs.display === 'flex' && pairs.rows.length === 9 && pairs.rows[1].indexOf('2-3') >= 0, JSON.stringify(pairs.rows)) && allOk;
   await page.click('#blindDlgWrite');
   await page.waitForTimeout(600);
   var afterWrite = await page.evaluate(function () {
@@ -386,7 +394,7 @@ function check(label, ok, detail) {
   calls = await callsNoRefresh();
   allOk = check('写入设计规则：对话框关闭，规则下拉出现新规则',
     calls[calls.length - 1] === 'writeBlindRules' && afterWrite.display === 'none' &&
-    afterWrite.options.join(',') === '1-2,3-4,5-6,7-8,9-10', JSON.stringify(afterWrite) + ' calls=' + calls.slice(-1).join('|')) && allOk;
+    afterWrite.options.join(',') === '1-2,2-3,3-4,4-5,5-6,6-7,7-8,8-9,9-10', JSON.stringify(afterWrite) + ' calls=' + calls.slice(-1).join('|')) && allOk;
   await page.click('#blindGenBtn');
   await page.waitForTimeout(600);
   await page.click('#blindDlgCancel');

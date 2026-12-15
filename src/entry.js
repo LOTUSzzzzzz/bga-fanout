@@ -1216,8 +1216,9 @@ function bgaBlindLayerLabel(pos, n) {
 }
 
 /* 一键生成盲埋孔规则（只出方案，不写板子）：
- *   'adjacent' 相邻两层：1-2、2-3、3-4…
- *   'pairs'    每两层一组：1-2、3-4、5-6…
+ *   'all'      全部层对：1-2、1-3、…、9-10（默认）。任何两层的孔都可能是盲埋孔，
+ *              不只是相邻两层；顶层直连底层是通孔，不生成。
+ *   'adjacent' 只要相邻两层：1-2、2-3、3-4…
  * 返回 { ok, reason, layerCount, items: [{ name, startLayer, endLayer, startLabel, endLabel, kind, exists }] }。 */
 function bgaGenerateBlindRules(mode) {
   var st = bgaState();
@@ -1235,20 +1236,25 @@ function bgaGenerateBlindRules(mode) {
     var rules = st.blindRules || [];
     for (var i = 0; i < rules.length; i++) { existing[rules[i].name] = true; }
     var items = [];
-    var step = (mode === 'pairs') ? 2 : 1;
-    for (var a = 0; a + 1 < n; a += step) {
-      var name = (a + 1) + '-' + (a + 2);
-      items.push({
-        name: name,
-        startLayer: ids[a],
-        endLayer: ids[a + 1],
-        startLabel: bgaBlindLayerLabel(a + 1, n),
-        endLabel: bgaBlindLayerLabel(a + 2, n),
-        kind: (a === 0 || a + 2 === n) ? '盲孔' : '埋孔',
-        exists: !!existing[name]
-      });
+    var adjacentOnly = (mode === 'adjacent');
+    for (var a = 0; a + 1 < n; a++) {
+      for (var b = a + 1; b < n; b++) {
+        if (adjacentOnly && b > a + 1) { break; }
+        // 顶层直连底层是通孔，不算盲埋孔（平台也不接受这样的规则）。
+        if (a === 0 && b === n - 1) { continue; }
+        var name = (a + 1) + '-' + (b + 1);
+        items.push({
+          name: name,
+          startLayer: ids[a],
+          endLayer: ids[b],
+          startLabel: bgaBlindLayerLabel(a + 1, n),
+          endLabel: bgaBlindLayerLabel(b + 1, n),
+          kind: (a === 0 || b === n - 1) ? '盲孔' : '埋孔',
+          exists: !!existing[name]
+        });
+      }
     }
-    st.blindProposal = { mode: mode === 'pairs' ? 'pairs' : 'adjacent', layerCount: n, items: items };
+    st.blindProposal = { mode: adjacentOnly ? 'adjacent' : 'all', layerCount: n, items: items };
     bgaBump();
     return { ok: true, reason: '', layerCount: n, items: items };
   });

@@ -2414,64 +2414,70 @@ async function main() {
     assert.strictEqual(st.netViaType.SIG_0_0, 'blind');
   });
 
-  await test('bgaGenerateBlindRules：2 层板拒绝；10 层板按相邻两层生成 9 条（1-2 … 9-10）', async function () {
+  await test('bgaGenerateBlindRules：2 层板拒绝；10 层板默认生成全部层对 44 条（1-2、1-3、…、9-10，不含 1-10）', async function () {
     const two = await loadPlanned({ ruleConfig: makeRealRuleConfig([]), layerCount: 2 });
-    const r2 = await two.ctx.bgaGenerateBlindRules('adjacent');
+    const r2 = await two.ctx.bgaGenerateBlindRules();
     assert.strictEqual(r2.ok, false);
     assert.strictEqual(two.fake.calls.toasts[two.fake.calls.toasts.length - 1].msg, '2 层板层数太低，请把板子层数改为至少 4 层');
 
     const ten = await loadPlanned({ ruleConfig: makeRealRuleConfig([realRule('2-3', 15, 16, 'blind0')]), layerCount: 10 });
-    const r = await ten.ctx.bgaGenerateBlindRules('adjacent');
+    const r = await ten.ctx.bgaGenerateBlindRules();   // 不传 mode：全部层对
     assert.strictEqual(r.ok, true);
     assert.strictEqual(r.layerCount, 10);
     const items = Array.from(r.items, function (it) {
       return { name: it.name, s: it.startLayer, e: it.endLayer, kind: it.kind, exists: it.exists };
     });
-    assert.deepStrictEqual(items.map(function (i) { return i.name; }),
-      ['1-2', '2-3', '3-4', '4-5', '5-6', '6-7', '7-8', '8-9', '9-10']);
-    assert.deepStrictEqual(items[0], { name: '1-2', s: 1, e: 15, kind: '盲孔', exists: false });
-    assert.deepStrictEqual(items[1], { name: '2-3', s: 15, e: 16, kind: '埋孔', exists: true });
-    assert.deepStrictEqual(items[8], { name: '9-10', s: 22, e: 2, kind: '盲孔', exists: false });
+    const names = items.map(function (i) { return i.name; });
+    assert.strictEqual(names.length, 44, '10 层板去掉顶层直连底层是 44 对：' + names.length);
+    assert.deepStrictEqual(names.slice(0, 9), ['1-2', '1-3', '1-4', '1-5', '1-6', '1-7', '1-8', '1-9', '2-3']);
+    assert.strictEqual(names[names.length - 1], '9-10');
+    assert.ok(names.indexOf('1-10') < 0, '顶层直连底层是通孔，不算盲埋孔');
+    const byName = {};
+    items.forEach(function (i) { byName[i.name] = i; });
+    assert.deepStrictEqual(byName['1-9'], { name: '1-9', s: 1, e: 22, kind: '盲孔', exists: false });
+    assert.deepStrictEqual(byName['2-3'], { name: '2-3', s: 15, e: 16, kind: '埋孔', exists: true });
+    assert.deepStrictEqual(byName['9-10'], { name: '9-10', s: 22, e: 2, kind: '盲孔', exists: false });
 
     const four = await loadPlanned({ ruleConfig: makeRealRuleConfig([]), layerCount: 4 });
-    const r4 = await four.ctx.bgaGenerateBlindRules('adjacent');
-    assert.deepStrictEqual(Array.from(r4.items, function (it) { return it.name; }), ['1-2', '2-3', '3-4']);
-    assert.deepStrictEqual(Array.from(r4.items, function (it) { return it.endLayer; }), [15, 16, 2]);
+    const r4 = await four.ctx.bgaGenerateBlindRules();
+    assert.deepStrictEqual(Array.from(r4.items, function (it) { return it.name; }), ['1-2', '1-3', '2-3', '2-4', '3-4']);
 
     const unknown = await loadPlanned({ ruleConfig: makeRealRuleConfig([]), noLayerApi: true });
-    const ru = await unknown.ctx.bgaGenerateBlindRules('adjacent');
+    const ru = await unknown.ctx.bgaGenerateBlindRules();
     assert.strictEqual(ru.ok, false);
     assert.ok(unknown.fake.calls.toasts[unknown.fake.calls.toasts.length - 1].msg.indexOf('层数') >= 0);
   });
 
-  await test('bgaGenerateBlindRules：每两层一组（1-2、3-4、5-6…）', async function () {
+  await test('bgaGenerateBlindRules：只要相邻两层（1-2、2-3、3-4…）', async function () {
     const ten = await loadPlanned({ ruleConfig: makeRealRuleConfig([]), layerCount: 10 });
-    const r = await ten.ctx.bgaGenerateBlindRules('pairs');
-    assert.deepStrictEqual(Array.from(r.items, function (it) { return it.name; }), ['1-2', '3-4', '5-6', '7-8', '9-10']);
-    assert.deepStrictEqual(Array.from(r.items, function (it) { return it.endLayer; }), [15, 17, 19, 21, 2]);
+    const r = await ten.ctx.bgaGenerateBlindRules('adjacent');
+    assert.deepStrictEqual(Array.from(r.items, function (it) { return it.name; }),
+      ['1-2', '2-3', '3-4', '4-5', '5-6', '6-7', '7-8', '8-9', '9-10']);
+    assert.deepStrictEqual(Array.from(r.items, function (it) { return it.endLayer; }), [15, 16, 17, 18, 19, 20, 21, 22, 2]);
   });
 
   await test('bgaWriteBlindRules：把生成的规则写进设计规则（只写 config 字段），写完重读', async function () {
     const board = makeRealRuleConfig([realRule('2-3', 15, 16, 'blind0')]);
     const { ctx, fake, st } = await loadPlanned({ boardRef: { value: board }, layerCount: 10, ruleAsync: true });
-    await ctx.bgaGenerateBlindRules('adjacent');
+    await ctx.bgaGenerateBlindRules();   // 全部层对
     const res = await ctx.bgaWriteBlindRules();
     assert.strictEqual(res.ok, true);
-    assert.strictEqual(res.count, 8, '9 条里 2-3 已存在');
+    assert.strictEqual(res.count, 43, '44 条里 2-3 已存在');
     assert.strictEqual(fake.calls.ruleWrites.length, 1);
     const written = fake.calls.ruleWrites[0];
     const table = written.Physics['Blind/Buried Via'].blindVia.table;
-    assert.strictEqual(table.length, 9);
+    assert.strictEqual(table.length, 44);
     assert.deepStrictEqual(JSON.parse(JSON.stringify(table[1])),
       { name: '1-2', startLayer: 1, endLayer: 15, used: false, key: 'blind1', viaSizeRule: '' });
     assert.strictEqual(table[0].name, '2-3', '已存在的规则排在最前、原样保留');
     assert.strictEqual(table[0].key, 'blind0', '已存在的规则 key 不变');
     // 板子里的原对象没有被就地改动
     assert.strictEqual(board.config.Physics['Blind/Buried Via'].blindVia.table.length, 1);
-    assert.deepStrictEqual(Array.from(st.blindRules, function (r) { return r.name; }).sort(),
-      ['1-2', '2-3', '3-4', '4-5', '5-6', '6-7', '7-8', '8-9', '9-10'].sort());
+    const names = Array.from(st.blindRules, function (r) { return r.name; });
+    assert.strictEqual(names.length, 44);
+    assert.ok(names.indexOf('1-3') >= 0 && names.indexOf('1-9') >= 0 && names.indexOf('1-10') < 0, names.join(','));
     const last = fake.calls.toasts[fake.calls.toasts.length - 1];
-    assert.ok(last.msg.indexOf('8') >= 0 && last.msg.indexOf('盲埋孔规则') >= 0, last.msg);
+    assert.ok(last.msg.indexOf('43') >= 0 && last.msg.indexOf('盲埋孔规则') >= 0, last.msg);
     assert.strictEqual(last.type, 'success');
   });
 

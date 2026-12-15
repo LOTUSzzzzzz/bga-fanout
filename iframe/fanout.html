@@ -295,8 +295,8 @@
       <div class="dlg-title">生成盲埋孔规则</div>
       <div class="dlg-sub" id="blindDlgSub"></div>
       <div class="dlg-modes">
-        <label><input type="radio" name="blindMode" id="blindModeAdjacent" value="adjacent" checked> 相邻两层（1-2、2-3、3-4…）</label>
-        <label><input type="radio" name="blindMode" id="blindModePairs" value="pairs"> 每两层一组（1-2、3-4、5-6…）</label>
+        <label><input type="radio" name="blindMode" id="blindModeAll" value="all" checked> 全部层对（1-2、1-3、…、9-10）</label>
+        <label><input type="radio" name="blindMode" id="blindModeAdjacent" value="adjacent"> 只要相邻两层（1-2、2-3、3-4…）</label>
       </div>
       <div class="dlg-list" id="blindDlgList"></div>
       <div class="dlg-btns">
@@ -373,7 +373,7 @@
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone',
    'padInfo', 'viaRuleBox', 'blindRule', 'blindHint', 'viaTypeBtns', 'viaAllThrough', 'viaAllBlind',
    'blindGenBtn', 'blindDlg', 'blindDlgSub', 'blindDlgList', 'blindDlgCancel', 'blindDlgWrite',
-   'blindModeAdjacent', 'blindModePairs'
+   'blindModeAll', 'blindModeAdjacent'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
   /* ---------------- 收起 / 展开（0.3.7） ----------------
@@ -658,7 +658,7 @@
    * 点按钮 -> 沙箱按当前层数出方案（不写板子）-> 弹出对话框，规则列表可滚动。
    * 「写入设计规则」才真的改板子的设计规则；「取消」什么都不改。 */
   function blindMode() {
-    return (el.blindModePairs && el.blindModePairs.checked) ? 'pairs' : 'adjacent';
+    return (el.blindModeAdjacent && el.blindModeAdjacent.checked) ? 'adjacent' : 'all';
   }
 
   function blindDlgOpen() {
@@ -720,8 +720,8 @@
     if (!blindDlgOpen()) { return; }
     callAsync('generateBlindRules', blindMode(), function () { renderBlindDlg(state()); });
   }
+  el.blindModeAll.addEventListener('change', onBlindModeChange);
   el.blindModeAdjacent.addEventListener('change', onBlindModeChange);
-  el.blindModePairs.addEventListener('change', onBlindModeChange);
 
   el.blindDlgCancel.addEventListener('click', closeBlindDlg);
   el.blindDlgWrite.addEventListener('click', function () {
