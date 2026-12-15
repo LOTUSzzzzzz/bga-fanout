@@ -1733,10 +1733,16 @@
     plan.conflicts.slice(0, 40).forEach(function (c) {
       // 计划级冲突没有球号：'*' 显示成"全部"，类型列显示"计划级"。
       var who = c.number === '*' ? '全部' : ('球 ' + c.number);
-      var kind = c.kind === 'plan-gap' ? '计划级' : c.kind;
-      var row = line(who + ' · ' + kind + ' · 实测 ' + unitFormatGap(c.gap, unit) +
-           ' / 要求 ' + unitFormat(c.required, unit) +
-           (c.detail ? ' · ' + c.detail : ''));
+      var row;
+      if (c.kind === 'no-spot') {
+        // 逐球避让里放不下的球：没有"实测间隙"这回事（gap 为空），直接说原因。
+        row = line(who + ' · ' + (c.detail || '找不到不冲突的位置'));
+      } else {
+        var kind = c.kind === 'plan-gap' ? '计划级' : c.kind;
+        row = line(who + ' · ' + kind + ' · 实测 ' + unitFormatGap(c.gap, unit) +
+             ' / 要求 ' + unitFormat(c.required, unit) +
+             (c.detail ? ' · ' + c.detail : ''));
+      }
       if (c.number !== '*') {
         row.className = 'rowItem';
         row.title = '点击在画布上定位并选中该焊盘';
@@ -1836,10 +1842,14 @@
     }));
     var blockedByConflict = hasPlanGap ||
       !!(plan && plan.conflicts && plan.conflicts.length && !params.allowSkipConflict);
+    var hasNoSpot = !!(plan && plan.conflicts && plan.conflicts.some(function (c) {
+      return c.kind === 'no-spot';
+    }));
     el.applyBtn.disabled = !plan || !plan.items.length || blockedByConflict || !hasApply(st);
     el.applyBtn.title = !hasApply(st) ? '应用（写入图元）将在确认步骤中接入'
       : (hasPlanGap ? '存在计划级冲突（按整片阵列的间隙计算），无法逐球跳过，无法写入'
-        : (blockedByConflict ? '存在间距冲突，需先勾选"允许跳过冲突球"' : '把预览的孔与线写入 PCB'));
+        : (blockedByConflict ? (hasNoSpot ? '有球找不到不冲突的位置，需先勾选"允许跳过冲突球"'
+            : '存在间距冲突，需先勾选"允许跳过冲突球"') : '把预览的孔与线写入 PCB'));
     el.undoBtn.disabled = !canUndo(st);
     /* 0.3.6：按钮文案缩成「撤销」，完整含义保留在 title 里（前面这段是完整按钮名）。 */
     el.undoBtn.title = '撤销本次扇出：' + (canUndo(st) ? '批量删除最近一次「应用」写出的过孔与短线'

@@ -973,4 +973,156 @@ test('中心模式：相邻孔盘按较小的间距查（0.65 − 盘径）', ()
   assert.ok(bad.conflicts.some((c) => c.kind === 'plan-gap' && c.detail === '相邻孔盘'), JSON.stringify(bad.conflicts.slice(0, 3)));
 });
 
+console.log('\ngeoPlanLoose（逐球避让：不要求阵列）');
+
+// 仿 CPU1：一部分焊盘在主网格上，另一部分（下面三成的行）整体平移一点，各占一片区域；
+// 每颗球最近的邻居仍在 0.8mm 外，但两片区域的列 / 行对不齐，识别不出统一网格。
+function makeShiftedLattice(rows, cols, pitch, shiftX, shiftY) {
+  const shiftedFrom = Math.floor(rows * 0.7);
+  const pads = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const s = r >= shiftedFrom ? 1 : 0;
+      pads.push({
+        x: c * pitch + s * shiftX, y: r * pitch + s * shiftY,
+        net: 'S' + r + '_' + c, number: 'A' + r + c, r: 0.2032
+      });
+    }
+  }
+  return pads;
+}
+
+// 独立复核（不调用被测代码里的距离函数）：计划里的每个图元与所有焊盘、其它图元逐一比间距。
+function distPointSeg(px, py, t) {
+  const dx = t.x2 - t.x1, dy = t.y2 - t.y1;
+  const len2 = dx * dx + dy * dy;
+  let u = len2 ? ((px - t.x1) * dx + (py - t.y1) * dy) / len2 : 0;
+  u = Math.max(0, Math.min(1, u));
+  return Math.hypot(px - (t.x1 + u * dx), py - (t.y1 + u * dy));
+}
+function orient(ax, ay, bx, by, cx, cy) { return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax); }
+function segsCross(a, b) {
+  const d1 = orient(b.x1, b.y1, b.x2, b.y2, a.x1, a.y1);
+  const d2 = orient(b.x1, b.y1, b.x2, b.y2, a.x2, a.y2);
+  const d3 = orient(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1);
+  const d4 = orient(a.x1, a.y1, a.x2, a.y2, b.x2, b.y2);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+function distSegSeg(a, b) {
+  if (segsCross(a, b)) { return 0; }
+  return Math.min(distPointSeg(a.x1, a.y1, b), distPointSeg(a.x2, a.y2, b),
+    distPointSeg(b.x1, b.y1, a), distPointSeg(b.x2, b.y2, a));
+}
+function auditLoose(pads, plan, trackW, clearance) {
+  const E = 1e-9;
+  const problems = [];
+  plan.items.forEach((it, idx) => {
+    pads.forEach((op) => {
+      if (op.number === it.number || (op.net && op.net === it.net)) { return; }
+      const g1 = Math.hypot(it.via.x - op.x, it.via.y - op.y) - it.via.r - op.r;
+      if (g1 < clearance - E) { problems.push(['via-pad', it.number, op.number, g1]); }
+      if (it.trace) {
+        const g2 = distPointSeg(op.x, op.y, it.trace) - op.r - trackW / 2;
+        if (g2 < clearance - E) { problems.push(['trace-pad', it.number, op.number, g2]); }
+      }
+    });
+    plan.items.forEach((jt, jdx) => {
+      if (jdx === idx || (jt.net && jt.net === it.net)) { return; }
+      const g3 = Math.hypot(it.via.x - jt.via.x, it.via.y - jt.via.y) - it.via.r - jt.via.r;
+      if (g3 < clearance - E) { problems.push(['via-via', it.number, jt.number, g3]); }
+      if (it.trace && jt.trace) {
+        const g4 = distSegSeg(it.trace, jt.trace) - trackW;
+        if (g4 < clearance - E) { problems.push(['track-track', it.number, jt.number, g4]); }
+        const g5 = distPointSeg(jt.via.x, jt.via.y, it.trace) - jt.via.r - trackW / 2;
+        if (g5 < clearance - E) { problems.push(['track-via', it.number, jt.number, g5]); }
+      }
+    });
+  });
+  return problems;
+}
+
+test('geoLooseStep：两套错开 0.8mm 网格的参考半间距是 0.4', () => {
+  const pads = makeShiftedLattice(10, 10, 0.8, 0.106, 0.025);
+  assert.ok(Math.abs(g.geoLooseStep(pads) - 0.4) < 1e-9, 'step=' + g.geoLooseStep(pads));
+  assert.strictEqual(g.geoLooseStep([{ x: 0, y: 0 }]), null);
+});
+
+test('geoPlanLoose：放进去的图元逐对复核零冲突；放不下的记 no-spot', () => {
+  const pads = makeShiftedLattice(10, 10, 0.8, 0.106, 0.025);
+  const plan = g.geoPlanLoose(pads, {
+    step: g.geoLooseStep(pads), direction: 'ne', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10
+  });
+  const noSpot = plan.conflicts.filter((c) => c.kind === 'no-spot');
+  assert.strictEqual(plan.items.length + noSpot.length, 100, '每颗球要么放进去，要么记 no-spot');
+  assert.strictEqual(plan.conflicts.length, noSpot.length, '除了 no-spot 不该有别的冲突');
+  assert.ok(noSpot.every((c) => c.gap === null && c.number !== '*' && !!c.detail), JSON.stringify(noSpot.slice(0, 2)));
+  assert.ok(plan.items.length >= 50, '至少一半的球找到了位置：' + plan.items.length);
+  const problems = auditLoose(pads, plan, 0.15, 0.10);
+  assert.deepStrictEqual(problems, [], JSON.stringify(problems.slice(0, 5)));
+});
+
+test('geoPlanLoose：孔都在对角线候选位置上（距离是参考半间距的某一档），短线从焊盘连到孔', () => {
+  const pads = makeShiftedLattice(10, 10, 0.8, 0.106, 0.025);
+  const step = g.geoLooseStep(pads);
+  const plan = g.geoPlanLoose(pads, {
+    step: step, direction: 'ne', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10
+  });
+  const mags = [1, 1.15, 0.85, 1.3, 0.7, 1.5, 1.8];
+  plan.items.forEach((it) => {
+    const dx = it.via.x - it.pad.x;
+    const dy = it.via.y - it.pad.y;
+    assert.ok(Math.abs(Math.abs(dx) - Math.abs(dy)) < 1e-9, '孔应在对角线上：' + JSON.stringify(it.via));
+    assert.ok(mags.some((m) => Math.abs(Math.abs(dx) - step * m) < 1e-9), '距离不在候选档里：' + Math.abs(dx));
+    assert.strictEqual(it.trace.x1, it.pad.x);
+    assert.strictEqual(it.trace.x2, it.via.x);
+  });
+  // 同样的输入再算一次，结果必须完全一样
+  const again = g.geoPlanLoose(pads, {
+    step: step, direction: 'ne', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10
+  });
+  assert.strictEqual(JSON.stringify(again), JSON.stringify(plan));
+});
+
+test('geoPlanLoose：太挤时绝大多数球找不到位置 -> 记 no-spot；放进去的（朝阵列外）仍然零冲突', () => {
+  // 0.5mm 间距、0.41mm 焊盘、0.3mm 孔：阵列内部任何对角位置都会压到相邻焊盘，
+  // 只有四角的球能朝阵列外面放。
+  const pads = makeShiftedLattice(10, 10, 0.5, 0, 0);
+  const plan = g.geoPlanLoose(pads, {
+    step: g.geoLooseStep(pads), direction: 'ne', viaDiameter: 0.3, trackWidth: 0.15, clearance: 0.15
+  });
+  assert.strictEqual(plan.items.length + plan.conflicts.length, 100);
+  assert.ok(plan.items.length <= 8, '只有阵列边缘的少数球放得下：' + plan.items.length);
+  assert.ok(plan.conflicts.length >= 92 && plan.conflicts.every((c) => c.kind === 'no-spot' && c.gap === null),
+    '其余全部记 no-spot：' + plan.conflicts.length);
+  assert.deepStrictEqual(auditLoose(pads, plan, 0.15, 0.15), []);
+});
+
+test('geoPlanLoose：中心模式每颗球一个盘中孔，全部放得下', () => {
+  const pads = makeShiftedLattice(10, 10, 0.8, 0.106, 0.025);
+  const plan = g.geoPlanLoose(pads, {
+    step: 0.4, direction: 'center', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10
+  });
+  assert.strictEqual(plan.items.length, 100);
+  assert.strictEqual(plan.conflicts.length, 0);
+  assert.ok(plan.items.every((it) => it.trace === null && it.via.x === it.pad.x && it.via.y === it.pad.y));
+});
+
+test('geoPlanLoose：跳过电源/地、无网络球；allowedNets 以清单为准', () => {
+  const pads = makeShiftedLattice(8, 8, 0.8, 0.106, 0.025).map((p, i) => {
+    const row = Math.floor(i / 8);
+    return Object.assign({}, p, { net: row === 0 ? 'GND' : (row === 1 ? 'VCC_3V3' : (row === 2 ? '' : p.net)) });
+  });
+  const a = g.geoPlanLoose(pads, {
+    step: 0.4, direction: 'ne', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10
+  });
+  assert.strictEqual(a.skipped.power, 16);
+  assert.strictEqual(a.skipped.none, 8);
+  assert.strictEqual(a.items.length + a.conflicts.length, 40);
+  const b = g.geoPlanLoose(pads, {
+    step: 0.4, direction: 'ne', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10, allowedNets: { S3_0: true }
+  });
+  assert.strictEqual(b.items.length + b.conflicts.length, 1);
+  assert.strictEqual(b.skipped.deselected, 63);
+});
+
 console.log('\n' + passed + ' passed');

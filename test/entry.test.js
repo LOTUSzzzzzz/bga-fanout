@@ -2653,25 +2653,72 @@ async function main() {
     assert.strictEqual(st.plan.conflicts.length, 0, JSON.stringify(st.plan.conflicts.slice(0, 3)));
   });
 
-  await test('两套网格错开的封装（仿 CPU1）必须拒绝：ragged-grid，没有计划', async function () {
+  // 两套网格错开的封装（仿 CPU1）：上半 0.8mm、下半 0.5mm 且整体平移一点。
+  function makeRaggedPins() {
     const pins = [];
     for (let r = 0; r < 10; r++) {
       for (let c = 0; c < 10; c++) {
-        const shift = ((r + c) % 2 === 0) ? 0 : 1;
+        const low = r >= 7;
         pins.push({
           padNumber: 'P' + (r * 10 + c),
-          x: 1000 + c * PITCH_MIL + shift * 4.173,   // 0.106 mm
-          y: 2000 + r * PITCH_MIL + shift * 0.984,   // 0.025 mm
+          x: 1000 + c * (low ? 0.5 / MIL2MM : PITCH_MIL) + (low ? 4.173 : 0),
+          y: 2000 + (low ? 6 * PITCH_MIL + (r - 6) * 0.5 / MIL2MM + 0.984 : r * PITCH_MIL),
           diameter: PAD_MIL,
           net: 'SIG_' + r + '_' + c
         });
       }
     }
-    const { ctx, fake } = load({ frame: 'show', pins: pins });
+    return pins;
+  }
+
+  await test('不规则排布（仿 CPU1）：不走阵列，改逐球避让；放不下的球记 no-spot，提示说明', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeRaggedPins() });
     await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
     const st = fake.eda.__bgaFanout;
     assert.strictEqual(st.array.ok, false);
-    assert.strictEqual(st.error, 'ragged-grid');
+    assert.strictEqual(st.array.reason, 'ragged-grid');
+    assert.strictEqual(st.planMode, 'loose');
+    assert.strictEqual(st.error, null);
+    assert.ok(st.plan, '应该有计划');
+    const noSpot = st.plan.conflicts.filter(function (c) { return c.kind === 'no-spot'; });
+    assert.strictEqual(st.plan.conflicts.length, noSpot.length, '除了 no-spot 不该有别的冲突');
+    assert.strictEqual(st.plan.items.length + noSpot.length, 100);
+    assert.ok(st.plan.items.length > 0 && noSpot.length > 0, '应该有放得下和放不下的：' + st.plan.items.length + ' / ' + noSpot.length);
+    assert.ok(st.warning.indexOf('逐球避让') >= 0, String(st.warning));
+    assert.strictEqual(st.recommend, null, '不规则排布没有推荐值');
+  });
+
+  await test('逐球避让的计划：没勾「允许跳过冲突球」时禁止写入；勾上后只写放得下的球', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeRaggedPins() });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    const noSpotNets = st.plan.conflicts.map(function (c) { return c.number; });
+    await ctx.bgaApply();
+    assert.strictEqual(fake.calls.vias.length, 0, '有放不下的球时不该写入');
+    const blocked = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(blocked.msg.indexOf('存在冲突') >= 0 && blocked.type === 'error', blocked.msg);
+
+    ctx.bgaSetParams({ allowSkipConflict: true });
+    await ctx.bgaApply();
+    assert.strictEqual(fake.calls.vias.length, st.plan.items.length, '只写放得下的球');
+    assert.ok(fake.calls.vias.length > 0);
+    const writtenNets = {};
+    fake.calls.vias.forEach(function (v) { writtenNets[v.net] = true; });
+    const bad = st.plan.items.filter(function (it) { return noSpotNets.indexOf(it.number) >= 0 && writtenNets[it.net]; });
+    // 沙箱里造出来的数组与主进程的 [] 原型不同，deepStrictEqual 空数组也会失败：比长度。
+    assert.strictEqual(bad.length, 0, '放不下的球被写进去了：' + JSON.stringify(bad.slice(0, 3)));
+    // 写出去的孔数与计划一致，每颗球一个孔
+    assert.strictEqual(st.lastApply.vias.length, st.plan.items.length);
+  });
+
+  await test('焊盘太少的器件仍然拒绝（不是 BGA）：too-few-pads，没有计划', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeGridPins(3) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.array.ok, false);
+    assert.strictEqual(st.array.reason, 'too-few-pads');
+    assert.strictEqual(st.planMode, 'array');
+    assert.strictEqual(st.error, 'too-few-pads');
     assert.strictEqual(st.plan, null);
   });
 

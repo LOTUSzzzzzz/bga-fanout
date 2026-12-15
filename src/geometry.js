@@ -540,6 +540,234 @@ function geoFirstPlanGap(conflicts) {
   return null;
 }
 
+/* ---------------- 逐球避让（不要求阵列） ----------------
+ * 焊盘不在规则网格上时，没有"一个间距代表全部球"这回事：每个球单独找位置。
+ * 候选位置 = 四个对角方向 × 几档距离（以参考半间距 step 为基准），首选方向优先；
+ * 第一个与所有焊盘、已放的孔和线都满足安全间距的位置就采用；都不行就记一条 no-spot（这颗球不写）。
+ * 放进去的图元按构造满足间距，所以返回的计划里除了 no-spot 不会有别的冲突。 */
+
+var GEO_LOOSE_MAGS = [1, 1.15, 0.85, 1.3, 0.7, 1.5, 1.8];
+var GEO_LOOSE_DIRS = ['ne', 'nw', 'se', 'sw'];
+
+// 参考半间距（mm）：每颗焊盘到最近邻距离的中位数 ÷ 2。焊盘不足两颗时返回 null。
+function geoLooseStep(pads) {
+  var n = pads ? pads.length : 0;
+  if (n < 2) { return null; }
+  var nn = [];
+  var i;
+  var j;
+  for (i = 0; i < n; i++) {
+    var best = Infinity;
+    for (j = 0; j < n; j++) {
+      if (i === j) { continue; }
+      var dx = pads[i].x - pads[j].x;
+      var dy = pads[i].y - pads[j].y;
+      var d = Math.sqrt(dx * dx + dy * dy);
+      if (d < best) { best = d; }
+    }
+    nn.push(best);
+  }
+  nn.sort(function (a, b) { return a - b; });
+  var mid = Math.floor(nn.length / 2);
+  var med = nn.length % 2 === 1 ? nn[mid] : (nn[mid - 1] + nn[mid]) / 2;
+  return (isFinite(med) && med > 0) ? med / 2 : null;
+}
+
+function geoOrient(ax, ay, bx, by, cx, cy) {
+  return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+// 两条线段之间的最短距离（相交为 0）。
+function geoDistanceSegmentSegment(x1, y1, x2, y2, x3, y3, x4, y4) {
+  var d1 = geoOrient(x3, y3, x4, y4, x1, y1);
+  var d2 = geoOrient(x3, y3, x4, y4, x2, y2);
+  var d3 = geoOrient(x1, y1, x2, y2, x3, y3);
+  var d4 = geoOrient(x1, y1, x2, y2, x4, y4);
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) {
+    return 0;
+  }
+  return Math.min(
+    geoDistancePointSegment(x1, y1, x3, y3, x4, y4),
+    geoDistancePointSegment(x2, y2, x3, y3, x4, y4),
+    geoDistancePointSegment(x3, y3, x1, y1, x2, y2),
+    geoDistancePointSegment(x4, y4, x1, y1, x2, y2));
+}
+
+function geoPlanLoose(pads, opts) {
+  opts = opts || {};
+  pads = pads || [];
+  var isCenter = opts.direction === 'center';
+  var pref = (!isCenter && GEO_DIRS[opts.direction]) ? opts.direction : 'ne';
+  var step = (typeof opts.step === 'number' && isFinite(opts.step) && opts.step > 0) ? opts.step : 0.4;
+  var viaR = (opts.viaDiameter || 0.4) / 2;
+  var halfTrack = (opts.trackWidth || 0.15) / 2;
+  var clearance = opts.clearance || 0.15;
+  var need = clearance - GEO_GAP_EPS;
+  var skipPower = opts.skipPower !== false;
+  var skipNC = opts.skipNC !== false;
+  var cell = 1;   // 索引格子边长（mm）
+
+  function key(ix, iy) { return ix + ',' + iy; }
+  function each(grid, x0, y0, x1, y1, fn) {
+    var ix0 = Math.floor(x0 / cell);
+    var ix1 = Math.floor(x1 / cell);
+    var iy0 = Math.floor(y0 / cell);
+    var iy1 = Math.floor(y1 / cell);
+    for (var ix = ix0; ix <= ix1; ix++) {
+      for (var iy = iy0; iy <= iy1; iy++) {
+        var list = grid[key(ix, iy)];
+        if (!list) { continue; }
+        for (var k = 0; k < list.length; k++) { fn(list[k]); }
+      }
+    }
+  }
+  function sameNet(a, b) { return typeof a === 'string' && a !== '' && a === b; }
+
+  // 焊盘按格子建索引（点：只进一格）。
+  var padGrid = {};
+  var maxPadR = 0;
+  var i;
+  for (i = 0; i < pads.length; i++) {
+    var pr = geoRadiusOf(pads[i], 0.195);
+    if (pr > maxPadR) { maxPadR = pr; }
+    var pk = key(Math.floor(pads[i].x / cell), Math.floor(pads[i].y / cell));
+    (padGrid[pk] || (padGrid[pk] = [])).push(i);
+  }
+  var viaGrid = {};     // 已放的孔（点）
+  var trackGrid = {};   // 已放的线（线段：进它包围盒覆盖到的每一格）
+
+  var items = [];
+  var conflicts = [];
+  var skipped = { power: 0, none: 0, deselected: 0 };
+
+  // 这个位置放下去是否与一切都不冲突。
+  function spotOk(p, vx, vy, hasTrace) {
+    var pNet = p.net;
+    var ok = true;
+    // 孔、线 vs 其它焊盘（自己的焊盘与同网络的焊盘不算）
+    var reach = Math.max(viaR, hasTrace ? halfTrack : 0) + maxPadR + clearance;
+    each(padGrid, Math.min(p.x, vx) - reach, Math.min(p.y, vy) - reach,
+      Math.max(p.x, vx) + reach, Math.max(p.y, vy) + reach, function (idx) {
+      if (!ok) { return; }
+      var op = pads[idx];
+      if (op === p || sameNet(op.net, pNet)) { return; }
+      var opR = geoRadiusOf(op, 0.195);
+      var dx = vx - op.x;
+      var dy = vy - op.y;
+      if (Math.sqrt(dx * dx + dy * dy) - viaR - opR < need) { ok = false; return; }
+      if (hasTrace && geoDistancePointSegment(op.x, op.y, p.x, p.y, vx, vy) - opR - halfTrack < need) { ok = false; }
+    });
+    if (!ok) { return false; }
+    // 孔不能压在自己这颗焊盘上（孔环与焊盘之间留出间距）
+    if (!isCenter) {
+      var ox = vx - p.x;
+      var oy = vy - p.y;
+      if (Math.sqrt(ox * ox + oy * oy) - viaR - geoRadiusOf(p, 0.195) < need) { return false; }
+    }
+    // 孔 vs 已放的孔
+    var rv = viaR * 2 + clearance;
+    each(viaGrid, vx - rv, vy - rv, vx + rv, vy + rv, function (ov) {
+      if (!ok || sameNet(ov.net, pNet)) { return; }
+      var dx = vx - ov.x;
+      var dy = vy - ov.y;
+      if (Math.sqrt(dx * dx + dy * dy) - viaR - ov.r < need) { ok = false; }
+    });
+    if (!ok) { return false; }
+    if (!hasTrace) { return true; }
+    var rt = viaR + halfTrack + clearance;
+    // 线 vs 已放的孔
+    each(viaGrid, Math.min(p.x, vx) - rt, Math.min(p.y, vy) - rt,
+      Math.max(p.x, vx) + rt, Math.max(p.y, vy) + rt, function (ov) {
+      if (!ok || sameNet(ov.net, pNet)) { return; }
+      if (geoDistancePointSegment(ov.x, ov.y, p.x, p.y, vx, vy) - ov.r - halfTrack < need) { ok = false; }
+    });
+    if (!ok) { return false; }
+    // 孔 vs 已放的线
+    each(trackGrid, vx - rt, vy - rt, vx + rt, vy + rt, function (ot) {
+      if (!ok || sameNet(ot.net, pNet)) { return; }
+      if (geoDistancePointSegment(vx, vy, ot.x1, ot.y1, ot.x2, ot.y2) - viaR - ot.width / 2 < need) { ok = false; }
+    });
+    if (!ok) { return false; }
+    // 线 vs 已放的线
+    var rs = halfTrack * 2 + clearance;
+    each(trackGrid, Math.min(p.x, vx) - rs, Math.min(p.y, vy) - rs,
+      Math.max(p.x, vx) + rs, Math.max(p.y, vy) + rs, function (ot) {
+      if (!ok || sameNet(ot.net, pNet)) { return; }
+      if (geoDistanceSegmentSegment(p.x, p.y, vx, vy, ot.x1, ot.y1, ot.x2, ot.y2) - halfTrack - ot.width / 2 < need) { ok = false; }
+    });
+    return ok;
+  }
+
+  var dirNames = [pref];
+  for (var dn = 0; dn < GEO_LOOSE_DIRS.length; dn++) {
+    if (GEO_LOOSE_DIRS[dn] !== pref) { dirNames.push(GEO_LOOSE_DIRS[dn]); }
+  }
+
+  for (i = 0; i < pads.length; i++) {
+    var p = pads[i];
+    var cls = geoClassifyNet(p.net);
+    var take;
+    if (opts.allowedNets) {
+      take = Object.prototype.hasOwnProperty.call(opts.allowedNets, p.net) && !!opts.allowedNets[p.net];
+    } else if (cls === 'none') {
+      take = !skipNC;
+    } else if (cls === 'power' || cls === 'ground') {
+      take = !skipPower;
+    } else {
+      take = true;
+    }
+    if (!take) {
+      if (opts.allowedNets) { skipped.deselected++; }
+      else if (cls === 'none') { skipped.none++; }
+      else { skipped.power++; }
+      continue;
+    }
+
+    var found = null;
+    if (isCenter) {
+      if (spotOk(p, p.x, p.y, false)) { found = { x: p.x, y: p.y }; }
+    } else {
+      for (var di = 0; di < dirNames.length && !found; di++) {
+        var dv = GEO_DIRS[dirNames[di]];
+        for (var mi = 0; mi < GEO_LOOSE_MAGS.length; mi++) {
+          var a = step * GEO_LOOSE_MAGS[mi];
+          var cx = p.x + dv.x * a;
+          var cy = p.y + dv.y * a;
+          if (spotOk(p, cx, cy, true)) { found = { x: cx, y: cy }; break; }
+        }
+      }
+    }
+    if (!found) {
+      conflicts.push({
+        number: p.number, kind: 'no-spot', gap: null, required: clearance, detail: '找不到不冲突的位置'
+      });
+      continue;
+    }
+
+    var via = { x: found.x, y: found.y, r: viaR, net: p.net };
+    var trace = isCenter ? null : {
+      x1: p.x, y1: p.y, x2: via.x, y2: via.y, width: opts.trackWidth || 0.15, net: p.net
+    };
+    items.push({ number: p.number, net: p.net, pad: { x: p.x, y: p.y }, via: via, trace: trace });
+    var vk = key(Math.floor(via.x / cell), Math.floor(via.y / cell));
+    (viaGrid[vk] || (viaGrid[vk] = [])).push(via);
+    if (trace) {
+      var tx0 = Math.floor(Math.min(trace.x1, trace.x2) / cell);
+      var tx1 = Math.floor(Math.max(trace.x1, trace.x2) / cell);
+      var ty0 = Math.floor(Math.min(trace.y1, trace.y2) / cell);
+      var ty1 = Math.floor(Math.max(trace.y1, trace.y2) / cell);
+      for (var tx = tx0; tx <= tx1; tx++) {
+        for (var ty = ty0; ty <= ty1; ty++) {
+          var tk = key(tx, ty);
+          (trackGrid[tk] || (trackGrid[tk] = [])).push(trace);
+        }
+      }
+    }
+  }
+
+  return { items: items, conflicts: conflicts, skipped: skipped, mode: 'loose' };
+}
+
 function geoPlan(pads, opts) {
   opts = opts || {};
   // 'center' 不是对角狗骨：孔心与焊盘同心、不画短线，必须在方向表之外单独判。
@@ -719,6 +947,9 @@ if (typeof module !== 'undefined' && module.exports) {
     geoApplyRecommend: geoApplyRecommend,
     geoMergeParams: geoMergeParams,
     geoFirstPlanGap: geoFirstPlanGap,
-    geoPlan: geoPlan
+    geoPlan: geoPlan,
+    geoLooseStep: geoLooseStep,
+    geoDistanceSegmentSegment: geoDistanceSegmentSegment,
+    geoPlanLoose: geoPlanLoose
   };
 }

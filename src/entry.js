@@ -65,6 +65,8 @@ function bgaState() {
       array: null,
       // 计划是纯派生数据：参数 / 网络清单 / 器件任一变化都整份重算。
       plan: null,
+      // 计划怎么来的：'array'（规则阵列）/ 'loose'（焊盘不在规则网格上，逐球避让）。
+      planMode: 'array',
       // 最近一次 apply 写出的图元 id（自建撤销用）。null = 没有可撤销的扇出。
       lastApply: null,
       // 更早几次 apply 的清单（新的在最后）；lastApply 撤完就露出最后一条。
@@ -771,6 +773,8 @@ function bgaLoadComponent(comp) {
       st.component = component;
       st.pads = pads;
       st.array = array;
+      // 焊盘不在规则网格上（两套网格错开之类）：不拒绝，改逐球避让。
+      st.planMode = (array && array.reason === 'ragged-grid') ? 'loose' : 'array';
       st.netClasses = netClasses;
       st.allowedNets = bgaDefaultAllowedNets(netClasses, st.params);
       st.netsDirty = false;
@@ -966,8 +970,12 @@ function bgaConvergeVipParams(st) {
 function bgaRecommendParams() {
   var st = bgaState();
   var rec = st.recommend;
-  if (!st.component || !rec) {
+  if (!st.component) {
     bgaToast('请先选择器件', 'warn');
+    return st.params;
+  }
+  if (!rec) {
+    bgaToast('这个封装识别不出规则阵列，没有推荐参数（按当前参数逐球避让）', 'warn');
     return st.params;
   }
   if (!rec.ok) {
@@ -1025,6 +1033,13 @@ function bgaUpdatePlanWarning(st) {
     notes.push(blindNets + ' 个网络用盲埋孔（规则 ' + (usedRules.length ? usedRules.join('、') : '未选') +
       '），属于 HDI 工艺，请确认板厂支持');
   }
+  if (s.planMode === 'loose') {
+    var lp = s.plan;
+    var nNo = (lp && lp.conflicts) ? lp.conflicts.length : 0;
+    notes.push(nNo
+      ? '焊盘不在规则网格上，按逐球避让扇出：' + nNo + ' 颗球找不到不冲突的位置，不会写入'
+      : '焊盘不在规则网格上，按逐球避让扇出');
+  }
   var fab = geoFabNotes(p, s.recommend);
   for (i = 0; i < fab.length; i++) { notes.push(fab[i]); }
   s.warning = notes.length ? notes.join('；') : null;
@@ -1043,25 +1058,38 @@ function bgaComputePlan() {
   bgaUpdatePlanWarning(st);
   if (!st.component || !st.pads.length) { return null; }
   var arr = st.array;
-  if (!arr || !arr.ok) {
-    // v1 只支持规则方阵；识别不出就明确拒绝，不静默降级成"按默认 pitch 摆孔"。
+  // 焊盘不在规则网格上（两套网格错开之类）：不拒绝，改逐球避让。
+  var loose = !!(arr && !arr.ok && arr.reason === 'ragged-grid');
+  st.planMode = loose ? 'loose' : 'array';
+  if (!loose && (!arr || !arr.ok)) {
+    // 其余识别不出的情况（焊盘太少、压根没有网格）明确拒绝，不静默降级成"按默认 pitch 摆孔"。
     st.error = (arr && arr.reason) ? arr.reason : 'no-array';
     return null;
   }
-  st.plan = geoPlan(st.pads, {
-    pitch: arr.pitch,
-    pitchX: (typeof arr.pitchX === 'number') ? arr.pitchX : arr.pitch,
-    pitchY: (typeof arr.pitchY === 'number') ? arr.pitchY : arr.pitch,
+  var planOpts = {
     direction: st.params.direction,
     skipPower: st.params.skipPower,
     skipNC: st.params.skipNC,
-    // allowedNets 非空时 geoPlan 以清单为准：勾选优先于"跳过电源/地"开关。
+    // allowedNets 非空时以清单为准：勾选优先于"跳过电源/地"开关。
     allowedNets: st.allowedNets || undefined,
     viaDiameter: st.params.viaDiameter,
     trackWidth: st.params.trackWidth,
-    clearance: st.params.clearance,
-    obstacles: {}
-  });
+    clearance: st.params.clearance
+  };
+  if (loose) {
+    var step = geoLooseStep(st.pads);
+    if (!step) { st.error = 'no-array'; return null; }
+    planOpts.step = step;
+    st.plan = geoPlanLoose(st.pads, planOpts);
+    // 提示里要带上"多少颗球放不下"，得等计划算出来再刷一次。
+    bgaUpdatePlanWarning(st);
+  } else {
+    planOpts.pitch = arr.pitch;
+    planOpts.pitchX = (typeof arr.pitchX === 'number') ? arr.pitchX : arr.pitch;
+    planOpts.pitchY = (typeof arr.pitchY === 'number') ? arr.pitchY : arr.pitch;
+    planOpts.obstacles = {};
+    st.plan = geoPlan(st.pads, planOpts);
+  }
   st.error = null;
   return st.plan;
 }
