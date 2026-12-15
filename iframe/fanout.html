@@ -20,6 +20,9 @@
   #stats { display: flex; gap: 12px; align-items: center; height: 30px; flex: none; padding: 0 10px; background: #f6f8fa; border-bottom: 1px solid #d0d7de; color: #57606a; font-size: 12px; white-space: nowrap; overflow: hidden; }
   #stats .stat { flex: none; }
   #stats .stat b { color: #1f2328; font-weight: 600; font-variant-numeric: tabular-nums; }
+  /* 选中的焊盘属性：与器件统计同一行、接在其后；窗口太窄时右侧被裁掉，不换行。 */
+  #padInfo { flex: 0 1 auto; min-width: 0; overflow: hidden; margin-left: 6px; }
+  #padInfo .pi { margin-right: 10px; }
   #bar button { background: rgba(255, 255, 255, .18); color: #ffffff; border: 1px solid rgba(255, 255, 255, .45); font-size: 12px; padding: 3px 9px; flex: none; }
   #bar button:hover { background: rgba(255, 255, 255, .30); }
   #bar button:disabled { opacity: .45; }
@@ -89,6 +92,15 @@
   #netList .net .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #netList .net .ct { color: #8c959f; flex: none; }
   #netList .emptyList { color: #8c959f; padding: 6px 2px; }
+  /* 按网络选过孔类型：盲埋孔规则下拉、批量按钮、每行的类型下拉。 */
+  #viaRuleBox { margin: 0 0 6px; }
+  #viaRuleBox label { margin-top: 0; }
+  #blindHint { font-size: 11px; line-height: 1.35; color: #8c959f; margin: 0 0 6px; }
+  #viaTypeBtns { display: flex; gap: 6px; margin: 0 0 6px; }
+  #viaTypeBtns button { flex: 1; padding: 3px 0; font-size: 12px; }
+  #netList .netRow { display: flex; align-items: center; gap: 4px; }
+  #netList .netRow .net { flex: 1; min-width: 0; }
+  #side .netRow select.vt { width: 62px; flex: none; padding: 1px 2px; font-size: 11px; height: 20px; }
   /* 设计规则（过孔尺寸）：六项全表，可逐项修改、显式同步回板子。
      脏格子用琥珀色边框，非法值回滚时用红色边框闪一下（1.5s 后自己恢复）。 */
   #ruleBox { margin-top: 12px; border-top: 1px solid #d0d7de; padding-top: 10px; }
@@ -139,6 +151,7 @@
     <span class="stat">电源地 <b id="sPwr">0</b></span>
     <span class="stat">计划孔 <b id="sVia">0</b></span>
     <span class="stat">冲突 <b id="sCon">0</b></span>
+    <span class="stat" id="padInfo" style="display:none"></span>
   </div>
   <div id="main">
     <div id="side">
@@ -233,10 +246,19 @@
       <div id="sideNets">
       <div id="netBox">
         <label>网络选择</label>
+        <div id="viaRuleBox" style="display:none">
+          <label>盲埋孔规则</label>
+          <select id="blindRule"></select>
+        </div>
+        <div id="blindHint"></div>
         <input id="netSearch" placeholder="搜索网络">
         <div id="netBtns">
           <button id="netAll" type="button">全选</button>
           <button id="netNone" type="button">全不选</button>
+        </div>
+        <div id="viaTypeBtns" style="display:none">
+          <button id="viaAllThrough" type="button">全部通孔</button>
+          <button id="viaAllBlind" type="button">全部盲埋孔</button>
         </div>
         <div id="netList"><div class="emptyList">等待读取器件…</div></div>
       </div>
@@ -312,7 +334,8 @@
    'ruleTbl', 'rdDiMin', 'rdDiDef', 'rdDiMax', 'rdHoMin', 'rdHoDef', 'rdHoMax',
    'ruleCeil', 'ruleBtn', 'ruleUndo', 'ruleWarn', 'ruleErr', 'ruleHint', 'planWarn',
    'ruleBox', 'recBtn', 'stats',
-   'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone'
+   'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone',
+   'padInfo', 'viaRuleBox', 'blindRule', 'blindHint', 'viaTypeBtns', 'viaAllThrough', 'viaAllBlind'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
   /* ---------------- 收起 / 展开（0.3.7） ----------------
@@ -477,8 +500,24 @@
   // 勾选态一律读沙箱的 st.allowedNets：iframe 不另存一份，避免"界面已勾但沙箱没勾"。
   function renderNets(st) {
     if (!st) { return; }
+    // 盲埋孔规则下拉：有规则才显示；没有规则时给一句说明，网络行的类型下拉全部禁用。
+    var rules = st.blindRules || [];
+    var canBlind = !!rules.length && !!(st.actions && typeof st.actions.setNetViaType === 'function');
+    var ruleHtml = '';
+    for (var ri = 0; ri < rules.length; ri++) {
+      ruleHtml += '<option value="' + esc(rules[ri].name) + '"' +
+        (rules[ri].name === st.blindRuleName ? ' selected' : '') + '>' + esc(rules[ri].name) + '</option>';
+    }
+    el.blindRule.innerHTML = ruleHtml;
+    el.blindRule.value = st.blindRuleName || '';
+    el.viaRuleBox.style.display = rules.length ? '' : 'none';
+    el.blindHint.textContent = rules.length ? '' : '板子没有盲埋孔规则（先在设计规则里添加），这里不能选盲埋孔';
+    el.blindHint.style.display = rules.length ? 'none' : '';
+    el.viaTypeBtns.style.display = canBlind ? '' : 'none';
+
     var groups = groupNets(st);
     var allowed = st.allowedNets || {};
+    var types = st.netViaType || {};
     var q = (el.netSearch.value || '').toLowerCase();
     var html = '';
     CLASS_ORDER.forEach(function (cls) {
@@ -495,10 +534,14 @@
       html += '<div class="grp">' + CLASS_LABEL[cls] + ' · ' + all.length + ' 网 / ' + balls + ' 球' +
               '<span class="grp-sel">已选 ' + picked + '</span></div>';
       list.forEach(function (g) {
-        html += '<label class="net"><input type="checkbox" data-net="' + encodeURIComponent(g.net) + '"' +
+        var isBlind = types[g.net] === 'blind';
+        html += '<div class="netRow"><label class="net"><input type="checkbox" data-net="' + encodeURIComponent(g.net) + '"' +
                 (allowed[g.net] === true ? ' checked' : '') + '>' +
                 '<span class="nm" title="' + esc(g.net || '(未连接)') + '">' + esc(g.net || '(未连接)') + '</span>' +
-                '<span class="ct">' + g.count + '</span></label>';
+                '<span class="ct">' + g.count + '</span></label>' +
+                '<select class="vt" data-net="' + encodeURIComponent(g.net) + '"' + (canBlind ? '' : ' disabled') + '>' +
+                '<option value="through"' + (isBlind ? '' : ' selected') + '>通孔</option>' +
+                '<option value="blind"' + (isBlind ? ' selected' : '') + '>盲埋孔</option></select></div>';
       });
     });
     el.netList.innerHTML = html || '<div class="emptyList">' + (st.pads && st.pads.length ? '无网络' : '等待读取器件…') + '</div>';
@@ -518,9 +561,41 @@
     if (raw === null) { return; }
     var st = state();
     if (!st) { return; }
+    var net = decodeURIComponent(raw);
+    if (target.className === 'vt') {
+      // 过孔类型：整份替换（只存盲埋孔），真值仍在沙箱，和勾选网络同一套规矩。
+      var map = {};
+      var cur = st.netViaType || {};
+      for (var k in cur) {
+        if (Object.prototype.hasOwnProperty.call(cur, k) && cur[k] === 'blind') { map[k] = 'blind'; }
+      }
+      if (target.value === 'blind') { map[net] = 'blind'; } else { delete map[net]; }
+      call('setNetViaType', map);
+      render();
+      return;
+    }
     var next = currentNetMap(st);
-    next[decodeURIComponent(raw)] = !!target.checked;
+    next[net] = !!target.checked;
     call('setNets', next);
+    render();
+  });
+
+  // 过孔类型批量按钮与盲埋孔规则下拉。
+  el.viaAllThrough.addEventListener('click', function () {
+    if (!state()) { return; }
+    call('setNetViaType', {});
+    render();
+  });
+  el.viaAllBlind.addEventListener('click', function () {
+    var st = state();
+    if (!st) { return; }
+    var map = {};
+    (st.pads || []).forEach(function (p) { map[netOf(p)] = 'blind'; });
+    call('setNetViaType', map);
+    render();
+  });
+  el.blindRule.addEventListener('change', function () {
+    call('setBlindRule', el.blindRule.value);
     render();
   });
 
@@ -964,6 +1039,83 @@
   /* ---------------- 预览画布 ---------------- */
 
   var lastView = null;   // draw() 最近一次的坐标变换，点击命中要用
+  var selectedPad = null;   // 选中的焊盘号（字符串）；点空白 / 换器件就清掉
+  // 焊盘画法照 PCB 画布：浅粉填充 + 紫灰描边，编号白字居中。
+  var PAD_FILL = '#ffecec';
+  var PAD_EDGE = '#c9a0ad';
+  var PAD_TEXT = '#ffffff';
+  var PAD_TEXT_EDGE = '#b76e7d';
+  // 底层焊盘按 EDA 的图层配色（顶层红、底层蓝）换成浅蓝，一眼分得出正反面。
+  var PAD_FILL_BOTTOM = '#e8f0ff';
+  var PAD_EDGE_BOTTOM = '#8aa8e0';
+  var PAD_TEXT_EDGE_BOTTOM = '#5b7fc7';
+  var VIA_COLOR = '#5588ff';
+  var VIA_BLIND_COLOR = '#d97706';
+
+  // 焊盘宽高（mm）：真机投影里有 width / height，老状态退回直径。
+  function padSize(p) {
+    var w = (typeof p.width === 'number' && p.width > 0) ? p.width : ((p.r > 0) ? p.r * 2 : 0);
+    var h = (typeof p.height === 'number' && p.height > 0) ? p.height : ((p.r > 0) ? p.r * 2 : 0);
+    return { w: w, h: h };
+  }
+
+  // 以焊盘中心为原点画外形：圆形 / 矩形（圆角比例）/ 长圆形；其它外形按外接椭圆画。
+  function tracePadPath(ctx, shape, w, h, corner) {
+    var hw = w / 2;
+    var hh = h / 2;
+    var r;
+    var d;
+    ctx.beginPath();
+    if (shape === 'RECT') {
+      r = Math.max(0, Math.min(hw, hh) * (typeof corner === 'number' ? corner : 0) / 100);
+      ctx.moveTo(-hw + r, -hh);
+      ctx.lineTo(hw - r, -hh);
+      ctx.arc(hw - r, -hh + r, r, -Math.PI / 2, 0);
+      ctx.lineTo(hw, hh - r);
+      ctx.arc(hw - r, hh - r, r, 0, Math.PI / 2);
+      ctx.lineTo(-hw + r, hh);
+      ctx.arc(-hw + r, hh - r, r, Math.PI / 2, Math.PI);
+      ctx.lineTo(-hw, -hh + r);
+      ctx.arc(-hw + r, -hh + r, r, Math.PI, Math.PI * 1.5);
+      ctx.closePath();
+    } else if (shape === 'OVAL') {
+      if (hw >= hh) {
+        d = hw - hh;
+        ctx.moveTo(-d, -hh);
+        ctx.lineTo(d, -hh);
+        ctx.arc(d, 0, hh, -Math.PI / 2, Math.PI / 2);
+        ctx.lineTo(-d, hh);
+        ctx.arc(-d, 0, hh, Math.PI / 2, Math.PI * 1.5);
+        ctx.closePath();
+      } else {
+        d = hh - hw;
+        ctx.moveTo(hw, -d);
+        ctx.lineTo(hw, d);
+        ctx.arc(0, d, hw, 0, Math.PI);
+        ctx.lineTo(-hw, -d);
+        ctx.arc(0, -d, hw, Math.PI, Math.PI * 2);
+        ctx.closePath();
+      }
+    } else {
+      ctx.ellipse(0, 0, Math.max(hw, 0.01), Math.max(hh, 0.01), 0, 0, Math.PI * 2);
+    }
+  }
+
+  // 焊盘里的文字：放不下就缩小，再放不下就截断加省略号。
+  function fitText(ctx, str, maxW, size, minSize) {
+    var s = size;
+    ctx.font = '600 ' + s + 'px "Microsoft YaHei", system-ui, sans-serif';
+    var w = ctx.measureText(str).width;
+    while (w > maxW && s > minSize) {
+      s -= 1;
+      ctx.font = '600 ' + s + 'px "Microsoft YaHei", system-ui, sans-serif';
+      w = ctx.measureText(str).width;
+    }
+    if (w <= maxW) { return str; }
+    var out = str;
+    while (out.length > 1 && ctx.measureText(out + '…').width > maxW) { out = out.slice(0, -1); }
+    return out + '…';
+  }
 
   function draw(st) {
     var cv = el.cv;
@@ -980,12 +1132,21 @@
     lastView = null;   // 没有可点的视图时，冲突球也点不中
     if (!st || !st.pads || !st.pads.length) { return; }
 
+    // 取景按"焊盘与过孔的外接范围"算：焊盘取外接圆（旋转过的也不会被裁），计划里的过孔也算进去。
+    // 只按焊盘中心取景时，大焊盘会有一半在画布外，最上面一排的孔也会被边缘切掉。
     var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    function grow(x, y, r) {
+      if (x - r < minX) { minX = x - r; }
+      if (x + r > maxX) { maxX = x + r; }
+      if (y - r < minY) { minY = y - r; }
+      if (y + r > maxY) { maxY = y + r; }
+    }
     st.pads.forEach(function (p) {
-      if (p.x < minX) { minX = p.x; }
-      if (p.x > maxX) { maxX = p.x; }
-      if (p.y < minY) { minY = p.y; }
-      if (p.y > maxY) { maxY = p.y; }
+      var z = padSize(p);
+      grow(p.x, p.y, Math.max(z.w, z.h, (p.r || 0) * 2) / 2);
+    });
+    ((st.plan && st.plan.items) || []).forEach(function (it) {
+      if (it && it.via) { grow(it.via.x, it.via.y, it.via.r || 0.2); }
     });
     var margin = 26;
     var spanX = Math.max(maxX - minX, 1e-6);
@@ -1002,13 +1163,56 @@
     lastView = { s: s, ox: ox, oy: oy, minX: minX, minY: minY, h: h, badge: badge };
 
     st.pads.forEach(function (p) {
-      ctx.beginPath();
-      ctx.arc(tx(p.x), ty(p.y), badge, 0, Math.PI * 2);
-      ctx.fillStyle = '#ffffff';
+      var cx = tx(p.x);
+      var cy = ty(p.y);
+      var size = padSize(p);
+      var w = Math.max(size.w * s, 2);
+      var h = Math.max(size.h * s, 2);
+      var bottom = p.layer === 2;
+      ctx.save();
+      ctx.translate(cx, cy);
+      if (p.rotation) { ctx.rotate(-p.rotation * Math.PI / 180); }
+      tracePadPath(ctx, p.shape, w, h, p.corner);
+      ctx.fillStyle = bottom ? PAD_FILL_BOTTOM : PAD_FILL;
       ctx.fill();
-      ctx.strokeStyle = '#8c959f';
+      ctx.strokeStyle = bottom ? PAD_EDGE_BOTTOM : PAD_EDGE;
       ctx.lineWidth = 1;
       ctx.stroke();
+      ctx.restore();
+
+      // 编号（白字居中，照 PCB 画布）+ 网络（焊盘够大才画在编号下面）。
+      var minSide = Math.min(w, h);
+      if (minSide >= 14) {
+        var fs = Math.max(8, Math.min(20, minSide * 0.42));
+        var showNet = minSide >= 26 && !!p.net;
+        var maxW = w * 0.9;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = bottom ? PAD_TEXT_EDGE_BOTTOM : PAD_TEXT_EDGE;
+        ctx.fillStyle = PAD_TEXT;
+        var num = fitText(ctx, String(p.number === undefined || p.number === null ? '' : p.number), maxW, fs, 7);
+        var ny = showNet ? cy - fs * 0.55 : cy;
+        ctx.strokeText(num, cx, ny);
+        ctx.fillText(num, cx, ny);
+        if (showNet) {
+          var net = fitText(ctx, String(p.net), maxW, Math.max(7, fs * 0.72), 6);
+          ctx.strokeText(net, cx, cy + fs * 0.6);
+          ctx.fillText(net, cx, cy + fs * 0.6);
+        }
+      }
+
+      // 选中的焊盘描一圈蓝框。
+      if (selectedPad !== null && String(p.number) === selectedPad) {
+        ctx.save();
+        ctx.translate(cx, cy);
+        if (p.rotation) { ctx.rotate(-p.rotation * Math.PI / 180); }
+        tracePadPath(ctx, p.shape, w + 6, h + 6, p.corner);
+        ctx.strokeStyle = '#1f6feb';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.restore();
+      }
     });
 
     var plan = st.plan;
@@ -1027,7 +1231,8 @@
       }
       ctx.beginPath();
       ctx.arc(tx(it.via.x), ty(it.via.y), Math.max(1.4, (it.via.r || 0.2) * s), 0, Math.PI * 2);
-      ctx.strokeStyle = '#5588ff';
+      // 盲埋孔用琥珀色，和通孔区分开。
+      ctx.strokeStyle = (st.netViaType && st.netViaType[it.net] === 'blind') ? VIA_BLIND_COLOR : VIA_COLOR;
       ctx.lineWidth = 1;
       ctx.stroke();
     });
@@ -1085,14 +1290,114 @@
     return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
   }
 
+  /* ---------------- 焊盘选中与属性行 ----------------
+   * 单击焊盘：选中它，属性显示在顶部统计那一行（与器件属性同一行）。
+   * 顺序照 PCB 画布右侧的焊盘属性：层 → 网络 → 形状 → 宽 → 高 →（矩形才有）圆角。
+   * 双击冲突球仍然是"定位到画布"；冲突列表里的行单击也照旧定位。 */
+  var LAYER_LABEL = { 1: '顶层', 2: '底层', 12: '多层' };
+  var SHAPE_LABEL = { ELLIPSE: '圆形', RECT: '矩形', OVAL: '长圆形', NGON: '正多边形', POLYGON: '多边形' };
+
+  // 网络只显示四位；全名放在 title 里，鼠标悬浮就能看到。
+  function netShort(net) {
+    var s = String(net || '');
+    var chars = Array.from(s);
+    return chars.length > 4 ? chars.slice(0, 4).join('') : s;
+  }
+
+  function padInfoItems(p) {
+    var size = padSize(p);
+    var items = [
+      { k: '焊盘', v: (p.number === undefined || p.number === null || p.number === '') ? '—' : String(p.number) },
+      { k: '层', v: LAYER_LABEL[p.layer] || '—' },
+      { k: '网络', v: p.net ? netShort(p.net) : '网络无',
+        title: (p.net && Array.from(String(p.net)).length > 4) ? String(p.net) : '' },
+      { k: '形状', v: SHAPE_LABEL[p.shape] || '—' },
+      { k: '宽', v: unitFormat(size.w, unit) },
+      { k: '高', v: unitFormat(size.h, unit) }
+    ];
+    if (p.shape === 'RECT') {
+      items.push({ k: '圆角', v: (typeof p.corner === 'number' ? p.corner : 0) + '%' });
+    }
+    return items;
+  }
+
+  function findPad(st, number) {
+    if (!st || !st.pads || number === null) { return null; }
+    for (var i = 0; i < st.pads.length; i++) {
+      if (String(st.pads[i].number) === number) { return st.pads[i]; }
+    }
+    return null;
+  }
+
+  function renderPadInfo(st) {
+    var box = el.padInfo;
+    box.innerHTML = '';
+    var p = (st && st.component) ? findPad(st, selectedPad) : null;
+    if (!p) {
+      selectedPad = null;
+      box.style.display = 'none';
+      return;
+    }
+    box.style.display = '';
+    padInfoItems(p).forEach(function (it) {
+      var s = document.createElement('span');
+      s.className = 'pi';
+      s.textContent = it.k + ' ';
+      var b = document.createElement('b');
+      b.textContent = it.v;
+      if (it.title) { b.title = it.title; }
+      s.appendChild(b);
+      box.appendChild(s);
+    });
+  }
+
+  function padScreenPos(p) {
+    return {
+      x: lastView.ox + (p.x - lastView.minX) * lastView.s,
+      y: lastView.h - (lastView.oy + (p.y - lastView.minY) * lastView.s)
+    };
+  }
+
+  // 点在哪颗焊盘上：按焊盘自己的宽高算命中（外加 3px 容差），重叠时取离中心最近的。
+  function padAt(st, mx, my) {
+    if (!lastView || !st || !st.pads) { return null; }
+    var best = null;
+    var bestD = Infinity;
+    for (var i = 0; i < st.pads.length; i++) {
+      var p = st.pads[i];
+      var c = padScreenPos(p);
+      var size = padSize(p);
+      var rx = Math.max(size.w / 2 * lastView.s, 4) + 3;
+      var ry = Math.max(size.h / 2 * lastView.s, 4) + 3;
+      // 旋转过的焊盘：把点击位置转回焊盘自己的坐标系再判命中（画的时候是 ctx.rotate(-rotation)）。
+      var rot = (p.rotation || 0) * Math.PI / 180;
+      var ox = mx - c.x;
+      var oy = my - c.y;
+      var lx = (ox * Math.cos(rot) - oy * Math.sin(rot)) / rx;
+      var ly = (ox * Math.sin(rot) + oy * Math.cos(rot)) / ry;
+      var d = lx * lx + ly * ly;
+      if (d <= 1 && d < bestD) { bestD = d; best = p; }
+    }
+    return best;
+  }
+
   el.cv.addEventListener('click', function (ev) {
+    var pos = canvasEventPos(ev);
+    var st = state();
+    var p = padAt(st, pos.x, pos.y);
+    selectedPad = p ? String(p.number) : null;
+    renderPadInfo(st);
+    draw(st);
+  });
+  el.cv.addEventListener('dblclick', function (ev) {
     var pos = canvasEventPos(ev);
     var num = conflictBallAt(state(), pos.x, pos.y);
     if (num) { locateConflict(num); }
   });
   el.cv.addEventListener('mousemove', function (ev) {
     var pos = canvasEventPos(ev);
-    el.cv.style.cursor = conflictBallAt(state(), pos.x, pos.y) ? 'pointer' : '';
+    var st = state();
+    el.cv.style.cursor = (padAt(st, pos.x, pos.y) || conflictBallAt(st, pos.x, pos.y)) ? 'pointer' : '';
   });
   el.cv.addEventListener('mouseleave', function () { el.cv.style.cursor = ''; });
 
@@ -1213,6 +1518,7 @@
     el.sPwr.textContent = (skipped.power || 0) + (skipped.none || 0);
     el.sVia.textContent = plan ? plan.items.length : 0;
     el.sCon.textContent = plan && plan.conflicts ? plan.conflicts.length : 0;
+    renderPadInfo(st);
 
     // 计划级冲突影响所有球，「允许跳过冲突球」救不了：按钮永远禁用。
     var hasPlanGap = !!(plan && plan.conflicts && plan.conflicts.some(function (c) {

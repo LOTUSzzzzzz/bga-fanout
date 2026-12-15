@@ -71,6 +71,11 @@ function bgaState() {
       applyHistory: [],
       // 已撤销、可以重做的批次（最近撤销的在最后）：{ items, params }。新的「应用」会清空它。
       redoStack: [],
+      // 按网络选的过孔类型：只有选了盲埋孔的网络记在这里（'blind'），其余默认通孔。
+      netViaType: {},
+      // 板子的盲埋孔规则（来自 viaSize 规则的 blinds.content）与当前选中的那条规则名。
+      blindRules: [],
+      blindRuleName: '',
       params: JSON.parse(JSON.stringify(BGA_DEFAULTS)),
       // 网络清单：netClasses 是分类结果（signal|power|ground|none），
       // allowedNets 是弹窗里勾选框的真实来源（net -> boolean）。
@@ -695,16 +700,32 @@ function bgaLoadComponent(comp) {
     }).then(function (pins) {
       if (!pins || !pins.length) { throw new Error('该器件读不到焊盘'); }
       var mm = function (v) { return eda.sys_Unit.milToMm(v); };
+      var isArr = function (v) { return Object.prototype.toString.call(v) === '[object Array]'; };
+      // getState_xxx 的安全读：接口形状各版本不一，方法不存在 / 抛异常都当"没有"。
+      var gs = function (pin, name) {
+        try {
+          var fn = pin ? pin['getState_' + name] : null;
+          return (typeof fn === 'function') ? fn.call(pin) : undefined;
+        } catch (e) { return undefined; }
+      };
+      var first = function () {
+        for (var i = 0; i < arguments.length; i++) {
+          var v = arguments[i];
+          if (v !== undefined && v !== null) { return v; }
+        }
+        return undefined;
+      };
       var pads = pins.map(function (pin) {
+        // 焊盘外形：["ELLIPSE" | "OVAL" | "NGON", 宽, 高]、["RECT", 宽, 高, 圆角比例]（mil）。
+        var shape = isArr(pin.pad) ? pin.pad : gs(pin, 'Pad');
+        var hasShape = isArr(shape) && shape.length >= 3;
         var w = pin.width || pin.padWidth || 0;
         var h = pin.height || pin.padHeight || 0;
         var dia = pin.diameter || pin.padSize || pin.size || 0;
         // 实测 pcb_PrimitivePad.getAll 会返回 pad: ["ELLIPSE", 9.4, 9.4]（mil）。
-        if (!dia && Object.prototype.toString.call(pin.pad) === '[object Array]' && pin.pad.length >= 3) {
-          dia = pin.pad[1];
-        }
-        var num = (pin.padNumber !== undefined) ? pin.padNumber
-                : (pin.number !== undefined ? pin.number : (pin.pinNumber !== undefined ? pin.pinNumber : ''));
+        if (!dia && hasShape) { dia = shape[1]; }
+        var num = first(pin.padNumber, pin.number, pin.pinNumber, gs(pin, 'PadNumber'));
+        if (num === undefined) { num = ''; }
         // 图元 ID：点击冲突定位时要按 ID 选中这颗焊盘。接口形状各版本不一，逐级回退；取不到就留空。
         var pid = '';
         try {
@@ -712,18 +733,30 @@ function bgaLoadComponent(comp) {
           else if (pin.primitiveId) { pid = pin.primitiveId; }
           else if (pin.id) { pid = pin.id; }
         } catch (e) { pid = ''; }
+        var x = first(pin.x, gs(pin, 'X'));
+        var y = first(pin.y, gs(pin, 'Y'));
+        var net = first(pin.net, pin.netName, gs(pin, 'Net'));
+        var layer = first(pin.layer, gs(pin, 'Layer'));
+        var rot = first(pin.rotation, gs(pin, 'Rotation'));
+        // 宽高按外形数组投影（真机的平铺字段里没有 width / height）：
+        // geoRadiusOf 的 width/2、height/2 回退否则永远打不到，
+        // 矩形无 diameter 的焊盘会静默 r:0，从而跳过该盘的间距校验。
+        var sw = hasShape ? shape[1] : (w || dia);
+        var sh = hasShape ? shape[2] : (h || dia);
         return {
           number: String(num),
           primitiveId: (pid === undefined || pid === null) ? '' : String(pid),
-          x: mm(pin.x),
-          y: mm(pin.y),
-          net: (pin.net !== undefined && pin.net !== null) ? String(pin.net)
-             : ((pin.netName !== undefined && pin.netName !== null) ? String(pin.netName) : ''),
-          // 宽高必须原样投影：geoRadiusOf 的 width/2、height/2 回退否则永远打不到，
-          // 矩形无 diameter 的焊盘会静默 r:0，从而跳过该盘的间距校验。
-          width: mm(w),
-          height: mm(h),
-          r: mm(dia || w || h) / 2
+          x: mm(x),
+          y: mm(y),
+          net: (net === undefined || net === null) ? '' : String(net),
+          width: mm(sw || w || dia),
+          height: mm(sh || h || dia),
+          r: mm(dia || w || h) / 2,
+          // 预览与顶部属性行要用的：层（1 顶层 / 2 底层 / 12 多层）、外形、圆角比例（仅矩形）、旋转角度。
+          layer: (typeof layer === 'number' && isFinite(layer)) ? layer : null,
+          shape: hasShape ? String(shape[0]) : '',
+          corner: (hasShape && shape[0] === 'RECT' && typeof shape[3] === 'number' && isFinite(shape[3])) ? shape[3] : null,
+          rotation: (typeof rot === 'number' && isFinite(rot)) ? rot : 0
         };
       });
       var array = geoDetectArray(pads, { minPads: 40 });
@@ -735,6 +768,8 @@ function bgaLoadComponent(comp) {
       st.netClasses = netClasses;
       st.allowedNets = bgaDefaultAllowedNets(netClasses, st.params);
       st.netsDirty = false;
+      // 过孔类型是"这颗器件的某张网络"的属性：换器件就不能带到下一颗上。
+      st.netViaType = {};
       // 收敛说明属于"上一颗器件的那次调整"，不能跟着新器件走（新的焊盘尺寸可能更大，
       // 旧的收敛结论就不再成立）。参数本身保留：只降不升，绝不因为换器件而放大。
       st.vipNotes = [];
@@ -957,6 +992,10 @@ function bgaUpdatePlanWarning(st) {
     }
     notes.push('盘中孔需要树脂塞孔+电镀填平（POFV）工艺，请确认板厂支持');
   }
+  var blindNets = bgaCountBlindNets(s);
+  if (blindNets) {
+    notes.push(blindNets + ' 个网络用盲埋孔（规则「' + s.blindRuleName + '」），属于 HDI 工艺，请确认板厂支持');
+  }
   var fab = geoFabNotes(p, s.recommend);
   for (i = 0; i < fab.length; i++) { notes.push(fab[i]); }
   s.warning = notes.length ? notes.join('；') : null;
@@ -1060,6 +1099,51 @@ function bgaSetParams(params) {
   if (st.component) { bgaComputePlan(); }
   bgaBump();
   return st.params;
+}
+
+/* 按网络选过孔类型：整份替换。只有 'blind'（盲埋孔）会被记下，其余网络一律通孔；
+ * 板子没有盲埋孔规则时盲埋孔不被接受（没有规则名，平台会拒绝这样的过孔）。 */
+function bgaSetNetViaType(map) {
+  var st = bgaState();
+  var next = {};
+  var canBlind = !!(st.blindRules && st.blindRules.length);
+  if (map && typeof map === 'object') {
+    for (var k in map) {
+      if (!Object.prototype.hasOwnProperty.call(map, k)) { continue; }
+      if (map[k] === 'blind' && canBlind) { next[k] = 'blind'; }
+    }
+  }
+  st.netViaType = next;
+  bgaUpdatePlanWarning(st);
+  bgaBump();
+  return st.netViaType;
+}
+
+// 选一条板子里已有的盲埋孔规则；不存在的名字原样忽略。
+function bgaSetBlindRule(name) {
+  var st = bgaState();
+  var rules = st.blindRules || [];
+  for (var i = 0; i < rules.length; i++) {
+    if (rules[i].name === name) {
+      st.blindRuleName = name;
+      bgaUpdatePlanWarning(st);
+      bgaBump();
+      break;
+    }
+  }
+  return st.blindRuleName;
+}
+
+// 当前器件里选了盲埋孔的网络数（只数还存在的网络，换器件前的残留不算）。
+function bgaCountBlindNets(st) {
+  var map = st.netViaType || {};
+  var classes = st.netClasses || {};
+  var n = 0;
+  for (var k in map) {
+    if (Object.prototype.hasOwnProperty.call(map, k) && map[k] === 'blind' &&
+        Object.prototype.hasOwnProperty.call(classes, k)) { n++; }
+  }
+  return n;
 }
 
 // 弹窗里的网络清单：整份替换（"全选/全不选/单个勾选"都走这里）。
@@ -1514,11 +1598,41 @@ function bgaUpdateRuleCheck(st) {
  * 一律落成 st.viaRule = { ok: false }，弹窗把整块规则区收起来（不显示六个"—"）。
  * 成功后 st.ruleRoot 保留根配置对象（写回时用它，保证写的是同一份结构）。
  * 每条失败路径同时写 st.ruleDebug（0.3.1）：真机读不到时必须能回答"到底拿到了什么"。 */
+/* 板子的盲埋孔规则：viaSize 规则节点上的 blinds.content
+ * （每条 { name, staLayerId, endLayerId, viaSizeRule }）。残缺条目不算规则。 */
+function bgaBlindRulesFromNode(node) {
+  var out = [];
+  try {
+    var list = node && node.blinds && node.blinds.content;
+    if (Object.prototype.toString.call(list) !== '[object Array]') { return out; }
+    for (var i = 0; i < list.length; i++) {
+      var b = list[i];
+      if (!b || typeof b.name !== 'string' || !b.name) { continue; }
+      var s = Number(b.staLayerId);
+      var e = Number(b.endLayerId);
+      if (!isFinite(s) || !isFinite(e) || s <= 0 || e <= 0 || s === e) { continue; }
+      out.push({ name: b.name, startLayer: s, endLayer: e });
+    }
+  } catch (e) { return []; }
+  return out;
+}
+
+// 选中的盲埋孔规则：原来的那条还在就留着，否则取第一条，没有就是 ''。
+function bgaPickBlindRuleName(rules, prev) {
+  var i;
+  for (i = 0; i < rules.length; i++) {
+    if (rules[i].name === prev) { return prev; }
+  }
+  return rules.length ? rules[0].name : '';
+}
+
 function bgaReadViaRule() {
   var st = bgaState();
   st.ruleRoot = null;
   st.viaRule = { ok: false };
   st.ruleDebug = null;
+  st.blindRules = [];
+  st.blindRuleName = '';
 
   var api = null;
   try { api = (typeof eda === 'undefined') ? null : eda.pcb_Drc; } catch (e0) { api = null; }
@@ -1556,6 +1670,8 @@ function bgaReadViaRule() {
         try {
           st.ruleRoot = null;
           st.viaRule = { ok: false };
+          st.blindRules = [];
+          st.blindRuleName = '';
           st.ruleDebug = bgaRuleDebugMake('reject', shape, bgaErrText(err), undefined);
           bgaUpdateRuleCheck(st);
         } catch (e8) { /* 忽略 */ }
@@ -1583,6 +1699,8 @@ function bgaRuleApplyConfig(st, shape, root) {
       if (hit && hit.node) {
         var snap = bgaRuleSnapshot(hit.node);
         st.ruleRoot = root;
+        st.blindRules = bgaBlindRulesFromNode(hit.node);
+        st.blindRuleName = bgaPickBlindRuleName(st.blindRules, st.blindRuleName);
         st.viaRule = {
           ok: true,
           path: hit.path,
@@ -1863,9 +1981,18 @@ function bgaPushApplyHistory(st) {
 // params 是写的时候用的那组尺寸（viaDrill / viaDiameter / trackWidth），重做要按它写回去。
 function bgaWriteItem(params, it, toMil, acc) {
   var via;
+  // 过孔类型按网络给：盲埋孔（1）必须带板子里已有的盲埋孔规则名，通孔（0）不带。
+  var blind = !!(params.netViaType && params.netViaType[it.net] === 'blind');
+  var ruleName = blind ? (params.blindRuleName || '') : '';
+  if (blind && !ruleName) {
+    // 选了盲埋孔却没有任何规则：宁可不写，也不能写成一个没有层定义的"盲埋孔"。
+    acc.viaFail++;
+    acc.blindNoRule = (acc.blindNoRule || 0) + 1;
+    return Promise.resolve();
+  }
   try {
     via = eda.pcb_PrimitiveVia.create(it.net, toMil(it.via.x), toMil(it.via.y),
-      toMil(params.viaDrill), toMil(params.viaDiameter));
+      toMil(params.viaDrill), toMil(params.viaDiameter), blind ? 1 : 0, blind ? ruleName : null);
   } catch (e) {
     // 同步抛（接口缺失/参数被拒）与异步 reject 等价：这一项记失败，继续下一项。
     acc.viaFail++;
@@ -1950,11 +2077,20 @@ function bgaApply() {
 
   var toMil = function (v) { return eda.sys_Unit.mmToMil(v); };
   var acc = { viaOk: 0, lineOk: 0, viaFail: 0, lineFail: 0, viaIds: [], lineIds: [], items: [] };
-  // 写的时候用哪组参数要记下来：重做按当时的尺寸写回去，而不是按"现在的"参数。
-  var params = { viaDrill: st.params.viaDrill, viaDiameter: st.params.viaDiameter, trackWidth: st.params.trackWidth };
+  // 写的时候用哪组参数要记下来：重做按当时的尺寸与过孔类型写回去，而不是按"现在的"参数。
+  var typeMap = {};
+  var srcTypes = st.netViaType || {};
+  for (var tk in srcTypes) {
+    if (Object.prototype.hasOwnProperty.call(srcTypes, tk) && srcTypes[tk] === 'blind') { typeMap[tk] = 'blind'; }
+  }
+  var params = {
+    viaDrill: st.params.viaDrill, viaDiameter: st.params.viaDiameter, trackWidth: st.params.trackWidth,
+    netViaType: typeMap, blindRuleName: st.blindRuleName || ''
+  };
   return bgaWriteBatch(params, list, toMil, acc).then(function () {
     var failed = acc.viaFail + acc.lineFail;
     var msg = '已生成 ' + acc.viaOk + ' 个过孔、' + acc.lineOk + ' 段短线' + (failed ? '，失败 ' + failed : '');
+    if (acc.blindNoRule) { msg += '（' + acc.blindNoRule + ' 个盲埋孔没有可用的盲埋孔规则，未写入）'; }
     bgaToast(msg, failed ? 'warn' : 'success');
     bgaLogLine('[bga-fanout] 写入结果：' + msg +
       '（计划 ' + items.length + ' 项，跳过冲突 ' + (items.length - list.length) + ' 项）');
@@ -2134,7 +2270,8 @@ function bgaRedoLastApply() {
     return Promise.resolve();
   }
   var params = redo.params || {
-    viaDrill: st.params.viaDrill, viaDiameter: st.params.viaDiameter, trackWidth: st.params.trackWidth
+    viaDrill: st.params.viaDrill, viaDiameter: st.params.viaDiameter, trackWidth: st.params.trackWidth,
+    netViaType: {}, blindRuleName: ''
   };
   var toMil = function (v) { return eda.sys_Unit.mmToMil(v); };
   var acc = { viaOk: 0, lineOk: 0, viaFail: 0, lineFail: 0, viaIds: [], lineIds: [], items: [] };
@@ -2176,6 +2313,8 @@ function bgaInstallActions() {
     apply: bgaApply,
     undoLast: bgaUndoLastApply,
     redoLast: bgaRedoLastApply,
+    setNetViaType: bgaSetNetViaType,
+    setBlindRule: bgaSetBlindRule,
     lowerRule: bgaLowerRuleToParams,
     writeRule: bgaWriteViaRule,
     recommend: bgaRecommendParams,

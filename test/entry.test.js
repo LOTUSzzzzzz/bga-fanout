@@ -231,8 +231,8 @@ function newEda(cfg) {
   // 这样"同时在飞"的条数才有意义（同步 resolve 会让并发度永远等于批大小）。
   // cfg.viaFailNets / cfg.lineFailNets：命中这些网络的 create 直接 reject，模拟单条失败。
   eda.pcb_PrimitiveVia = {
-    create: function (net, x, y, drill, dia) {
-      calls.vias.push({ net: net, x: x, y: y, drill: drill, dia: dia });
+    create: function (net, x, y, drill, dia, viaType, blindName) {
+      calls.vias.push({ net: net, x: x, y: y, drill: drill, dia: dia, viaType: viaType, blindName: blindName });
       viaPeak.now++;
       if (viaPeak.now > viaPeak.max) { viaPeak.max = viaPeak.now; }
       const seq = calls.vias.length;
@@ -2113,6 +2113,193 @@ async function main() {
     const html = fs.readFileSync(path.join(root, 'iframe', 'fanout.html'), 'utf8');
     assert.ok(html.indexOf('<title>' + NAME + '</title>') >= 0, '弹窗 <title>');
     assert.ok(html.indexOf('BGA 自动扇出') < 0, '弹窗里还留着旧名字');
+  });
+
+  // ============ 焊盘属性与按网络选过孔类型 ============
+
+  // 3x3：P0 矩形（圆角 25%、旋转 90°、顶层），其余圆形；P1 底层，P2 多层。
+  function makeAttrPins() {
+    return makeGridPins(3).map(function (p, i) {
+      return Object.assign({}, p, {
+        pad: i === 0 ? ['RECT', 15.3543, 7.874, 25] : ['ELLIPSE', 15.3543, 15.3543],
+        layer: i === 1 ? 2 : (i === 2 ? 12 : 1),
+        rotation: i === 0 ? 90 : 0
+      });
+    });
+  }
+  function makeBlindRules() {
+    return makeRuleConfig({ blinds: { content: [
+      { name: 'L1-L2', staLayerId: 1, endLayerId: 15, viaSizeRule: 'r1' },
+      { name: 'L2-L3', staLayerId: 15, endLayerId: 16, viaSizeRule: 'r1' }
+    ] } });
+  }
+
+  await test('bgaLoadComponent：读出焊盘的层 / 形状 / 宽高 / 圆角 / 旋转', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeAttrPins() });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const pads = fake.eda.__bgaFanout.pads;
+    assert.strictEqual(pads[0].shape, 'RECT');
+    assert.strictEqual(pads[0].layer, 1);
+    assert.strictEqual(pads[0].corner, 25);
+    assert.strictEqual(pads[0].rotation, 90);
+    assert.ok(Math.abs(pads[0].width - 0.39) < 1e-6, 'width=' + pads[0].width);
+    assert.ok(Math.abs(pads[0].height - 0.2) < 1e-6, 'height=' + pads[0].height);
+    assert.strictEqual(pads[1].shape, 'ELLIPSE');
+    assert.strictEqual(pads[1].layer, 2);
+    assert.strictEqual(pads[1].corner, null, '圆形没有圆角');
+    assert.strictEqual(pads[2].layer, 12);
+    // 半径仍按原来的算法：几何不能因为多了属性而变
+    assert.ok(Math.abs(pads[1].r - PAD_MIL * MIL2MM / 2) < 1e-9, 'r=' + pads[1].r);
+  });
+
+  await test('bgaLoadComponent：pin 没有平铺字段时，位置 / 编号 / 网络 / 层 / 形状 / 旋转退回 getState_*', async function () {
+    const pins = makeGridPins(3).map(function (p) {
+      return {
+        getState_PrimitiveId: function () { return 'id_' + p.padNumber; },
+        getState_X: function () { return p.x; },
+        getState_Y: function () { return p.y; },
+        getState_PadNumber: function () { return p.padNumber; },
+        getState_Net: function () { return p.net; },
+        getState_Layer: function () { return 12; },
+        getState_Pad: function () { return ['OVAL', 15.3543, 7.874]; },
+        getState_Rotation: function () { return 45; }
+      };
+    });
+    const { ctx, fake } = load({ frame: 'show', pins: pins });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const pads = fake.eda.__bgaFanout.pads;
+    assert.strictEqual(pads.length, 9);
+    assert.strictEqual(pads[0].number, 'P0');
+    assert.strictEqual(pads[0].net, 'SIG_0_0');
+    assert.strictEqual(pads[0].primitiveId, 'id_P0');
+    assert.ok(Math.abs(pads[0].x - 1000 * MIL2MM) < 1e-9, 'x=' + pads[0].x);
+    assert.strictEqual(pads[0].shape, 'OVAL');
+    assert.strictEqual(pads[0].layer, 12);
+    assert.strictEqual(pads[0].rotation, 45);
+    assert.strictEqual(pads[0].corner, null);
+    assert.ok(Math.abs(pads[0].width - 0.39) < 1e-6 && Math.abs(pads[0].height - 0.2) < 1e-6);
+  });
+
+  await test('bgaReadViaRule：读出板子的盲埋孔规则，默认选中第一条', async function () {
+    const { ctx, fake } = load({ frame: 'show', ruleConfig: makeBlindRules() });
+    const rule = ctx.bgaReadViaRule();
+    assert.strictEqual(rule.ok, true);
+    const st = fake.eda.__bgaFanout;
+    // Array.from 在测试这一侧建数组：沙箱里的 .map 返回的是另一个 realm 的数组，deepStrictEqual 会挑原型。
+    const rules = Array.from(st.blindRules, function (r) {
+      return { name: r.name, startLayer: r.startLayer, endLayer: r.endLayer };
+    });
+    assert.deepStrictEqual(rules, [
+      { name: 'L1-L2', startLayer: 1, endLayer: 15 },
+      { name: 'L2-L3', startLayer: 15, endLayer: 16 }
+    ]);
+    assert.strictEqual(st.blindRuleName, 'L1-L2');
+  });
+
+  await test('bgaReadViaRule：板子没有盲埋孔规则 / 读不到规则 -> 空清单、没有选中的规则', async function () {
+    const plain = load({ frame: 'show', ruleConfig: makeRuleConfig() });
+    plain.ctx.bgaReadViaRule();
+    assert.strictEqual(plain.fake.eda.__bgaFanout.blindRules.length, 0);
+    assert.strictEqual(plain.fake.eda.__bgaFanout.blindRuleName, '');
+    const none = load({ frame: 'show', noDrcApi: true });
+    none.ctx.bgaReadViaRule();
+    assert.strictEqual(none.fake.eda.__bgaFanout.blindRules.length, 0);
+    assert.strictEqual(none.fake.eda.__bgaFanout.blindRuleName, '');
+    // 残缺条目（没有名字 / 起止层相同）不算规则
+    const junk = load({ frame: 'show', ruleConfig: makeRuleConfig({ blinds: { content: [
+      { staLayerId: 1, endLayerId: 15 }, { name: 'X', staLayerId: 3, endLayerId: 3 }, { name: 'OK', staLayerId: 1, endLayerId: 15 }
+    ] } }) });
+    junk.ctx.bgaReadViaRule();
+    assert.deepStrictEqual(Array.from(junk.fake.eda.__bgaFanout.blindRules, function (r) { return r.name; }), ['OK']);
+  });
+
+  await test('bgaSetNetViaType：按网络记过孔类型（只存盲埋孔）；板子没有规则时不接受盲埋孔', async function () {
+    const { ctx, fake } = await loadPlanned({ ruleConfig: makeBlindRules() });
+    const st = fake.eda.__bgaFanout;
+    ctx.bgaSetNetViaType({ SIG_0_0: 'blind', SIG_0_1: 'through', SIG_0_2: 'blind' });
+    assert.deepStrictEqual(Object.keys(st.netViaType).sort(), ['SIG_0_0', 'SIG_0_2']);
+    assert.strictEqual(st.netViaType.SIG_0_0, 'blind');
+    ctx.bgaSetNetViaType({ SIG_0_0: 'through' });
+    assert.deepStrictEqual(Object.keys(st.netViaType), []);
+    const noRule = await loadPlanned({});
+    noRule.ctx.bgaSetNetViaType({ SIG_0_0: 'blind' });
+    assert.deepStrictEqual(Object.keys(noRule.fake.eda.__bgaFanout.netViaType), []);
+  });
+
+  await test('bgaSetNetViaType：换器件后清空', async function () {
+    const { ctx, fake } = await loadPlanned({ ruleConfig: makeBlindRules() });
+    ctx.bgaSetNetViaType({ SIG_0_0: 'blind' });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_2' });
+    assert.deepStrictEqual(Object.keys(fake.eda.__bgaFanout.netViaType), []);
+  });
+
+  await test('bgaSetBlindRule：只能选板子里已有的规则', async function () {
+    const { ctx, fake } = await loadPlanned({ ruleConfig: makeBlindRules() });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.blindRuleName, 'L1-L2');
+    ctx.bgaSetBlindRule('L2-L3');
+    assert.strictEqual(st.blindRuleName, 'L2-L3');
+    ctx.bgaSetBlindRule('不存在');
+    assert.strictEqual(st.blindRuleName, 'L2-L3');
+  });
+
+  await test('bgaInstallActions：安装 setNetViaType / setBlindRule', function () {
+    const { ctx } = load({ frame: 'show' });
+    const actions = ctx.bgaInstallActions();
+    assert.strictEqual(actions.setNetViaType, ctx.bgaSetNetViaType);
+    assert.strictEqual(actions.setBlindRule, ctx.bgaSetBlindRule);
+  });
+
+  await test('bgaApply：A 网络通孔、B 网络盲埋孔、C 网络通孔 -> viaType 与盲埋孔规则名按网络给', async function () {
+    const { ctx, fake } = await loadPlanned({ ruleConfig: makeBlindRules() });
+    ctx.bgaSetNetViaType({ SIG_0_0: 'through', SIG_0_1: 'blind', SIG_0_2: 'through' });
+    ctx.bgaSetBlindRule('L2-L3');
+    await ctx.bgaApply();
+    assert.strictEqual(fake.calls.vias.length, 9);
+    const byNet = {};
+    fake.calls.vias.forEach(function (v) { byNet[v.net] = v; });
+    assert.strictEqual(byNet.SIG_0_0.viaType, 0);
+    assert.strictEqual(byNet.SIG_0_0.blindName, null);
+    assert.strictEqual(byNet.SIG_0_1.viaType, 1);
+    assert.strictEqual(byNet.SIG_0_1.blindName, 'L2-L3');
+    assert.strictEqual(byNet.SIG_0_2.viaType, 0);
+    assert.strictEqual(byNet.SIG_0_2.blindName, null);
+  });
+
+  await test('bgaApply：选了盲埋孔但没有可用的盲埋孔规则 -> 这些球不写、toast 说明，其余照写', async function () {
+    const { ctx, fake, st } = await loadPlanned({});
+    st.netViaType = { SIG_0_1: 'blind' };   // 规则读不到之后残留的选择
+    st.blindRuleName = '';
+    await ctx.bgaApply();
+    assert.strictEqual(fake.calls.vias.length, 8);
+    assert.ok(fake.calls.vias.every(function (v) { return v.net !== 'SIG_0_1'; }));
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('盲埋孔') >= 0 && last.msg.indexOf('1') >= 0, last.msg);
+    assert.strictEqual(last.type, 'warn');
+  });
+
+  await test('重做按撤销时的那组过孔类型写回（撤销之后改了类型也不受影响）', async function () {
+    const { ctx, fake } = await loadPlanned({ ruleConfig: makeBlindRules() });
+    ctx.bgaSetNetViaType({ SIG_0_1: 'blind' });
+    await ctx.bgaApply();
+    await ctx.bgaUndoLastApply();
+    await settle();
+    ctx.bgaSetNetViaType({ SIG_0_1: 'through', SIG_0_2: 'blind' });
+    await ctx.bgaRedoLastApply();
+    await settle();
+    const redone = fake.calls.vias.slice(9);
+    const v1 = redone.filter(function (v) { return v.net === 'SIG_0_1'; })[0];
+    const v2 = redone.filter(function (v) { return v.net === 'SIG_0_2'; })[0];
+    assert.strictEqual(v1.viaType, 1);
+    assert.strictEqual(v1.blindName, 'L1-L2');
+    assert.strictEqual(v2.viaType, 0);
+  });
+
+  await test('bgaUpdatePlanWarning：有网络用盲埋孔时给一条 HDI 提示', async function () {
+    const { ctx, st } = await loadPlanned({ ruleConfig: makeBlindRules() });
+    assert.ok(!st.warning || st.warning.indexOf('盲埋孔') < 0, String(st.warning));
+    ctx.bgaSetNetViaType({ SIG_0_0: 'blind', SIG_0_1: 'blind' });
+    assert.ok(st.warning.indexOf('盲埋孔') >= 0 && st.warning.indexOf('L1-L2') >= 0 && st.warning.indexOf('2') >= 0, String(st.warning));
   });
 
   // ============ Task 10：设计规则（过孔）============

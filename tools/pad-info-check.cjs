@@ -1,0 +1,296 @@
+/* 焊盘显示 / 选中属性行 / 按网络选过孔类型的渲染检查（Edge + 假 state）。
+ *
+ *   A. 预览里的焊盘按外形画，并显示编号与网络（截图人工看）
+ *   B. 单击焊盘 -> 顶部属性行：焊盘 → 层 → 网络 → 形状 → 宽 → 高 →（矩形）圆角；
+ *      网络只显示四位、悬浮看全名，无网络写"网络无"；点空白取消选中
+ *   C. 网络行的过孔类型下拉与盲埋孔规则下拉：有规则才可选，改动回调沙箱
+ * 任一断言失败 exitCode = 1；PADINFO_SHOT=1 时把截图存到系统临时目录。
+ *
+ * 运行：node tools\pad-info-check.cjs
+ */
+var os = require('os');
+var path = require('path');
+var chromium = require('E:/deepseek harness/lceda-tests/node_modules/playwright').chromium;
+
+var ROOT = path.join(__dirname, '..');
+var HTML = 'file:///' + ROOT.replace(/\\/g, '/').replace(/ /g, '%20') + '/iframe/fanout.html';
+var WIDTH = 1090;
+var HEIGHT = 660;
+
+var COLS = 4;
+var ROWS = 4;
+var PITCH = 0.8;
+
+// 左上角一颗一颗来：圆形 / 矩形 / 长圆形 / 底层圆 / 多层圆。
+var SPEC = [
+  { shape: 'ELLIPSE', w: 0.5, h: 0.5, layer: 1, corner: null, rotation: 0, net: 'NET_LONG_NAME_01' },
+  { shape: 'RECT', w: 0.5, h: 0.3, layer: 1, corner: 25, rotation: 0, net: 'N2' },
+  { shape: 'OVAL', w: 0.6, h: 0.3, layer: 1, corner: null, rotation: 90, net: '' },
+  { shape: 'ELLIPSE', w: 0.4, h: 0.4, layer: 2, corner: null, rotation: 0, net: 'GND' }
+];
+
+function buildState() {
+  var pads = [];
+  var items = [];
+  var netClasses = {};
+  var allowedNets = {};
+  for (var r = 0; r < ROWS; r++) {
+    for (var c = 0; c < COLS; c++) {
+      var i = r * COLS + c;
+      var sp = SPEC[i] || { shape: 'ELLIPSE', w: 0.5, h: 0.5, layer: 12, corner: null, rotation: 0, net: 'NET_' + r + '_' + c };
+      var number = 'A' + (i + 1);
+      var x = c * PITCH;
+      var y = -r * PITCH;
+      pads.push({
+        number: number, x: x, y: y, net: sp.net, r: Math.min(sp.w, sp.h) / 2,
+        width: sp.w, height: sp.h, layer: sp.layer, shape: sp.shape, corner: sp.corner, rotation: sp.rotation
+      });
+      netClasses[sp.net] = sp.net === 'GND' ? 'ground' : (sp.net === '' ? 'none' : 'signal');
+      allowedNets[sp.net] = sp.net !== 'GND' && sp.net !== '';
+      if (sp.net !== 'GND' && sp.net !== '') {
+        items.push({
+          number: number, net: sp.net, pad: { x: x, y: y },
+          via: { x: x + 0.4, y: y + 0.4, r: 0.2, net: sp.net },
+          trace: { x1: x, y1: y, x2: x + 0.4, y2: y + 0.4, width: 0.15, net: sp.net }
+        });
+      }
+    }
+  }
+  return {
+    phase: 'loaded',
+    component: { primitiveId: 'comp_1', designator: 'U1' },
+    pads: pads,
+    array: { ok: true, cols: COLS, rows: ROWS, pitch: PITCH },
+    plan: { items: items, conflicts: [], skipped: { power: 1, none: 1, deselected: 0 } },
+    params: {
+      viaDrill: 0.2, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15,
+      direction: 'ne', skipPower: true, skipNC: true, allowSkipConflict: false
+    },
+    paramsDirty: false,
+    recommend: { ok: true, mode: 'dogbone', params: null, gaps: null, notes: [] },
+    netClasses: netClasses,
+    allowedNets: allowedNets,
+    netsDirty: false,
+    warning: null,
+    vipNotes: [],
+    viaRule: { ok: false },
+    ruleCheck: null,
+    error: null,
+    version: '0.4.2',
+    blindRules: [],
+    blindRuleName: '',
+    netViaType: {},
+    lastApply: null,
+    redoStack: [],
+    revision: 7
+  };
+}
+
+function check(label, ok, detail) {
+  console.log((ok ? 'PASS' : 'FAIL') + '  ' + label + (detail ? '  [' + detail + ']' : ''));
+  return !!ok;
+}
+
+(async function () {
+  var browser = await chromium.launch({ channel: 'msedge' });
+  var page = await browser.newPage({ viewport: { width: WIDTH, height: HEIGHT } });
+  var calls = [];
+  await page.addInitScript(function (st) {
+    var noop = function () {};
+    st.actions = {
+      pick: noop, cancelPick: noop, setParams: noop, setNets: noop, highlight: noop,
+      apply: noop, undoLast: noop, redoLast: noop, recommend: noop,
+      lowerRule: noop, writeRule: noop, resize: noop, locate: function () { return true; },
+      setNetViaType: function (m) { window.__calls.push('setNetViaType:' + JSON.stringify(m)); st.netViaType = m; st.revision++; },
+      setBlindRule: function (n) { window.__calls.push('setBlindRule:' + n); st.blindRuleName = n; st.revision++; }
+    };
+    window.__calls = [];
+    var eda = { __bgaFanout: st, __bgaFanoutAlive: Date.now() };
+    window._EXTAPI_SCRIPT_SPACES_ = { '7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b': { eda: eda } };
+    setInterval(function () { eda.__bgaFanoutAlive = Date.now(); }, 200);
+  }, buildState());
+  await page.goto(HTML);
+  await page.waitForTimeout(1000);
+
+  var st = buildState();
+  var allOk = true;
+
+  // 画布坐标变换与 draw() 同一套算法，用来算每颗焊盘在屏幕上的位置。
+  var box = await page.evaluate(function () {
+    var r = document.querySelector('#canvasWrap').getBoundingClientRect();
+    return { left: r.left, top: r.top, w: Math.floor(r.width), h: Math.floor(r.height) };
+  });
+  // 取景范围：焊盘取外接圆，计划里的过孔也算进去（与 draw() 同一套算法）。
+  var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  function grow(x, y, r) {
+    if (x - r < minX) { minX = x - r; }
+    if (x + r > maxX) { maxX = x + r; }
+    if (y - r < minY) { minY = y - r; }
+    if (y + r > maxY) { maxY = y + r; }
+  }
+  st.pads.forEach(function (p) { grow(p.x, p.y, Math.max(p.width, p.height, p.r * 2) / 2); });
+  st.plan.items.forEach(function (it) { grow(it.via.x, it.via.y, it.via.r); });
+  var margin = 26;
+  var spanX = Math.max(maxX - minX, 1e-6);
+  var spanY = Math.max(maxY - minY, 1e-6);
+  var s = Math.min((box.w - margin * 2) / spanX, (box.h - margin * 2) / spanY);
+  var ox = (box.w - spanX * s) / 2;
+  var oy = (box.h - spanY * s) / 2;
+  function pos(i) {
+    var p = st.pads[i];
+    return { x: box.left + ox + (p.x - minX) * s, y: box.top + box.h - (oy + (p.y - minY) * s) };
+  }
+
+  console.log('\n=== A. 取景 ===');
+  var clipped = st.pads.filter(function (p, i) {
+    var c = pos(i);
+    var r = Math.max(p.width, p.height) / 2 * s;
+    return c.x - r < box.left - 0.5 || c.x + r > box.left + box.w + 0.5 ||
+      c.y - r < box.top - 0.5 || c.y + r > box.top + box.h + 0.5;
+  });
+  allOk = check('焊盘完整落在画布内（不被边缘裁掉）', clipped.length === 0,
+    clipped.length ? '被裁的焊盘：' + clipped.map(function (p) { return p.number; }).join(',') : 's=' + s.toFixed(1) + ' px/mm') && allOk;
+  var viaOut = st.plan.items.filter(function (it) {
+    var vx = box.left + ox + (it.via.x - minX) * s;
+    var vy = box.top + box.h - (oy + (it.via.y - minY) * s);
+    var r = it.via.r * s;
+    return vx - r < box.left - 0.5 || vx + r > box.left + box.w + 0.5 || vy - r < box.top - 0.5 || vy + r > box.top + box.h + 0.5;
+  });
+  allOk = check('过孔完整落在画布内', viaOut.length === 0, '越界 ' + viaOut.length + ' 个') && allOk;
+  function info() {
+    return page.evaluate(function () {
+      var box = document.querySelector('#padInfo');
+      var items = Array.prototype.map.call(box.querySelectorAll('.pi'), function (sp) {
+        var b = sp.querySelector('b');
+        return sp.textContent.replace(/\s+$/, '').split(' ')[0] + '|' + b.textContent + (b.title ? '(' + b.title + ')' : '');
+      });
+      return { display: getComputedStyle(box).display, items: items };
+    });
+  }
+
+  console.log('\n=== B. 单击选中与属性行 ===');
+  var before = await info();
+  allOk = check('没选中时属性行不显示', before.display === 'none', 'display=' + before.display) && allOk;
+
+  await page.mouse.click(pos(0).x, pos(0).y);
+  await page.waitForTimeout(150);
+  var a1 = await info();
+  allOk = check('圆形 / 顶层 / 长网络：顺序与内容',
+    a1.display !== 'none' && a1.items.join(',') === '焊盘|A1,层|顶层,网络|NET_(NET_LONG_NAME_01),形状|圆形,宽|0.5 mm,高|0.5 mm',
+    a1.items.join(',')) && allOk;
+
+  await page.mouse.click(pos(1).x, pos(1).y);
+  await page.waitForTimeout(150);
+  var a2 = await info();
+  allOk = check('矩形：多一个圆角；短网络不截断',
+    a2.items.join(',') === '焊盘|A2,层|顶层,网络|N2,形状|矩形,宽|0.5 mm,高|0.3 mm,圆角|25%',
+    a2.items.join(',')) && allOk;
+
+  await page.mouse.click(pos(2).x, pos(2).y);
+  await page.waitForTimeout(150);
+  var a3 = await info();
+  allOk = check('长圆形 / 无网络：写"网络无"，没有圆角',
+    a3.items.join(',') === '焊盘|A3,层|顶层,网络|网络无,形状|长圆形,宽|0.6 mm,高|0.3 mm',
+    a3.items.join(',')) && allOk;
+
+  await page.mouse.click(pos(3).x, pos(3).y);
+  await page.waitForTimeout(150);
+  var a4 = await info();
+  allOk = check('底层焊盘：层显示"底层"',
+    a4.items[1] === '层|底层', a4.items.join(',')) && allOk;
+
+  await page.mouse.click(pos(4).x, pos(4).y);
+  await page.waitForTimeout(150);
+  var a5 = await info();
+  allOk = check('多层焊盘：层显示"多层"', a5.items[1] === '层|多层', a5.items.join(',')) && allOk;
+
+  // 换单位：尺寸跟着换算
+  await page.selectOption('#pUnit', 'mil');
+  await page.waitForTimeout(400);
+  var a6 = await info();
+  allOk = check('换到 mil 后宽高跟着换算', a6.items[4] === '宽|19.69 mil' && a6.items[5] === '高|19.69 mil', a6.items.join(',')) && allOk;
+  await page.selectOption('#pUnit', 'mm');
+  await page.waitForTimeout(400);
+
+  // 属性行与器件统计在同一行
+  var sameRow = await page.evaluate(function () {
+    var a = document.querySelector('#sDev').getBoundingClientRect();
+    var b = document.querySelector('#padInfo').getBoundingClientRect();
+    return { aTop: a.top, aBottom: a.bottom, bTop: b.top, bBottom: b.bottom, aRight: a.right, bLeft: b.left };
+  });
+  allOk = check('属性行与器件属性同一行（在器件统计之后）',
+    Math.abs(sameRow.aTop - sameRow.bTop) < 12 && sameRow.bLeft >= sameRow.aRight - 1,
+    JSON.stringify(sameRow)) && allOk;
+
+  // 点空白（A1 与 A2 之间的空隙）：取消选中
+  await page.mouse.click((pos(0).x + pos(1).x) / 2, pos(0).y);
+  await page.waitForTimeout(150);
+  var blank = await info();
+  allOk = check('点空白取消选中', blank.display === 'none', 'display=' + blank.display) && allOk;
+
+  console.log('\n=== C. 按网络选过孔类型 ===');
+  var noRule = await page.evaluate(function () {
+    return {
+      ruleBox: getComputedStyle(document.querySelector('#viaRuleBox')).display,
+      hint: document.querySelector('#blindHint').textContent,
+      disabled: Array.prototype.every.call(document.querySelectorAll('#netList select.vt'), function (s) { return s.disabled; }),
+      count: document.querySelectorAll('#netList select.vt').length
+    };
+  });
+  allOk = check('没有盲埋孔规则：规则下拉隐藏、给提示、类型下拉全禁用',
+    noRule.ruleBox === 'none' && noRule.hint.indexOf('盲埋孔') >= 0 && noRule.disabled && noRule.count > 0,
+    JSON.stringify(noRule)) && allOk;
+
+  await page.evaluate(function () {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    st.blindRules = [{ name: 'L1-L2', startLayer: 1, endLayer: 15 }, { name: 'L2-L3', startLayer: 15, endLayer: 16 }];
+    st.blindRuleName = 'L1-L2';
+    st.revision++;
+  });
+  await page.waitForTimeout(500);
+  var withRule = await page.evaluate(function () {
+    return {
+      ruleBox: getComputedStyle(document.querySelector('#viaRuleBox')).display,
+      options: Array.prototype.map.call(document.querySelectorAll('#blindRule option'), function (o) { return o.value; }),
+      enabled: Array.prototype.every.call(document.querySelectorAll('#netList select.vt'), function (s) { return !s.disabled; }),
+      btns: getComputedStyle(document.querySelector('#viaTypeBtns')).display
+    };
+  });
+  allOk = check('有盲埋孔规则：规则下拉列出规则、类型下拉可选、批量按钮出现',
+    withRule.ruleBox !== 'none' && withRule.options.join(',') === 'L1-L2,L2-L3' && withRule.enabled && withRule.btns !== 'none',
+    JSON.stringify(withRule)) && allOk;
+
+  await page.selectOption('#blindRule', 'L2-L3');
+  await page.waitForTimeout(400);
+  await page.selectOption('#netList select.vt[data-net="NET_LONG_NAME_01"]', 'blind');
+  await page.waitForTimeout(400);
+  calls = await page.evaluate(function () { return window.__calls; });
+  allOk = check('改规则与网络类型都回调沙箱',
+    calls.join('|') === 'setBlindRule:L2-L3|setNetViaType:{"NET_LONG_NAME_01":"blind"}', calls.join('|')) && allOk;
+  await page.click('#viaAllBlind');
+  await page.waitForTimeout(400);
+  await page.click('#viaAllThrough');
+  await page.waitForTimeout(400);
+  calls = await page.evaluate(function () { return window.__calls; });
+  allOk = check('批量按钮：全部盲埋孔再全部通孔',
+    calls[calls.length - 2].indexOf('setNetViaType:{') === 0 && calls[calls.length - 2].indexOf('"NET_LONG_NAME_01":"blind"') > 0 &&
+    calls[calls.length - 1] === 'setNetViaType:{}', calls.slice(-2).join('|')) && allOk;
+
+  // 留一张"有规则 + 一个网络选了盲埋孔 + 选中一颗焊盘"的截图
+  await page.selectOption('#netList select.vt[data-net="NET_LONG_NAME_01"]', 'blind');
+  await page.waitForTimeout(400);
+  await page.mouse.click(pos(1).x, pos(1).y);
+  await page.waitForTimeout(300);
+  if (process.env.PADINFO_SHOT === '1') {
+    var shot = path.join(os.tmpdir(), 'pad-info.png');
+    await page.screenshot({ path: shot });
+    console.log('  screenshot: ' + shot);
+  }
+
+  await browser.close();
+  console.log('\n' + (allOk ? 'ALL PASS' : 'SOME CHECKS FAILED'));
+  process.exitCode = allOk ? 0 : 1;
+})().catch(function (e) {
+  console.error('ERROR: ' + (e && e.stack ? e.stack : e));
+  process.exitCode = 1;
+});

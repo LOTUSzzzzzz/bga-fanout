@@ -23,7 +23,10 @@ for (let r = 0; r < N; r++) {
     const number = 'A' + (r * N + c + 1);
     const x = (c - 4) * PITCH;
     const y = (r - 4) * PITCH;
-    pads.push({ x: x, y: y, net: net, number: number, r: PAD_R });
+    pads.push({
+      x: x, y: y, net: net, number: number, r: PAD_R,
+      width: PAD_R * 2, height: PAD_R * 2, layer: 1, shape: 'ELLIPSE', corner: null, rotation: 0
+    });
     netClasses[net] = 'signal';
     allowedNets[net] = true;
     items.push({
@@ -57,6 +60,9 @@ const state = {
   ruleCheck: null,
   error: null,
   version: '0.4.2',
+  blindRules: [{ name: 'L1-L2', startLayer: 1, endLayer: 15 }],
+  blindRuleName: 'L1-L2',
+  netViaType: { NET_0_0: 'blind', NET_1_1: 'blind' },
   lastApply: { vias: items.map(function (it) { return 'via_' + it.number; }), lines: [], count: items.length, at: Date.now() },
   redoStack: [],
   revision: 7
@@ -73,7 +79,7 @@ const state = {
     st.actions = {
       pick: noop, cancelPick: noop, setParams: noop, setNets: noop, highlight: noop,
       apply: noop, undoLast: noop, redoLast: noop, recommend: noop,
-      lowerRule: noop, writeRule: noop, resize: noop,
+      lowerRule: noop, writeRule: noop, resize: noop, setNetViaType: noop, setBlindRule: noop,
       locate: function () { return true; }
     };
     const eda = { __bgaFanout: st, __bgaFanoutAlive: Date.now() };
