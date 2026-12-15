@@ -91,7 +91,8 @@
   #netList .netHead, #netList .netRow { display: grid; grid-template-columns: 20px 70px minmax(0, 1fr) 64px 120px; gap: 4px; align-items: center; }
   #netList .netHead { position: sticky; top: -10px; z-index: 2; background: #ffffff; color: #57606a; font-size: 11px; padding: 2px 0; border-bottom: 1px solid #d0d7de; }
   /* 行是 div 不是 label：点行只高亮这个网络的焊盘，不会顺手把勾选框切换掉。 */
-  #netList .netRow { padding: 2px 0; color: #1f2328; margin: 0; font-size: 12px; cursor: pointer; }
+  /* scroll-margin：点焊盘后把对应行滚进可视区时，留出吸顶表头与分组标题的位置，行不会藏在它们下面。 */
+  #netList .netRow { padding: 2px 0; color: #1f2328; margin: 0; font-size: 12px; cursor: pointer; scroll-margin-top: 46px; scroll-margin-bottom: 4px; }
   #netList .netRow.on { background: #eaf2ff; }
   #netList .netRow input { width: 16px; height: 16px; margin: 0; }
   #netList .netRow .pn { color: #57606a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1601,15 +1602,29 @@
     return best;
   }
 
+  // 点焊盘后把对应的网络行滚进可视区（只滚到刚好露出）。列表与参数列共用一个滚动条。
+  function revealNetRow(net) {
+    if (net === null || !el.netList.querySelectorAll) { return; }
+    var rows = el.netList.querySelectorAll('.netRow');
+    for (var i = 0; i < rows.length; i++) {
+      var raw = rows[i].getAttribute('data-net');
+      if (raw === null || decodeURIComponent(raw) !== net) { continue; }
+      if (typeof rows[i].scrollIntoView === 'function') { rows[i].scrollIntoView({ block: 'nearest' }); }
+      return;
+    }
+  }
+
   el.cv.addEventListener('click', function (ev) {
     var pos = canvasEventPos(ev);
     var st = state();
     var p = padAt(st, pos.x, pos.y);
     selectedPad = p ? String(p.number) : null;
-    if (!p) { hlNet = null; }   // 点空白：选中与网络高亮一起清掉
+    // 点焊盘：左边它所属的网络行也高亮（与"点网络行高亮焊盘"是同一份状态）；点空白则一起清掉。
+    hlNet = p ? netOf(p) : null;
     // 整份重画：属性行、画布、网络行的「高亮」样式必须一起变（只重画画布会留下过期的行样式）。
     lastRev = -1;
     render();
+    if (p) { revealNetRow(hlNet); }
   });
   el.cv.addEventListener('dblclick', function (ev) {
     var pos = canvasEventPos(ev);

@@ -7,6 +7,7 @@
  *   D. 一键生成盲埋孔规则：弹出对话框、列表可滚动、可切换分组、写入 / 取消
  *   E. 网络清单的表头、焊盘编号列、每行的盲埋孔层下拉、网络选择列宽度
  *   F. 点网络行：预览里这个网络的焊盘高亮，不影响勾选框；勾选框变大
+ *   G. 点预览里的焊盘：左边对应的网络行高亮，靠后的行自动滚进可视区
  * 任一断言失败 exitCode = 1；PADINFO_SHOT=1 时把截图存到系统临时目录。
  *
  * 运行：node tools\pad-info-check.cjs
@@ -533,6 +534,47 @@ function check(label, ok, detail) {
   var r5 = await rowState('N2');
   var h5 = await haloAt(1);
   allOk = check('点画布空白处：取消高亮', r5.on === false && isClear(h5), JSON.stringify(r5) + ' A2=' + h5.join(',')) && allOk;
+
+  console.log('\n=== G. 点焊盘高亮对应的网络行 ===');
+  await page.mouse.click((pos(0).x + pos(1).x) / 2, pos(0).y);   // 先清掉之前的高亮
+  await page.waitForTimeout(300);
+  var beforeG = await rowState('N2');
+  await page.mouse.click(pos(1).x, pos(1).y);   // A2 -> N2
+  await page.waitForTimeout(400);
+  var g1 = await rowState('N2');
+  var gh1 = await haloAt(1);
+  var gh0 = await haloAt(0);
+  // 被点的那颗焊盘同时带着「选中」的蓝色描边（3px），正好在取样点上：
+  // 那里是不透明的蓝色就算高亮（光晕填充色或描边色）。
+  function isBlue(px) { return px[3] === 255 && px[0] < 200 && px[2] >= 235; }
+  allOk = check('点焊盘：左边对应的网络行高亮，预览里这个网络的焊盘亮起',
+    g1.on === true && isBlue(gh1) && isClear(gh0), JSON.stringify(g1) + ' A2=' + gh1.join(',') + ' A1=' + gh0.join(',')) && allOk;
+  allOk = check('点焊盘不影响勾选框', g1.checked === beforeG.checked, 'before=' + beforeG.checked + ' after=' + g1.checked) && allOk;
+
+  // 点最后一颗焊盘（它的网络行在列表很下面）：要高亮并滚进可视区，且不藏在吸顶表头下面
+  await page.mouse.click(pos(15).x, pos(15).y);   // A16 -> NET_3_3
+  await page.waitForTimeout(500);
+  var g2 = await page.evaluate(function () {
+    var side = document.querySelector('#side');
+    var sRect = side.getBoundingClientRect();
+    var row = document.querySelector('#netList .netRow[data-net="NET_3_3"]');
+    var r = row.getBoundingClientRect();
+    var head = document.querySelector('#netList .netHead').getBoundingClientRect();
+    return {
+      on: row.className.indexOf('on') >= 0, top: r.top, bottom: r.bottom,
+      sideTop: sRect.top, sideBottom: sRect.bottom, headBottom: head.bottom, scrollTop: side.scrollTop
+    };
+  });
+  allOk = check('点靠后的焊盘：对应网络行高亮并滚进可视区（不藏在吸顶表头下面）',
+    g2.on === true && g2.scrollTop > 0 && g2.top >= g2.headBottom - 1 && g2.bottom <= g2.sideBottom + 1,
+    JSON.stringify(g2)) && allOk;
+  var g2b = await rowState('N2');
+  allOk = check('换成这颗焊盘后，之前那行不再高亮', g2b.on === false, JSON.stringify(g2b)) && allOk;
+
+  await page.mouse.click((pos(0).x + pos(1).x) / 2, pos(0).y);
+  await page.waitForTimeout(300);
+  var g3 = await rowState('NET_3_3');
+  allOk = check('点画布空白：网络行高亮取消', g3.on === false, JSON.stringify(g3)) && allOk;
 
   console.log('\n=== D. 一键生成盲埋孔规则 ===');
   await setBoard({ layerCount: 2 });
