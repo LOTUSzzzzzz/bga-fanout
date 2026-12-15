@@ -6,6 +6,7 @@
  *   C. 网络行的过孔类型下拉与盲埋孔规则下拉：下拉永远可点，层数 / 规则只影响提示
  *   D. 一键生成盲埋孔规则：弹出对话框、列表可滚动、可切换分组、写入 / 取消
  *   E. 网络清单的表头、焊盘编号列、每行的盲埋孔层下拉、网络选择列宽度
+ *   F. 点网络行：预览里这个网络的焊盘高亮，不影响勾选框；勾选框变大
  * 任一断言失败 exitCode = 1；PADINFO_SHOT=1 时把截图存到系统临时目录。
  *
  * 运行：node tools\pad-info-check.cjs
@@ -441,6 +442,97 @@ function check(label, ok, detail) {
   allOk = check('网络选择列加宽，参数列与画布宽度不变',
     Math.abs(widths.params - 244) < 1 && widths.nets >= 400 && Math.abs(widths.canvas - 552) < 1 && widths.vw === 1250,
     JSON.stringify(widths)) && allOk;
+
+  console.log('\n=== F. 点网络行高亮焊盘 ===');
+  // 先点一下画布空白处：清掉之前选中的焊盘，免得它的描边盖住高亮色
+  await page.mouse.click((pos(0).x + pos(1).x) / 2, pos(0).y);
+  await page.waitForTimeout(300);
+  function rowState(net) {
+    return page.evaluate(function (n) {
+      var row = document.querySelector('#netList .netRow[data-net="' + n + '"]');
+      var cb = row.querySelector('input');
+      var r = cb.getBoundingClientRect();
+      return { tag: row.tagName, on: row.className.indexOf('on') >= 0, checked: cb.checked, cbW: r.width, cbH: r.height };
+    }, net);
+  }
+  // 焊盘上沿外 3px 处的画布像素：高亮时是光晕色（191,212,255），平时是透明的
+  function haloAt(i) {
+    var c = pos(i);
+    var p = st.pads[i];
+    var rot = (p.rotation || 0) % 180;
+    var hh = (rot === 90) ? p.width / 2 : p.height / 2;
+    return page.evaluate(function (pt) {
+      var cv = document.querySelector('#cv');
+      var rect = cv.getBoundingClientRect();
+      var x = Math.round((pt.x - rect.left) * cv.width / rect.width);
+      var y = Math.round((pt.y - rect.top) * cv.height / rect.height);
+      var d = cv.getContext('2d').getImageData(x, y, 1, 1).data;
+      return [d[0], d[1], d[2], d[3]];
+    }, { x: c.x, y: c.y - hh * s - 3 });
+  }
+  function isHalo(px) { return px[0] === 191 && px[1] === 212 && px[2] === 255 && px[3] === 255; }
+  function isClear(px) { return px[3] === 0; }
+
+  var r0 = await rowState('N2');
+  allOk = check('行是 div（不是 label），勾选框放大到 16px',
+    r0.tag === 'DIV' && Math.abs(r0.cbW - 16) < 0.6 && Math.abs(r0.cbH - 16) < 0.6, JSON.stringify(r0)) && allOk;
+
+  await page.click('#netList .netRow[data-net="N2"] .nm');
+  await page.waitForTimeout(400);
+  var r1 = await rowState('N2');
+  var h1 = await haloAt(1);   // A2：N2
+  var h0 = await haloAt(0);   // A1：别的网络
+  allOk = check('点网络名：该行高亮、这个网络的焊盘在预览里亮起，别的网络不亮',
+    r1.on === true && isHalo(h1) && isClear(h0), JSON.stringify(r1) + ' A2=' + h1.join(',') + ' A1=' + h0.join(',')) && allOk;
+  allOk = check('点行不影响勾选框', r1.checked === r0.checked, 'before=' + r0.checked + ' after=' + r1.checked) && allOk;
+
+  await page.click('#netList .netRow[data-net="N2"] .pn');
+  await page.waitForTimeout(400);
+  var r2 = await rowState('N2');
+  var h2 = await haloAt(1);
+  allOk = check('再点同一行（点焊盘编号）：取消高亮，勾选框仍不变',
+    r2.on === false && isClear(h2) && r2.checked === r0.checked, JSON.stringify(r2) + ' A2=' + h2.join(',')) && allOk;
+
+  await page.click('#netList .netRow[data-net="NET_LONG_NAME_01"] .nm');
+  await page.waitForTimeout(400);
+  await page.click('#netList .netRow[data-net="N2"] .nm');
+  await page.waitForTimeout(400);
+  var ra = await rowState('NET_LONG_NAME_01');
+  var rb = await rowState('N2');
+  var ha = await haloAt(0);
+  var hb = await haloAt(1);
+  allOk = check('点另一行：换成新那一行高亮，旧的那行熄灭',
+    ra.on === false && rb.on === true && isClear(ha) && isHalo(hb), JSON.stringify([ra, rb]) + ' A1=' + ha.join(',') + ' A2=' + hb.join(',')) && allOk;
+  if (process.env.PADINFO_SHOT === '1') {
+    var shotHl = path.join(os.tmpdir(), 'pad-highlight.png');
+    await page.screenshot({ path: shotHl });
+    console.log('  screenshot: ' + shotHl);
+  }
+
+  await page.click('#netList .netRow[data-net="N2"] input');
+  await page.waitForTimeout(400);
+  var r3 = await rowState('N2');
+  var h3 = await haloAt(1);
+  allOk = check('点勾选框：只切换勾选，高亮不变',
+    r3.checked === !r0.checked && r3.on === true && isHalo(h3), JSON.stringify(r3)) && allOk;
+  await page.click('#netList .netRow[data-net="N2"] input');
+  await page.waitForTimeout(400);
+  var r3b = await rowState('N2');
+  allOk = check('再点勾选框：勾选恢复', r3b.checked === r0.checked && r3b.on === true, JSON.stringify(r3b)) && allOk;
+
+  await page.click('#netList .netRow[data-net="N2"] select.vt');
+  await page.waitForTimeout(300);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  var r4 = await rowState('N2');
+  allOk = check('点下拉：不高亮、不取消高亮、不碰勾选框',
+    r4.on === true && r4.checked === r0.checked, JSON.stringify(r4)) && allOk;
+
+  await page.mouse.click((pos(0).x + pos(1).x) / 2, pos(0).y);
+  await page.waitForTimeout(300);
+  var r5 = await rowState('N2');
+  var h5 = await haloAt(1);
+  allOk = check('点画布空白处：取消高亮', r5.on === false && isClear(h5), JSON.stringify(r5) + ' A2=' + h5.join(',')) && allOk;
 
   console.log('\n=== D. 一键生成盲埋孔规则 ===');
   await setBoard({ layerCount: 2 });

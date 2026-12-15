@@ -88,10 +88,12 @@
   #netList .grp { position: sticky; top: 0; background: #ffffff; color: #57606a; margin-top: 6px; padding: 2px 0; display: flex; gap: 6px; border-bottom: 1px solid #eaeef2; }
   #netList .grp .grp-sel { margin-left: auto; color: #8c959f; }
   /* 网络清单是一张表：勾选 | 焊盘编号 | 网络 | 过孔 | 盲埋孔层。表头与行用同一套列宽。 */
-  #netList .netHead, #netList .netRow { display: grid; grid-template-columns: 16px 70px minmax(0, 1fr) 64px 120px; gap: 4px; align-items: center; }
+  #netList .netHead, #netList .netRow { display: grid; grid-template-columns: 20px 70px minmax(0, 1fr) 64px 120px; gap: 4px; align-items: center; }
   #netList .netHead { position: sticky; top: -10px; z-index: 2; background: #ffffff; color: #57606a; font-size: 11px; padding: 2px 0; border-bottom: 1px solid #d0d7de; }
-  #netList .netRow { padding: 1px 0; color: #1f2328; margin: 0; font-size: 12px; }
-  #netList .netRow input { width: auto; }
+  /* 行是 div 不是 label：点行只高亮这个网络的焊盘，不会顺手把勾选框切换掉。 */
+  #netList .netRow { padding: 2px 0; color: #1f2328; margin: 0; font-size: 12px; cursor: pointer; }
+  #netList .netRow.on { background: #eaf2ff; }
+  #netList .netRow input { width: 16px; height: 16px; margin: 0; }
   #netList .netRow .pn { color: #57606a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #netList .netRow .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #side .netRow select { width: 100%; padding: 1px 2px; font-size: 11px; height: 20px; }
@@ -580,6 +582,14 @@
     el.blindGenBtn.disabled = !(st.actions && typeof st.actions.generateBlindRules === 'function');
 
     var groups = groupNets(st);
+    if (hlNet !== null) {
+      // 换器件 / 这个网络不在了：高亮跟着失效。
+      var hlExists = false;
+      CLASS_ORDER.forEach(function (cls) {
+        groups[cls].forEach(function (g) { if (g.net === hlNet) { hlExists = true; } });
+      });
+      if (!hlExists) { hlNet = null; }
+    }
     var allowed = st.allowedNets || {};
     var types = st.netViaType || {};
     var perNet = st.netBlindRule || {};
@@ -609,7 +619,8 @@
           optHtml += '<option value="' + esc(rules[oi].name) + '"' + (rules[oi].name === cur ? ' selected' : '') + '>' +
             esc(ruleOptionText(rules[oi])) + '</option>';
         }
-        html += '<label class="netRow"><input type="checkbox" data-net="' + encodeURIComponent(g.net) + '"' +
+        html += '<div class="netRow' + (g.net === hlNet ? ' on' : '') + '" data-net="' + encodeURIComponent(g.net) + '">' +
+                '<input type="checkbox" data-net="' + encodeURIComponent(g.net) + '" title="勾选 / 取消这个网络"' +
                 (allowed[g.net] === true ? ' checked' : '') + '>' +
                 '<span class="pn" title="' + esc(nums) + '">' + esc(nums) + '</span>' +
                 '<span class="nm" title="' + esc(g.net || '(未连接)') + '">' + esc(g.net || '(未连接)') + '</span>' +
@@ -617,7 +628,7 @@
                 '<option value="through"' + (isBlind ? '' : ' selected') + '>通孔</option>' +
                 '<option value="blind"' + (isBlind ? ' selected' : '') + '>盲埋孔</option></select>' +
                 '<select class="vr" data-net="' + encodeURIComponent(g.net) + '"' +
-                ((rules.length && canSetRule) ? '' : ' disabled') + '>' + optHtml + '</select></label>';
+                ((rules.length && canSetRule) ? '' : ' disabled') + '>' + optHtml + '</select></div>';
       });
     });
     el.netList.innerHTML = html || '<div class="emptyList">' + (st.pads && st.pads.length ? '无网络' : '等待读取器件…') + '</div>';
@@ -629,6 +640,21 @@
     Object.keys(allowed).forEach(function (n) { next[n] = allowed[n] === true; });
     return next;
   }
+
+  // 点网络行：高亮这个网络的焊盘（预览里亮起）。点在勾选框 / 下拉上不算 —— 那是控件自己的事。
+  el.netList.addEventListener('click', function (ev) {
+    var t = ev && ev.target;
+    if (!t || typeof t.closest !== 'function') { return; }
+    var tag = t.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'OPTION') { return; }
+    var row = t.closest('.netRow');
+    if (!row || typeof row.getAttribute !== 'function') { return; }
+    var raw = row.getAttribute('data-net');
+    if (raw === null) { return; }
+    hlNet = (hlNet === decodeURIComponent(raw)) ? null : decodeURIComponent(raw);
+    lastRev = -1;   // 本地状态变了：强制重画（行与画布一起）
+    render();
+  });
 
   el.netList.addEventListener('change', function (ev) {
     var target = ev.target;
@@ -1217,6 +1243,10 @@
 
   var lastView = null;   // draw() 最近一次的坐标变换，点击命中要用
   var selectedPad = null;   // 选中的焊盘号（字符串）；点空白 / 换器件就清掉
+  var hlNet = null;         // 点网络行高亮的网络；再点同一行 / 点画布空白就取消
+  // 高亮光晕的颜色（测试里按这个像素值取样）。
+  var NET_HL_FILL = '#bfd4ff';
+  var NET_HL_EDGE = '#1f6feb';
   // 焊盘画法照 PCB 画布：浅粉填充 + 紫灰描边，编号白字居中。
   var PAD_FILL = '#ffecec';
   var PAD_EDGE = '#c9a0ad';
@@ -1346,6 +1376,19 @@
       var w = Math.max(size.w * s, 2);
       var h = Math.max(size.h * s, 2);
       var bottom = p.layer === 2;
+      // 点网络行高亮：这个网络的焊盘外面垫一圈浅蓝光晕（画在焊盘下面，编号仍看得清）。
+      if (hlNet !== null && netOf(p) === hlNet) {
+        ctx.save();
+        ctx.translate(cx, cy);
+        if (p.rotation) { ctx.rotate(-p.rotation * Math.PI / 180); }
+        tracePadPath(ctx, p.shape, w + 12, h + 12, p.corner);
+        ctx.fillStyle = NET_HL_FILL;
+        ctx.fill();
+        ctx.strokeStyle = NET_HL_EDGE;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.restore();
+      }
       ctx.save();
       ctx.translate(cx, cy);
       if (p.rotation) { ctx.rotate(-p.rotation * Math.PI / 180); }
@@ -1563,8 +1606,10 @@
     var st = state();
     var p = padAt(st, pos.x, pos.y);
     selectedPad = p ? String(p.number) : null;
-    renderPadInfo(st);
-    draw(st);
+    if (!p) { hlNet = null; }   // 点空白：选中与网络高亮一起清掉
+    // 整份重画：属性行、画布、网络行的「高亮」样式必须一起变（只重画画布会留下过期的行样式）。
+    lastRev = -1;
+    render();
   });
   el.cv.addEventListener('dblclick', function (ev) {
     var pos = canvasEventPos(ev);
