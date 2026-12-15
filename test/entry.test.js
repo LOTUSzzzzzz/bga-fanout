@@ -555,7 +555,7 @@ async function main() {
     const open = fake.calls.iframe.filter(function (c) { return c[0] === 'open'; })[0];
     assert.ok(open, 'openIFrame 未被调用');
     assert.strictEqual(open[1], '/iframe/fanout.html');
-    assert.strictEqual(open[2], 820);
+    assert.strictEqual(open[2], 1090);   // 两列侧栏（参数 + 网络选择）+ 画布 552
     assert.strictEqual(open[3], 660);
     assert.strictEqual(open[4], 'bgaFanout');
     assert.strictEqual(open[5].title, '自定义BGA扇出');

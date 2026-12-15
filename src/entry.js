@@ -11,7 +11,7 @@ var BGA = {
   version: '0.4.2',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
-  width: 820,
+  width: 1090,   // 两列侧栏 538 + 画布 552
   height: 660,
   // 每次平台调用的超时兜底（ms）。真机上窗口销毁后 showIFrame 可能永不 settle，
   // 没有它整条开窗链会挂死，"点菜单毫无反应"就是这么来的。

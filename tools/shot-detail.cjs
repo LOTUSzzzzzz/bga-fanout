@@ -65,7 +65,7 @@ const state = {
 (async () => {
   fs.mkdirSync(path.dirname(out), { recursive: true });
   const browser = await chromium.launch({ channel: 'msedge' });
-  const page = await browser.newPage({ viewport: { width: 820, height: 660 } });
+  const page = await browser.newPage({ viewport: { width: 1090, height: 660 } });
   await page.addInitScript((st) => {
     // 动作必须在页面里建：addInitScript 的参数会被序列化，函数传不过去，
     // 少了它们「应用 / 撤销 / 重做」会被画成禁用。

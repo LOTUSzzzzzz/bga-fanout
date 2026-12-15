@@ -31,7 +31,11 @@
      所以 250ms 轮询永远不可能把藏起来的区块放回来。 */
   body.collapsed #main, body.collapsed #conflicts, body.collapsed #err, body.collapsed #stats { display: none !important; }
   #main { flex: 1; display: flex; min-height: 0; }
-  #side { width: 268px; padding: 10px 12px; border-right: 1px solid #d0d7de; overflow-y: auto; font-size: 13px; background: #ffffff; }
+  /* 两列侧栏（0.4.2）：参数列在左、网络选择列在右，两列共用 #side 的一个滚动条。
+     列宽用 flex 摊平：滚动条出现时两列各让出几个像素，不会冒出横向滚动条。 */
+  #side { width: 538px; padding: 10px 12px; border-right: 1px solid #d0d7de; overflow-y: auto; font-size: 13px; background: #ffffff; display: flex; align-items: flex-start; gap: 12px; }
+  #sideParams { flex: 1 1 0; min-width: 0; }
+  #sideNets { flex: 1 1 0; min-width: 0; padding-left: 12px; border-left: 1px solid #d0d7de; }
   #side label { display: block; margin: 8px 0 3px; color: #57606a; font-size: 12px; }
   #side input, #side select { width: 100%; background: #ffffff; color: #1f2328; border: 1px solid #d0d7de; border-radius: 4px; padding: 4px 6px; font-size: 13px; }
   #side input:focus, #side select:focus { outline: none; border-color: #5588ff; box-shadow: 0 0 0 2px rgba(85, 136, 255, .18); }
@@ -69,6 +73,11 @@
   #conflicts .hint { color: #8c959f; }
   /* 网络清单 */
   #netBox { margin-top: 12px; border-top: 1px solid #d0d7de; padding-top: 10px; }
+  /* 网络选择独占右列：不再需要与上方内容的分隔线，列表也不再自己滚动（共用 #side 的滚动条）。 */
+  #sideNets #netBox { margin-top: 0; border-top: none; padding-top: 0; }
+  #sideNets #netList { max-height: none; overflow: visible; }
+  /* 分组标题吸顶时要盖住 #side 的 10px 上内边距，否则它上面会露出一条滚过去的行。 */
+  #sideNets #netList .grp { top: -10px; }
   #netSearch { width: 100%; background: #ffffff; color: #1f2328; border: 1px solid #d0d7de; border-radius: 4px; padding: 4px 6px; font-size: 12px; }
   #netBtns { display: flex; gap: 6px; margin: 6px 0; }
   #netBtns button { flex: 1; padding: 3px 0; font-size: 12px; }
@@ -133,6 +142,7 @@
   </div>
   <div id="main">
     <div id="side">
+      <div id="sideParams">
       <label>单位</label>
       <select id="pUnit">
         <option value="mm">mm</option>
@@ -219,6 +229,8 @@
       <div class="row"><input id="pAllowSkip" type="checkbox"><span>允许跳过冲突球</span></div>
       <div class="row"><button id="recBtn" type="button" disabled>采用推荐参数</button></div>
       <div id="planWarn"></div>
+      </div>
+      <div id="sideNets">
       <div id="netBox">
         <label>网络选择</label>
         <input id="netSearch" placeholder="搜索网络">
@@ -227,6 +239,7 @@
           <button id="netNone" type="button">全不选</button>
         </div>
         <div id="netList"><div class="emptyList">等待读取器件…</div></div>
+      </div>
       </div>
     </div>
     <div id="canvasWrap">
