@@ -1181,11 +1181,13 @@ function bgaBlindBlockReason(st) {
 }
 
 /* 按网络选过孔类型：整份替换，只有 'blind'（盲埋孔）会被记下，其余网络一律通孔。
+ * 第二个参数（可选）是各网络的盲埋孔规则，一并整份替换 —— 弹窗里"选一层"就是
+ * 一次调用同时把网络改成盲埋孔并指定用哪条规则。
  * 先重读板子再判定（层数 / 盲埋孔规则可能刚被用户在 EDA 里改过）：
  *   - 层数低于 4 层，或板子没有盲埋孔规则 -> 一条都不改，toast 说明原因；
  *   - 没有任何网络要盲埋孔 -> 直接接受（通孔不需要规则）。
  * 返回 promise。 */
-function bgaSetNetViaType(map) {
+function bgaSetNetViaType(map, ruleMap) {
   var st = bgaState();
   var wants = false;
   var next = {};
@@ -1195,6 +1197,7 @@ function bgaSetNetViaType(map) {
       if (map[k] === 'blind') { wants = true; next[k] = 'blind'; }
     }
   }
+  var hasRules = !!(ruleMap && typeof ruleMap === 'object');
   return bgaRefreshBoard().then(function () {
     if (wants) {
       var why = bgaBlindBlockReason(st);
@@ -1204,6 +1207,18 @@ function bgaSetNetViaType(map) {
         bgaBump();   // 弹窗据此把下拉弹回原值
         return st.netViaType;
       }
+    }
+    if (hasRules) {
+      // 只记板子里已有的规则名；不在板子上的名字一律丢掉。
+      var rules = st.blindRules || [];
+      var nextRules = {};
+      for (var rk in ruleMap) {
+        if (!Object.prototype.hasOwnProperty.call(ruleMap, rk)) { continue; }
+        for (var ri = 0; ri < rules.length; ri++) {
+          if (rules[ri].name === ruleMap[rk]) { nextRules[rk] = ruleMap[rk]; break; }
+        }
+      }
+      st.netBlindRule = nextRules;
     }
     st.netViaType = next;
     bgaUpdatePlanWarning(st);

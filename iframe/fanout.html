@@ -477,11 +477,11 @@
   }
 
   // 唯一允许的写入通道：只认 st.actions 上已安装的函数；沙箱顶层函数拿不到也不该拿。
-  function call(name, arg) {
+  function call(name, arg, arg2) {
     var st = state();
     if (!st || !st.actions || typeof st.actions[name] !== 'function') { return false; }
     try {
-      return st.actions[name](arg);
+      return st.actions[name](arg, arg2);
     } catch (e) {
       if (window.console && console.error) { console.error('[bga-fanout] actions.' + name + ' 调用失败', e); }
       return false;
@@ -601,10 +601,10 @@
       list.forEach(function (g) {
         var isBlind = types[g.net] === 'blind';
         var nums = g.numbers.join(', ');
-        // 盲埋孔层：自己选过的那条优先，否则默认规则；通孔行不可选。
+        // 盲埋孔层：自己选过的那条优先，否则默认规则；通孔行停在「通孔」。
+        // 这一栏在通孔行也能点：选一层就把这个网络改成盲埋孔并用那条规则。
         var cur = isBlind ? (perNet[g.net] || st.blindRuleName || '') : '';
-        var optHtml = '';
-        if (!isBlind) { optHtml = '<option value="">—</option>'; }
+        var optHtml = '<option value=""' + (isBlind ? '' : ' selected') + '>通孔</option>';
         for (var oi = 0; oi < rules.length; oi++) {
           optHtml += '<option value="' + esc(rules[oi].name) + '"' + (rules[oi].name === cur ? ' selected' : '') + '>' +
             esc(ruleOptionText(rules[oi])) + '</option>';
@@ -617,7 +617,7 @@
                 '<option value="through"' + (isBlind ? '' : ' selected') + '>通孔</option>' +
                 '<option value="blind"' + (isBlind ? ' selected' : '') + '>盲埋孔</option></select>' +
                 '<select class="vr" data-net="' + encodeURIComponent(g.net) + '"' +
-                ((isBlind && rules.length && canSetRule) ? '' : ' disabled') + '>' + optHtml + '</select></label>';
+                ((rules.length && canSetRule) ? '' : ' disabled') + '>' + optHtml + '</select></label>';
       });
     });
     el.netList.innerHTML = html || '<div class="emptyList">' + (st.pads && st.pads.length ? '无网络' : '等待读取器件…') + '</div>';
@@ -650,14 +650,21 @@
       return;
     }
     if (target.className === 'vr') {
-      // 这个网络的盲埋孔层：整份替换（沙箱只记板子里已有的规则名）。
+      // 盲埋孔层：选一层 -> 这个网络改成盲埋孔并用这条规则；选「通孔」-> 改回通孔。
+      // 类型与规则一次调用一起改（沙箱只记板子里已有的规则名）。
+      var tmap = {};
+      var tcur = st.netViaType || {};
+      for (var tk in tcur) {
+        if (Object.prototype.hasOwnProperty.call(tcur, tk) && tcur[tk] === 'blind') { tmap[tk] = 'blind'; }
+      }
       var rmap = {};
       var rcur = st.netBlindRule || {};
       for (var rk in rcur) {
         if (Object.prototype.hasOwnProperty.call(rcur, rk) && rcur[rk]) { rmap[rk] = rcur[rk]; }
       }
-      if (target.value) { rmap[net] = target.value; } else { delete rmap[net]; }
-      callAsync('setNetBlindRule', rmap);
+      if (target.value) { tmap[net] = 'blind'; rmap[net] = target.value; }
+      else { delete tmap[net]; delete rmap[net]; }
+      callAsync('setNetViaType', tmap, null, rmap);
       return;
     }
     var next = currentNetMap(st);
@@ -667,8 +674,8 @@
   });
 
   // 调一个返回 promise 的沙箱动作：先按现有状态重画（被拒绝时下拉弹回原值），落定后再画一次。
-  function callAsync(name, arg, done) {
-    var r = call(name, arg);
+  function callAsync(name, arg, done, arg2) {
+    var r = call(name, arg, arg2);
     render();
     if (r && typeof r.then === 'function') {
       r.then(function (res) { if (done) { done(res); } render(); }, function () { render(); });
@@ -679,14 +686,14 @@
   // 过孔类型批量按钮与盲埋孔规则下拉。
   el.viaAllThrough.addEventListener('click', function () {
     if (!state()) { return; }
-    callAsync('setNetViaType', {});
+    callAsync('setNetViaType', {}, null, {});
   });
   el.viaAllBlind.addEventListener('click', function () {
     var st = state();
     if (!st) { return; }
     var map = {};
     (st.pads || []).forEach(function (p) { map[netOf(p)] = 'blind'; });
-    callAsync('setNetViaType', map);
+    callAsync('setNetViaType', map, null, {});   // 全部用默认规则
   });
   el.blindRule.addEventListener('change', function () {
     call('setBlindRule', el.blindRule.value);

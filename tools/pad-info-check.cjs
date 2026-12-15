@@ -107,8 +107,9 @@ function check(label, ok, detail) {
       pick: noop, cancelPick: noop, setParams: noop, setNets: noop, highlight: noop,
       apply: noop, undoLast: noop, redoLast: noop, recommend: noop,
       lowerRule: noop, writeRule: noop, resize: noop, locate: function () { return true; },
-      setNetViaType: function (m) {
-        window.__calls.push('setNetViaType:' + JSON.stringify(m)); st.netViaType = m; st.revision++;
+      setNetViaType: function (m, rules) {
+        window.__calls.push('setNetViaType:' + JSON.stringify(m) + '|' + JSON.stringify(rules || null));
+        st.netViaType = m; if (rules) { st.netBlindRule = rules; } st.revision++;
         return Promise.resolve(st.netViaType);
       },
       setBlindRule: function (n) { window.__calls.push('setBlindRule:' + n); st.blindRuleName = n; st.revision++; return Promise.resolve(n); },
@@ -331,7 +332,7 @@ function check(label, ok, detail) {
   await page.waitForTimeout(400);
   calls = await callsNoRefresh();
   allOk = check('改规则与网络类型都回调沙箱',
-    calls.join('|') === 'setBlindRule:L2-L3|setNetViaType:{"NET_LONG_NAME_01":"blind"}', calls.join('|')) && allOk;
+    calls.join('|') === 'setBlindRule:L2-L3|setNetViaType:{"NET_LONG_NAME_01":"blind"}|null', calls.join('|')) && allOk;
   await page.click('#viaAllBlind');
   await page.waitForTimeout(400);
   await page.click('#viaAllThrough');
@@ -339,7 +340,7 @@ function check(label, ok, detail) {
   calls = await callsNoRefresh();
   allOk = check('批量按钮：全部盲埋孔再全部通孔',
     calls[calls.length - 2].indexOf('setNetViaType:{') === 0 && calls[calls.length - 2].indexOf('"NET_LONG_NAME_01":"blind"') > 0 &&
-    calls[calls.length - 1] === 'setNetViaType:{}', calls.slice(-2).join('|')) && allOk;
+    calls[calls.length - 1] === 'setNetViaType:{}|{}', calls.slice(-2).join('|')) && allOk;
   await page.selectOption('#netList select.vt[data-net="NET_LONG_NAME_01"]', 'blind');
   await page.waitForTimeout(400);
 
@@ -371,16 +372,62 @@ function check(label, ok, detail) {
   allOk = check('网络名前面列出焊盘编号（同一网络多颗焊盘都列出）',
     !!gnd && gnd.pn === 'A4, A8' && gnd.pnTitle === 'A4, A8', JSON.stringify(gnd)) && allOk;
   var longRow = rowOf(rows, 'NET_LONG_NAME_01');
-  allOk = check('盲埋孔行：盲埋孔层下拉可用，选项带起止层',
-    !!longRow && longRow.vt === 'blind' && !longRow.vrDisabled && longRow.vrOptions.length === 2 &&
-    longRow.vrOptions[0].indexOf('L1-L2') >= 0 && longRow.vrOptions[0].indexOf('顶层') >= 0 &&
-    longRow.vrOptions[0].indexOf('内层1') >= 0, JSON.stringify(longRow)) && allOk;
+  allOk = check('盲埋孔行：层下拉可选，选项 = 通孔 + 各条规则（带起止层）',
+    !!longRow && longRow.vt === 'blind' && !longRow.vrDisabled && longRow.vrOptions.length === 3 &&
+    longRow.vrOptions[0] === '通孔' && longRow.vrOptions[1].indexOf('L1-L2') >= 0 &&
+    longRow.vrOptions[1].indexOf('顶层') >= 0 && longRow.vrOptions[1].indexOf('内层1') >= 0 &&
+    longRow.vr === 'L2-L3', JSON.stringify(longRow)) && allOk;   // 没单独选过：用默认规则（此时默认是 L2-L3）
   var n2 = rowOf(rows, 'N2');
-  allOk = check('通孔行：盲埋孔层下拉禁用', !!n2 && n2.vt === 'through' && n2.vrDisabled, JSON.stringify(n2)) && allOk;
+  allOk = check('通孔行：层下拉同样可点（停在「通孔」）',
+    !!n2 && n2.vt === 'through' && !n2.vrDisabled && n2.vr === '' && n2.vrOptions[0] === '通孔', JSON.stringify(n2)) && allOk;
+
+  // 真鼠标点击（不是 selectOption 那种直接设值）：点得中、不会误触勾选框
+  async function realClick(sel) {
+    var box = await page.locator(sel).boundingBox();
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await page.waitForTimeout(250);
+    var r = await page.evaluate(function (s) {
+      var e = document.querySelector(s);
+      var row = e.closest('.netRow');
+      return { focused: document.activeElement === e, checked: row.querySelector('input').checked };
+    }, sel);
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    return r;
+  }
+  var clickVr = await realClick('#netList select.vr[data-net="N2"]');
+  allOk = check('通孔行的盲埋孔层下拉：真鼠标点得中，勾选框没被误触',
+    clickVr.focused === true && clickVr.checked === true, JSON.stringify(clickVr)) && allOk;
+  var clickVt = await realClick('#netList select.vt[data-net="N2"]');
+  allOk = check('过孔下拉：真鼠标点得中，勾选框没被误触',
+    clickVt.focused === true && clickVt.checked === true, JSON.stringify(clickVt)) && allOk;
+
+  // 通孔行直接选一层：一次变成盲埋孔 + 那条规则
+  await page.selectOption('#netList select.vr[data-net="N2"]', 'L2-L3');
+  await page.waitForTimeout(500);
+  calls = await callsNoRefresh();
+  allOk = check('通孔行选层：一次调用同时改类型与规则',
+    calls[calls.length - 1] === 'setNetViaType:{"NET_LONG_NAME_01":"blind","N2":"blind"}|{"N2":"L2-L3"}',
+    calls.slice(-1).join('|')) && allOk;
+  rows = await rowsInfo();
+  n2 = rowOf(rows, 'N2');
+  allOk = check('选完这一行变成盲埋孔、显示新选的层，勾选没变',
+    !!n2 && n2.vt === 'blind' && n2.vr === 'L2-L3' && n2.checked === true, JSON.stringify(n2)) && allOk;
+  // 层下拉里选「通孔」：变回通孔
+  await page.selectOption('#netList select.vr[data-net="N2"]', '');
+  await page.waitForTimeout(500);
+  calls = await callsNoRefresh();
+  rows = await rowsInfo();
+  n2 = rowOf(rows, 'N2');
+  allOk = check('层下拉选「通孔」：变回通孔，规则一起清掉',
+    calls[calls.length - 1] === 'setNetViaType:{"NET_LONG_NAME_01":"blind"}|{}' && !!n2 && n2.vt === 'through' && n2.vr === '',
+    calls.slice(-1).join('|') + ' ' + JSON.stringify(n2)) && allOk;
+  // 盲埋孔行改层
   await page.selectOption('#netList select.vr[data-net="NET_LONG_NAME_01"]', 'L2-L3');
   await page.waitForTimeout(500);
   calls = await callsNoRefresh();
-  allOk = check('改盲埋孔层回调沙箱', calls[calls.length - 1] === 'setNetBlindRule:{"NET_LONG_NAME_01":"L2-L3"}', calls.slice(-1).join('|')) && allOk;
+  allOk = check('盲埋孔行改层回调沙箱',
+    calls[calls.length - 1] === 'setNetViaType:{"NET_LONG_NAME_01":"blind"}|{"NET_LONG_NAME_01":"L2-L3"}', calls.slice(-1).join('|')) && allOk;
   rows = await rowsInfo();
   longRow = rowOf(rows, 'NET_LONG_NAME_01');
   allOk = check('改完后下拉显示新选的层，这一行的勾选没有被切换',

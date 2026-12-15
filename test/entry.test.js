@@ -2568,6 +2568,30 @@ async function main() {
     assert.deepStrictEqual(Object.keys(fake.eda.__bgaFanout.netBlindRule), []);
   });
 
+  await test('bgaSetNetViaType：第二个参数一起记各网络的盲埋孔规则（一次调用同时改类型与层）', async function () {
+    const cfg = { frame: 'show', pins: makeGridPins(3), layerCount: 10, ruleAsync: true,
+      boardRef: { value: makeRealRuleConfig([realRule('1-2', 1, 15), realRule('2-3', 15, 16, 'blind1')]) } };
+    const { ctx, fake } = load(cfg);
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    await ctx.bgaSetNetViaType({ SIG_0_0: 'blind' }, { SIG_0_0: '2-3', SIG_0_1: '不存在' });
+    assert.strictEqual(st.netViaType.SIG_0_0, 'blind');
+    assert.deepStrictEqual(Object.keys(st.netBlindRule), ['SIG_0_0'], '板子里没有的规则名不记');
+    assert.strictEqual(st.netBlindRule.SIG_0_0, '2-3');
+    // 改回通孔：规则也一起清掉
+    await ctx.bgaSetNetViaType({}, {});
+    assert.deepStrictEqual(Object.keys(st.netViaType), []);
+    assert.deepStrictEqual(Object.keys(st.netBlindRule), []);
+  });
+
+  await test('bgaSetNetViaType：被拒绝时（2 层板）类型与规则都不改', async function () {
+    const { ctx, fake, st } = await loadPlanned({ ruleConfig: makeRealRuleConfig([realRule('1-3', 1, 16)]), layerCount: 2 });
+    await ctx.bgaSetNetViaType({ SIG_0_0: 'blind' }, { SIG_0_0: '1-3' });
+    assert.deepStrictEqual(Object.keys(st.netViaType), []);
+    assert.deepStrictEqual(Object.keys(st.netBlindRule), []);
+    assert.strictEqual(fake.calls.toasts[fake.calls.toasts.length - 1].msg, '2 层板层数太低，请把板子层数改为至少 4 层');
+  });
+
   await test('bgaInstallActions：安装 setNetBlindRule', function () {
     const { ctx } = load({ frame: 'show' });
     assert.strictEqual(ctx.bgaInstallActions().setNetBlindRule, ctx.bgaSetNetBlindRule);
