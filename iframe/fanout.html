@@ -105,6 +105,10 @@
   #blindHint { font-size: 11px; line-height: 1.35; color: #8c959f; margin: 0 0 6px; }
   #viaTypeBtns { display: flex; gap: 6px; margin: 0 0 6px; }
   #viaTypeBtns button { flex: 1; padding: 3px 0; font-size: 12px; }
+  /* 排序方式：按焊盘编号 / 按网络名称；当前用的那种高亮。 */
+  #netSortBtns { display: flex; gap: 6px; margin: 0 0 6px; }
+  #netSortBtns button { flex: 1; padding: 3px 0; font-size: 12px; }
+  #netSortBtns button.on { background: #eaf2ff; border-color: #5588ff; color: #1f6feb; }
   #blindGenBtn { width: 100%; margin: 0 0 6px; padding: 4px 6px; font-size: 12px; }
   /* 一键生成盲埋孔规则的对话框：盖在弹窗内容之上，规则列表自己滚动。 */
   .overlay { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(27, 31, 36, .45); display: flex; align-items: center; justify-content: center; z-index: 50; }
@@ -285,6 +289,10 @@
           <button id="viaAllThrough" type="button">全部通孔</button>
           <button id="viaAllBlind" type="button">全部盲埋孔</button>
         </div>
+        <div id="netSortBtns">
+          <button id="netSortPad" type="button">按焊盘编号排序</button>
+          <button id="netSortNet" type="button">按网络名称排序</button>
+        </div>
         <div id="netList"><div class="emptyList">等待读取器件…</div></div>
       </div>
       </div>
@@ -364,6 +372,8 @@
 
   // 单位是会话级的：不落盘，重开弹窗回到 mm。
   var unit = 'mm';
+  // 网络清单的排序方式：'pad' 按焊盘编号（默认）/ 'net' 按网络名称。会话级，不落盘。
+  var netSort = 'pad';
   var UNIT_INPUT_MIN = { pDrill: 0.05, pVia: 0.05, pWidth: 0.01, pClear: 0 };
 
   var el = {};
@@ -377,6 +387,7 @@
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone',
    'padInfo', 'viaRuleBox', 'blindRule', 'blindHint', 'viaTypeBtns', 'viaAllThrough', 'viaAllBlind',
    'blindGenBtn', 'blindDlg', 'blindDlgSub', 'blindDlgList', 'blindDlgCancel', 'blindDlgWrite',
+   'netSortPad', 'netSortNet',
    'blindModeAll', 'blindModeAdjacent'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
@@ -578,8 +589,9 @@
     }
     CLASS_ORDER.forEach(function (cls) {
       groups[cls].sort(function (a, b) {
-        var c = padNumCmp(a.sortKey, b.sortKey);
-        return c !== 0 ? c : a.idx - b.idx;   // 编号相同：保持原来的先后
+        // 编号相同 / 名称相同：保持原来的先后。
+        var c = (netSort === 'net') ? padNumCmp(a.net, b.net) : padNumCmp(a.sortKey, b.sortKey);
+        return c !== 0 ? c : a.idx - b.idx;
       });
     });
     return groups;
@@ -622,6 +634,8 @@
     el.blindHint.textContent = hint;
     el.blindHint.style.display = hint ? '' : 'none';
     el.viaTypeBtns.style.display = canAct ? '' : 'none';
+    el.netSortPad.className = (netSort === 'pad') ? 'on' : '';
+    el.netSortNet.className = (netSort === 'net') ? 'on' : '';
     el.blindGenBtn.disabled = !(st.actions && typeof st.actions.generateBlindRules === 'function');
 
     var groups = groupNets(st);
@@ -768,6 +782,16 @@
     call('setBlindRule', el.blindRule.value);
     render();
   });
+
+  // 排序方式：只是弹窗自己的显示顺序，不动沙箱里的任何东西。
+  function setNetSort(mode) {
+    if (netSort === mode) { return; }
+    netSort = mode;
+    lastRev = -1;   // 本地状态变了：强制重画
+    render();
+  }
+  el.netSortPad.addEventListener('click', function () { setNetSort('pad'); });
+  el.netSortNet.addEventListener('click', function () { setNetSort('net'); });
 
   /* ---------------- 一键生成盲埋孔规则 ----------------
    * 点按钮 -> 沙箱按当前层数出方案（不写板子）-> 弹出对话框，规则列表可滚动。

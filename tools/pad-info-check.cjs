@@ -9,6 +9,7 @@
  *   F. 点网络行：预览里这个网络的焊盘高亮，不影响勾选框；勾选框变大
  *   G. 点预览里的焊盘：左边对应的网络行高亮，靠后的行自动滚进可视区
  *   H. 网络行按焊盘编号排序（打乱焊盘顺序也不变）
+ *   I. 「按焊盘编号排序」「按网络名称排序」两个按钮
  * 任一断言失败 exitCode = 1；PADINFO_SHOT=1 时把截图存到系统临时目录。
  *
  * 运行：node tools\pad-info-check.cjs
@@ -600,6 +601,42 @@ function check(label, ok, detail) {
     st.pads.reverse(); st.revision++;
   });
   await page.waitForTimeout(400);
+
+  console.log('\n=== I. 排序按钮 ===');
+  function sortBtns() {
+    return page.evaluate(function () {
+      var batch = document.querySelector('#viaAllThrough').getBoundingClientRect();
+      var p = document.querySelector('#netSortPad');
+      var n = document.querySelector('#netSortNet');
+      var pr = p.getBoundingClientRect();
+      var nr = n.getBoundingClientRect();
+      return {
+        batchBottom: batch.bottom, padTop: pr.top, netTop: nr.top,
+        padText: p.textContent, netText: n.textContent,
+        padOn: p.className.indexOf('on') >= 0, netOn: n.className.indexOf('on') >= 0
+      };
+    });
+  }
+  var b0 = await sortBtns();
+  allOk = check('两个排序按钮在「全部通孔」下面；默认按焊盘编号排序',
+    b0.padTop >= b0.batchBottom - 1 && Math.abs(b0.padTop - b0.netTop) < 0.5 &&
+    b0.padText === '按焊盘编号排序' && b0.netText === '按网络名称排序' && b0.padOn && !b0.netOn,
+    JSON.stringify(b0)) && allOk;
+
+  await page.click('#netSortNet');
+  await page.waitForTimeout(400);
+  var colNet = await padCol();
+  var b1 = await sortBtns();
+  allOk = check('点「按网络名称排序」：网络行按名称排（N2、NET_1_0…、NET_LONG_NAME_01）',
+    colNet.join('|') === 'A2|A5|A6|A7|A9|A10|A11|A12|A13|A14|A15|A16|A1|A4, A8|A3' && b1.netOn && !b1.padOn,
+    colNet.join('|') + ' ' + JSON.stringify(b1)) && allOk;
+
+  await page.click('#netSortPad');
+  await page.waitForTimeout(400);
+  var colPad = await padCol();
+  var b2 = await sortBtns();
+  allOk = check('点「按焊盘编号排序」：换回按编号排',
+    colPad.join('|') === want && b2.padOn && !b2.netOn, colPad.join('|') + ' ' + JSON.stringify(b2)) && allOk;
 
   console.log('\n=== D. 一键生成盲埋孔规则 ===');
   await setBoard({ layerCount: 2 });
