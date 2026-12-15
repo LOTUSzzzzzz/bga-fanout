@@ -8,6 +8,7 @@
  *   E. 网络清单的表头、焊盘编号列、每行的盲埋孔层下拉、网络选择列宽度
  *   F. 点网络行：预览里这个网络的焊盘高亮，不影响勾选框；勾选框变大
  *   G. 点预览里的焊盘：左边对应的网络行高亮，靠后的行自动滚进可视区
+ *   H. 网络行按焊盘编号排序（打乱焊盘顺序也不变）
  * 任一断言失败 exitCode = 1；PADINFO_SHOT=1 时把截图存到系统临时目录。
  *
  * 运行：node tools\pad-info-check.cjs
@@ -575,6 +576,30 @@ function check(label, ok, detail) {
   await page.waitForTimeout(300);
   var g3 = await rowState('NET_3_3');
   allOk = check('点画布空白：网络行高亮取消', g3.on === false, JSON.stringify(g3)) && allOk;
+
+  console.log('\n=== H. 网络按焊盘编号排序 ===');
+  function padCol() {
+    return page.evaluate(function () {
+      return Array.prototype.map.call(document.querySelectorAll('#netList .netRow .pn'), function (s) { return s.textContent; });
+    });
+  }
+  var colBefore = await padCol();
+  // 把焊盘顺序倒过来：网络行仍应按焊盘编号排
+  await page.evaluate(function () {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    st.pads.reverse(); st.revision++;
+  });
+  await page.waitForTimeout(500);
+  var colAfter = await padCol();
+  // 信号组 13 行按编号；地组一行（GND：A4、A8）；无网络组一行（A3 有编号、没有网络）
+  var want = 'A1|A2|A5|A6|A7|A9|A10|A11|A12|A13|A14|A15|A16|A4, A8|A3';
+  allOk = check('焊盘顺序打乱后，网络行仍按焊盘编号排（地、无网络各自成组排在后面）',
+    colAfter.join('|') === want && colBefore.join('|') === want, colAfter.join('|')) && allOk;
+  await page.evaluate(function () {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    st.pads.reverse(); st.revision++;
+  });
+  await page.waitForTimeout(400);
 
   console.log('\n=== D. 一键生成盲埋孔规则 ===');
   await setBoard({ layerCount: 2 });

@@ -525,20 +525,62 @@
 
   /* ---------------- 网络清单 ---------------- */
 
+  /* 焊盘编号的自然序：数字段按数值比（89 < 100），字母段按字符比（A1 < A2 < A10）；
+   * 纯数字编号排在字母编号前面；没有编号的排最后。 */
+  function padNumCmp(a, b) {
+    var ra = String(a).match(/\d+|\D+/g) || [];
+    var rb = String(b).match(/\d+|\D+/g) || [];
+    if (!ra.length || !rb.length) { return (ra.length ? 0 : 1) - (rb.length ? 0 : 1); }
+    var n = Math.min(ra.length, rb.length);
+    for (var i = 0; i < n; i++) {
+      var x = ra[i];
+      var y = rb[i];
+      var nx = x.charAt(0) >= '0' && x.charAt(0) <= '9';
+      var ny = y.charAt(0) >= '0' && y.charAt(0) <= '9';
+      if (nx !== ny) { return nx ? -1 : 1; }
+      if (nx) {
+        var dx = Number(x);
+        var dy = Number(y);
+        if (dx !== dy) { return dx - dy; }
+      } else {
+        var lx = x.toLowerCase();
+        var ly = y.toLowerCase();
+        if (lx !== ly) { return lx < ly ? -1 : 1; }
+      }
+    }
+    if (ra.length !== rb.length) { return ra.length - rb.length; }
+    var sa = String(a);
+    var sb = String(b);
+    return sa < sb ? -1 : (sa > sb ? 1 : 0);
+  }
+
   function groupNets(st) {
     var groups = { signal: [], power: [], ground: [], none: [] };
     var byNet = {};
+    var order = 0;
     (st.pads || []).forEach(function (p) {
       var net = netOf(p);
       if (!Object.prototype.hasOwnProperty.call(byNet, net)) {
         var cls = (st.netClasses && st.netClasses[net]) ? st.netClasses[net] : 'signal';
-        var g = { net: net, count: 0, numbers: [] };
+        var g = { net: net, count: 0, numbers: [], idx: order++ };
         byNet[net] = g;
         (groups[cls] || groups.signal).push(g);
       }
       byNet[net].count++;
       var num = (p.number === undefined || p.number === null) ? '' : String(p.number);
       if (num) { byNet[net].numbers.push(num); }
+    });
+    // 每组内按焊盘编号排（自然序）：行的位置取这个网络最小的编号；同一网络的编号也排好。
+    for (var k in byNet) {
+      if (!Object.prototype.hasOwnProperty.call(byNet, k)) { continue; }
+      byNet[k].numbers.sort(padNumCmp);
+      byNet[k].sortKey = byNet[k].numbers.length ? byNet[k].numbers[0] : '';
+    }
+    CLASS_ORDER.forEach(function (cls) {
+      groups[cls].sort(function (a, b) {
+        var c = padNumCmp(a.sortKey, b.sortKey);
+        return c !== 0 ? c : a.idx - b.idx;   // 编号相同：保持原来的先后
+      });
     });
     return groups;
   }
