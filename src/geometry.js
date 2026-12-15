@@ -31,6 +31,24 @@ function geoMedianStep(centers) {
   return ds.length % 2 === 1 ? ds[mid] : (ds[mid - 1] + ds[mid]) / 2;
 }
 
+/* 网格是否"忽大忽小"：相邻两簇的间距里，偏离中位数超过容差的有好几处（至少 3 处且超过两成）
+ * 就算。零星几个不在网格上的焊盘（安装孔之类）只会多出一两处，不会被判成 ragged。 */
+function geoGridRagged(centers, tol) {
+  if (!centers || centers.length < 3) { return false; }
+  var ds = [];
+  var i;
+  for (i = 1; i < centers.length; i++) { ds.push(centers[i] - centers[i - 1]); }
+  var sorted = ds.slice().sort(function (a, b) { return a - b; });
+  var mid = Math.floor(sorted.length / 2);
+  var median = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  var dev = tol + 0.01 * median;
+  var bad = 0;
+  for (i = 0; i < ds.length; i++) {
+    if (Math.abs(ds[i] - median) > dev) { bad++; }
+  }
+  return bad >= 3 && bad / ds.length > 0.2;
+}
+
 function geoDetectArray(pads, opts) {
   opts = opts || {};
   var minPads = opts.minPads || 40;
@@ -45,8 +63,16 @@ function geoDetectArray(pads, opts) {
   if (!(pitchX > 0) || !(pitchY > 0)) {
     return { ok: false, reason: 'no-grid', cols: xs.length, rows: ys.length };
   }
-  if (Math.abs(pitchX - pitchY) / Math.max(pitchX, pitchY) > 0.01) {
-    return { ok: false, reason: 'not-square', pitchX: pitchX, pitchY: pitchY };
+  /* X、Y 间距不同（矩形阵）是支持的：pitchX / pitchY 分开给。
+   * 但列距 / 行距必须均匀 —— 忽大忽小说明焊盘不在同一套网格上（例如两套网格错开一点），
+   * 硬按网格扇出会把孔摆到焊盘上，所以明确拒绝。 */
+  var rx = geoGridRagged(xs, tol);
+  var ry = geoGridRagged(ys, tol);
+  if (rx || ry) {
+    return {
+      ok: false, reason: 'ragged-grid', axis: rx && ry ? 'xy' : (rx ? 'x' : 'y'),
+      pitchX: pitchX, pitchY: pitchY, cols: xs.length, rows: ys.length
+    };
   }
   var cols = xs.length;
   var rows = ys.length;
@@ -139,21 +165,16 @@ var GEO_GAP_PAIRS = {
 // 1e-9 mm 远小于任何工艺尺寸，只用来吸收浮点舍入。
 var GEO_GAP_EPS = 1e-9;
 
-function geoDogBoneFit(pitch, padDia, viaPad, trackWidth, clearance) {
-  var nums = [pitch, padDia, viaPad, trackWidth, clearance];
-  var i;
-  for (i = 0; i < nums.length; i++) {
-    // 任何一个不是有限正数就不猜：返回 null，让调用方明确知道"算不出来"。
-    if (typeof nums[i] !== 'number' || !isFinite(nums[i]) || nums[i] <= 0) { return null; }
+// 入参必须全是有限正数，任何一个不是就不猜：返回 false，让调用方明确知道"算不出来"。
+function geoFitNumsOk(nums) {
+  for (var i = 0; i < nums.length; i++) {
+    if (typeof nums[i] !== 'number' || !isFinite(nums[i]) || nums[i] <= 0) { return false; }
   }
-  var diag = pitch / Math.SQRT2;
-  var gaps = {
-    padToVia: diag - padDia / 2 - viaPad / 2,
-    padToTrack: diag - padDia / 2 - trackWidth / 2,
-    viaToTrack: diag - viaPad / 2 - trackWidth / 2,
-    trackToTrack: diag - trackWidth,
-    viaToVia: pitch - viaPad
-  };
+  return true;
+}
+
+// 五对间隙一起判：最紧的一对、没达标的几对（差得最多的排前面）。
+function geoFitJudge(gaps, clearance) {
   var limiting = null;
   var shortfalls = [];
   for (var k in gaps) {
@@ -165,6 +186,37 @@ function geoDogBoneFit(pitch, padDia, viaPad, trackWidth, clearance) {
   }
   shortfalls.sort(function (a, b) { return a.gap - b.gap; });
   return { ok: shortfalls.length === 0, gaps: gaps, limiting: limiting, shortfalls: shortfalls };
+}
+
+function geoDogBoneFit(pitch, padDia, viaPad, trackWidth, clearance) {
+  if (!geoFitNumsOk([pitch, padDia, viaPad, trackWidth, clearance])) { return null; }
+  var diag = pitch / Math.SQRT2;
+  return geoFitJudge({
+    padToVia: diag - padDia / 2 - viaPad / 2,
+    padToTrack: diag - padDia / 2 - trackWidth / 2,
+    viaToTrack: diag - viaPad / 2 - trackWidth / 2,
+    trackToTrack: diag - trackWidth,
+    viaToVia: pitch - viaPad
+  }, clearance);
+}
+
+/* 矩形阵（X、Y 间距不同）的同一组间隙。孔心在 (焊盘 ± px/2, 焊盘 ± py/2)：
+ *   孔心到焊盘中心（也是到相邻焊盘中心）= 对角线的一半 D = √(px² + py²) / 2
+ *   相邻短线之间的垂距（也是相邻焊盘 / 孔盘到短线的垂距）= H = px·py / √(px² + py²)
+ *   相邻孔盘取较窄的那个方向：min(px, py) − 盘径
+ * px = py 时与 geoDogBoneFit 的结论完全一致。 */
+function geoDogBoneFitRect(pitchX, pitchY, padDia, viaPad, trackWidth, clearance) {
+  if (!geoFitNumsOk([pitchX, pitchY, padDia, viaPad, trackWidth, clearance])) { return null; }
+  var span = Math.sqrt(pitchX * pitchX + pitchY * pitchY);
+  var diag = span / 2;
+  var lane = pitchX * pitchY / span;
+  return geoFitJudge({
+    padToVia: diag - padDia / 2 - viaPad / 2,
+    padToTrack: lane - padDia / 2 - trackWidth / 2,
+    viaToTrack: lane - viaPad / 2 - trackWidth / 2,
+    trackToTrack: lane - trackWidth,
+    viaToVia: Math.min(pitchX, pitchY) - viaPad
+  }, clearance);
 }
 
 /* 推荐参数：按"过孔从大到小、间距从大到小、线宽从大到小"找第一组五项全部达标的。
@@ -184,13 +236,15 @@ function geoRecommend(pitch, padDia, opts) {
       !isFinite(pitch) || !isFinite(padDia) || pitch <= 0 || padDia <= 0) {
     return { ok: false, mode: null, params: null, gaps: null, notes: ['参数无效，无法给出推荐值'] };
   }
+  // 矩形阵：opts.pitchY 给出 Y 方向间距（没给就按方阵算）。
+  var pitchY = (opts && typeof opts.pitchY === 'number' && isFinite(opts.pitchY) && opts.pitchY > 0) ? opts.pitchY : pitch;
   for (var i = 0; i < GEO_VIA_CANDIDATES.length; i++) {
     for (var j = 0; j < GEO_CLEARANCE_CANDIDATES.length; j++) {
       for (var k = 0; k < GEO_TRACK_CANDIDATES.length; k++) {
         var v = GEO_VIA_CANDIDATES[i];
         var clr = GEO_CLEARANCE_CANDIDATES[j];
         var w = GEO_TRACK_CANDIDATES[k];
-        var fit = geoDogBoneFit(pitch, padDia, v.pad, w, clr);
+        var fit = geoDogBoneFitRect(pitch, pitchY, padDia, v.pad, w, clr);
         if (fit && fit.ok) {
           return {
             ok: true,
@@ -209,8 +263,8 @@ function geoRecommend(pitch, padDia, opts) {
       }
     }
   }
-  // 狗骨放不下（0.4 mm 档）：改推盘中孔。仍然放不下时由 geoRecommendVip 给出原因。
-  return geoRecommendVip(pitch, padDia, opts && opts.rules);
+  // 狗骨放不下（0.4 mm 档）：改推盘中孔，按较窄的那个方向算。仍然放不下时由 geoRecommendVip 给出原因。
+  return geoRecommendVip(Math.min(pitch, pitchY), padDia, opts && opts.rules);
 }
 
 /* ---------------- 盘中孔规则（0.4 mm pitch） ----------------
@@ -491,7 +545,11 @@ function geoPlan(pads, opts) {
   // 'center' 不是对角狗骨：孔心与焊盘同心、不画短线，必须在方向表之外单独判。
   var isCenter = opts.direction === 'center';
   var dir = GEO_DIRS[opts.direction || 'ne'] || GEO_DIRS.ne;
-  var half = (opts.pitch || 0.8) / 2;
+  // 矩形阵：opts.pitchX / opts.pitchY 分开给；没给就都按 opts.pitch 算（方阵）。
+  var pitchX = (typeof opts.pitchX === 'number' && opts.pitchX > 0) ? opts.pitchX : (opts.pitch || 0.8);
+  var pitchY = (typeof opts.pitchY === 'number' && opts.pitchY > 0) ? opts.pitchY : (opts.pitch || 0.8);
+  var halfX = pitchX / 2;
+  var halfY = pitchY / 2;
   var viaR = (opts.viaDiameter || 0.4) / 2;
   var halfTrack = (opts.trackWidth || 0.15) / 2;
   var clearance = opts.clearance || 0.15;
@@ -557,7 +615,7 @@ function geoPlan(pads, opts) {
       via = { x: p.x, y: p.y, r: viaR, net: p.net };
       trace = null;
     } else {
-      via = { x: p.x + dir.x * half, y: p.y + dir.y * half, r: viaR, net: p.net };
+      via = { x: p.x + dir.x * halfX, y: p.y + dir.y * halfY, r: viaR, net: p.net };
       trace = { x1: p.x, y1: p.y, x2: via.x, y2: via.y, width: opts.trackWidth || 0.15, net: p.net };
     }
     var item = { number: p.number, net: p.net, pad: { x: p.x, y: p.y }, via: via, trace: trace };
@@ -605,10 +663,10 @@ function geoPlan(pads, opts) {
   if (items.length) {
     var planShortfalls = [];
     if (isCenter) {
-      var gapViaVia = (opts.pitch || 0.8) - (opts.viaDiameter || 0.4);
+      var gapViaVia = Math.min(pitchX, pitchY) - (opts.viaDiameter || 0.4);
       if (gapViaVia < clearance - GEO_GAP_EPS) { planShortfalls.push({ pair: '相邻孔盘', gap: gapViaVia }); }
     } else {
-      var fit = geoDogBoneFit(opts.pitch || 0.8, geoMinPadDia(pads, 0.195),
+      var fit = geoDogBoneFitRect(pitchX, pitchY, geoMinPadDia(pads, 0.195),
         opts.viaDiameter || 0.4, opts.trackWidth || 0.15, clearance);
       // fit 只在入参不是有限正数时为 null；items 非空时 pads 非空、geoMinPadDia 不会返回
       // null，所以这条分支当前不可达。写明这一点，是为了以后入参规则变化时不至于静默跳过。
@@ -646,6 +704,7 @@ if (typeof module !== 'undefined' && module.exports) {
     geoRadiusOf: geoRadiusOf,
     geoViaFitsPad: geoViaFitsPad,
     geoDogBoneFit: geoDogBoneFit,
+    geoDogBoneFitRect: geoDogBoneFitRect,
     geoRecommend: geoRecommend,
     GEO_VIP_RULES: GEO_VIP_RULES,
     geoVipLimits: geoVipLimits,

@@ -788,7 +788,11 @@ function bgaLoadComponent(comp) {
       st.recommend = null;
       if (array && array.ok) {
         var recPadDia = bgaPadDiaMm(st);
-        if (recPadDia !== null) { st.recommend = geoRecommend(array.pitch, recPadDia); }
+        if (recPadDia !== null) {
+          var recPx = (typeof array.pitchX === 'number') ? array.pitchX : array.pitch;
+          var recPy = (typeof array.pitchY === 'number') ? array.pitchY : recPx;
+          st.recommend = geoRecommend(recPx, recPadDia, { pitchY: recPy });
+        }
         // 严格判等：热更新后复用旧状态时 paramsDirty 可能是 undefined，不能当成“没改过”。
         if (st.recommend && st.recommend.ok && st.paramsDirty === false) {
           geoApplyRecommend(st.params, st.recommend);
@@ -901,6 +905,15 @@ function bgaPadDiaMm(st) {
   return Math.round(min * 1000) / 1000;
 }
 
+// 盘中孔相关计算用的间距：矩形阵取较窄的那个方向（孔边距、阻焊桥都按它卡）。
+function bgaMinPitch(st) {
+  var a = st && st.array;
+  if (!a || !a.ok || typeof a.pitch !== 'number') { return null; }
+  var px = (typeof a.pitchX === 'number') ? a.pitchX : a.pitch;
+  var py = (typeof a.pitchY === 'number') ? a.pitchY : a.pitch;
+  return Math.min(px, py);
+}
+
 // 向下取整到 0.01mm：收敛只能往小里取，宁可再紧一点也不能超出焊盘。
 function bgaFloor2(v) { return Math.floor(v * 100) / 100; }
 
@@ -916,7 +929,7 @@ function bgaConvergeVipParams(st) {
   var p = st ? st.params : null;
   if (!p || p.direction !== 'center') { return notes; }
   var padDia = bgaPadDiaMm(st);
-  var pitch = (st.array && st.array.ok && typeof st.array.pitch === 'number') ? st.array.pitch : null;
+  var pitch = bgaMinPitch(st);
   if (padDia === null || pitch === null) { return notes; }
   var lim = geoVipLimits(pitch, padDia);
   if (!lim.ok) { return notes; }
@@ -986,7 +999,7 @@ function bgaUpdatePlanWarning(st) {
     var vip = s.vipNotes || [];
     for (i = 0; i < vip.length; i++) { notes.push(vip[i]); }
     var padDia = bgaPadDiaMm(s);
-    var pitch = (s.array && s.array.ok && typeof s.array.pitch === 'number') ? s.array.pitch : null;
+    var pitch = bgaMinPitch(s);
     if (padDia !== null && pitch !== null) {
       // 板厂规则：超限（做不了）与提示（能做但不推荐 / 有附加条件）分开报。
       var chk = geoVipCheck(pitch, padDia, p.viaDrill, p.viaDiameter);
@@ -1037,6 +1050,8 @@ function bgaComputePlan() {
   }
   st.plan = geoPlan(st.pads, {
     pitch: arr.pitch,
+    pitchX: (typeof arr.pitchX === 'number') ? arr.pitchX : arr.pitch,
+    pitchY: (typeof arr.pitchY === 'number') ? arr.pitchY : arr.pitch,
     direction: st.params.direction,
     skipPower: st.params.skipPower,
     skipNC: st.params.skipNC,
@@ -1749,12 +1764,18 @@ function bgaRuleDebugMake(stage, shape, err, top) {
 
 /* 本板几何上限（mm）：对角狗骨的孔心到焊盘中心距离是 pitch/√2，
  * 扣掉焊盘半径与安全间距后剩下的就是"过孔半径"的余量，直径再 ×2。
+ * 给了第四个参数（Y 方向间距）就按矩形阵算：孔心距 = 对角线的一半，另外不能超过
+ * 较窄方向的"相邻孔盘"限制（min(X, Y) − 间距）。
  * 入参不是有限数（或 pitch 非正）时返回 null —— 没读器件就不该报一个假的几何上限。 */
-function bgaRuleCeiling(pitchMm, padRMm, clearanceMm) {
+function bgaRuleCeiling(pitchMm, padRMm, clearanceMm, pitchYMm) {
   if (typeof pitchMm !== 'number' || typeof padRMm !== 'number' || typeof clearanceMm !== 'number') {
     return null;
   }
   if (!isFinite(pitchMm) || !isFinite(padRMm) || !isFinite(clearanceMm) || pitchMm <= 0) { return null; }
+  if (typeof pitchYMm === 'number' && isFinite(pitchYMm) && pitchYMm > 0) {
+    var diag = 0.5 * Math.sqrt(pitchMm * pitchMm + pitchYMm * pitchYMm);
+    return Math.min(2 * (diag - padRMm - clearanceMm), Math.min(pitchMm, pitchYMm) - clearanceMm);
+  }
   return 2 * (pitchMm / Math.SQRT2 - padRMm - clearanceMm);
 }
 /* 半径（mil）-> 直径（mm）。非数值一律 null：宁可界面显示"—"，
@@ -1863,10 +1884,13 @@ function bgaMmText(v) {
 // clearance 取当前参数。三者任一缺失就 ceilingMm=null、conflict=false。
 function bgaUpdateRuleCheck(st) {
   var s = st || bgaState();
-  var pitch = (s.array && s.array.ok && typeof s.array.pitch === 'number') ? s.array.pitch : null;
+  var arr = s.array;
+  var hasPitch = !!(arr && arr.ok && typeof arr.pitch === 'number');
+  var px = hasPitch ? ((typeof arr.pitchX === 'number') ? arr.pitchX : arr.pitch) : null;
+  var py = hasPitch ? ((typeof arr.pitchY === 'number') ? arr.pitchY : arr.pitch) : null;
   var padR = (s.pads && s.pads.length && typeof s.pads[0].r === 'number') ? s.pads[0].r : null;
   var clr = (s.params && typeof s.params.clearance === 'number') ? s.params.clearance : null;
-  var ceiling = (pitch === null || padR === null || clr === null) ? null : bgaRuleCeiling(pitch, padR, clr);
+  var ceiling = (px === null || padR === null || clr === null) ? null : bgaRuleCeiling(px, padR, clr, py);
   var ruleMinHole = (s.viaRule && s.viaRule.ok) ? s.viaRule.minHoleMm : null;
   s.ruleCheck = {
     ceilingMm: ceiling,

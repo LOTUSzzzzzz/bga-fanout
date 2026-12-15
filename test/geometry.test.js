@@ -56,16 +56,41 @@ test('缺球仍识别：≤5% 容差内不警告，>5% 给出 depopulated 警告
   assert.strictEqual(r2.warn, 'depopulated');
 });
 
-test('非方阵（X 0.8 / Y 0.65）必须拒绝', () => {
+test('矩形阵（X 0.8 / Y 0.65）识别成功：pitchX / pitchY 分开给', () => {
   const pads = [];
   for (let r = 0; r < 20; r++) {
     for (let c = 0; c < 20; c++) pads.push({ x: c * 0.8, y: r * 0.65 });
   }
   const r = g.geoDetectArray(pads);
-  assert.strictEqual(r.ok, false);
-  assert.strictEqual(r.reason, 'not-square');
+  assert.strictEqual(r.ok, true);
   assert.ok(Math.abs(r.pitchX - 0.8) < 1e-9);
   assert.ok(Math.abs(r.pitchY - 0.65) < 1e-9);
+  assert.strictEqual(r.cols, 20);
+  assert.strictEqual(r.rows, 20);
+  assert.strictEqual(r.warn, null);
+});
+
+test('列距忽大忽小（两套网格错开 0.1mm）必须拒绝：ragged-grid', () => {
+  // 仿 CPU1：主网格 0.8，另一套整体平移 0.106mm，两套各占一半的位置。
+  const pads = [];
+  for (let r = 0; r < 10; r++) {
+    for (let c = 0; c < 10; c++) {
+      if ((r + c) % 2 === 0) { pads.push({ x: c * 0.8, y: r * 0.8 }); }
+      else { pads.push({ x: c * 0.8 + 0.106, y: r * 0.8 + 0.025 }); }
+    }
+  }
+  const r = g.geoDetectArray(pads);
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.reason, 'ragged-grid');
+  assert.strictEqual(r.axis, 'x');
+});
+
+test('零星几个不在网格上的焊盘（安装孔等）不影响识别', () => {
+  const pads = makeGrid(10, 10, 0.8);
+  pads.push({ x: -5, y: -5 }, { x: 12, y: -5 }, { x: -5, y: 12 }, { x: 12, y: 12 });
+  const r = g.geoDetectArray(pads);
+  assert.strictEqual(r.ok, true);
+  assert.ok(Math.abs(r.pitch - 0.8) < 1e-9);
 });
 
 test('焊盘太少必须拒绝', () => {
@@ -868,6 +893,84 @@ test('geoVipEscapeNote：非法入参 -> null', () => {
   assert.strictEqual(g.geoVipEscapeNote(NaN, 0.15), null);
   assert.strictEqual(g.geoVipEscapeNote(0.4, undefined), null);
   assert.strictEqual(g.geoVipEscapeNote(0, 0.15), null);
+});
+
+console.log('\ngeoDogBoneFitRect（矩形阵）');
+
+test('0.65 × 0.8 矩形阵的五对间隙：孔心距 = 对角线一半，线间距 = px·py / 对角线', () => {
+  const r = g.geoDogBoneFitRect(0.65, 0.8, 0.39, 0.3, 0.15, 0.15);
+  const span = Math.sqrt(0.65 * 0.65 + 0.8 * 0.8);
+  const D = span / 2;
+  const H = 0.65 * 0.8 / span;
+  assert.ok(Math.abs(r.gaps.padToVia - (D - 0.195 - 0.15)) < 1e-12, 'padToVia=' + r.gaps.padToVia);
+  assert.ok(Math.abs(r.gaps.padToTrack - (H - 0.195 - 0.075)) < 1e-12, 'padToTrack=' + r.gaps.padToTrack);
+  assert.ok(Math.abs(r.gaps.viaToTrack - (H - 0.15 - 0.075)) < 1e-12, 'viaToTrack=' + r.gaps.viaToTrack);
+  assert.ok(Math.abs(r.gaps.trackToTrack - (H - 0.15)) < 1e-12, 'trackToTrack=' + r.gaps.trackToTrack);
+  assert.ok(Math.abs(r.gaps.viaToVia - (0.65 - 0.3)) < 1e-12, 'viaToVia=' + r.gaps.viaToVia);
+  assert.strictEqual(r.ok, true);
+});
+
+test('X = Y 时与 geoDogBoneFit 的结论完全一致', () => {
+  const a = g.geoDogBoneFit(0.8, 0.39, 0.4, 0.15, 0.15);
+  const b = g.geoDogBoneFitRect(0.8, 0.8, 0.39, 0.4, 0.15, 0.15);
+  Object.keys(a.gaps).forEach((k) => {
+    assert.ok(Math.abs(a.gaps[k] - b.gaps[k]) < 1e-12, k + ': ' + a.gaps[k] + ' vs ' + b.gaps[k]);
+  });
+  assert.strictEqual(b.limiting, a.limiting);
+  assert.strictEqual(b.ok, a.ok);
+});
+
+test('入参非法返回 null', () => {
+  assert.strictEqual(g.geoDogBoneFitRect(0.65, NaN, 0.39, 0.3, 0.15, 0.15), null);
+  assert.strictEqual(g.geoDogBoneFitRect(0.65, 0, 0.39, 0.3, 0.15, 0.15), null);
+  assert.strictEqual(g.geoDogBoneFitRect('0.65', 0.8, 0.39, 0.3, 0.15, 0.15), null);
+});
+
+test('geoRecommend：矩形阵 0.65 × 0.8 / 焊盘 0.39 -> 孔 0.4 / 0.2、间距 0.10', () => {
+  const r = g.geoRecommend(0.65, 0.39, { pitchY: 0.8 });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.mode, 'dogbone');
+  assert.deepStrictEqual(r.params, { direction: 'ne', viaDiameter: 0.4, viaDrill: 0.2, trackWidth: 0.15, clearance: 0.10 });
+  const fit = g.geoDogBoneFitRect(0.65, 0.8, 0.39, r.params.viaDiameter, r.params.trackWidth, r.params.clearance);
+  assert.strictEqual(fit.ok, true, JSON.stringify(fit.shortfalls));
+  // 同一档按方阵 0.65 算只能给 0.3 的孔：矩形阵的对角线更长，放得下更大的孔
+  assert.strictEqual(g.geoRecommend(0.65, 0.39).params.viaDiameter, 0.3);
+});
+
+console.log('\ngeoPlan（矩形阵）');
+
+function makeRectGrid(cols, rows, px, py) {
+  const pads = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      pads.push({ x: c * px, y: r * py, net: 'S' + r + '_' + c, number: 'A' + r + c, r: 0.195 });
+    }
+  }
+  return pads;
+}
+
+test('0.65 × 0.8 按推荐参数零冲突；孔在 (pad + 0.325, pad + 0.4)', () => {
+  const pads = makeRectGrid(8, 8, 0.65, 0.8);
+  const plan = g.geoPlan(pads, {
+    pitchX: 0.65, pitchY: 0.8, direction: 'ne', viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.10
+  });
+  assert.strictEqual(plan.items.length, 64);
+  assert.strictEqual(plan.conflicts.length, 0, JSON.stringify(plan.conflicts.slice(0, 3)));
+  const it = plan.items[9];
+  assert.ok(Math.abs(it.via.x - (pads[9].x + 0.325)) < 1e-9 && Math.abs(it.via.y - (pads[9].y + 0.4)) < 1e-9,
+    JSON.stringify(it.via));
+});
+
+test('中心模式：相邻孔盘按较小的间距查（0.65 − 盘径）', () => {
+  const pads = makeRectGrid(8, 8, 0.65, 0.8);
+  const ok = g.geoPlan(pads, {
+    pitchX: 0.65, pitchY: 0.8, direction: 'center', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10
+  });
+  assert.strictEqual(ok.conflicts.length, 0, JSON.stringify(ok.conflicts.slice(0, 3)));
+  const bad = g.geoPlan(pads, {
+    pitchX: 0.65, pitchY: 0.8, direction: 'center', viaDiameter: 0.6, trackWidth: 0.15, clearance: 0.10
+  });
+  assert.ok(bad.conflicts.some((c) => c.kind === 'plan-gap' && c.detail === '相邻孔盘'), JSON.stringify(bad.conflicts.slice(0, 3)));
 });
 
 console.log('\n' + passed + ' passed');

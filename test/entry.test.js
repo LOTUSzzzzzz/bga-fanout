@@ -2597,6 +2597,93 @@ async function main() {
     assert.strictEqual(ctx.bgaInstallActions().setNetBlindRule, ctx.bgaSetNetBlindRule);
   });
 
+  // ============ 矩形阵（X、Y 间距不同）============
+
+  function makeRectPins(rows, cols, cfg) {
+    cfg = cfg || {};
+    const px = cfg.pitchXMil === undefined ? 0.65 / MIL2MM : cfg.pitchXMil;
+    const py = cfg.pitchYMil === undefined ? 0.8 / MIL2MM : cfg.pitchYMil;
+    const padMil = cfg.padMil === undefined ? PAD_MIL : cfg.padMil;
+    const pins = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        pins.push({
+          padNumber: 'P' + (r * cols + c),
+          x: 1000 + c * px,
+          y: 2000 + r * py,
+          diameter: padMil,
+          net: 'SIG_' + r + '_' + c
+        });
+      }
+    }
+    return pins;
+  }
+
+  await test('矩形阵 0.65 × 0.8 / 焊盘 0.39：识别成功，自动套用推荐（孔 0.4 / 0.2、间距 0.10），计划零冲突', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeRectPins(8, 8) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.array.ok, true);
+    assert.ok(Math.abs(st.array.pitchX - 0.65) < 1e-6, 'pitchX=' + st.array.pitchX);
+    assert.ok(Math.abs(st.array.pitchY - 0.8) < 1e-6, 'pitchY=' + st.array.pitchY);
+    assert.strictEqual(st.error, null);
+    assert.strictEqual(st.params.viaDiameter, 0.4);
+    assert.strictEqual(st.params.viaDrill, 0.2);
+    assert.strictEqual(st.params.clearance, 0.10);
+    assert.strictEqual(st.plan.items.length, 64);
+    assert.strictEqual(st.plan.conflicts.length, 0, JSON.stringify(st.plan.conflicts.slice(0, 3)));
+    // 孔在 (焊盘 + 0.325, 焊盘 + 0.4)
+    const it = st.plan.items[9];
+    assert.ok(Math.abs(it.via.x - (it.pad.x + 0.325)) < 1e-6 && Math.abs(it.via.y - (it.pad.y + 0.4)) < 1e-6,
+      JSON.stringify(it.via));
+  });
+
+  await test('矩形阵 0.4 × 0.5 / 焊盘 0.25：狗骨放不下，按较窄的 0.4 推盘中孔 0.15 / 0.25，计划零冲突', async function () {
+    const { ctx, fake } = load({
+      frame: 'show',
+      pins: makeRectPins(10, 10, { pitchXMil: 0.4 / MIL2MM, pitchYMil: 0.5 / MIL2MM, padMil: 0.25 / MIL2MM })
+    });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.array.ok, true);
+    assert.strictEqual(st.recommend.mode, 'vip');
+    assert.strictEqual(st.params.direction, 'center');
+    assert.strictEqual(st.params.viaDiameter, 0.25);
+    assert.strictEqual(st.params.viaDrill, 0.15);
+    assert.strictEqual(st.plan.conflicts.length, 0, JSON.stringify(st.plan.conflicts.slice(0, 3)));
+  });
+
+  await test('两套网格错开的封装（仿 CPU1）必须拒绝：ragged-grid，没有计划', async function () {
+    const pins = [];
+    for (let r = 0; r < 10; r++) {
+      for (let c = 0; c < 10; c++) {
+        const shift = ((r + c) % 2 === 0) ? 0 : 1;
+        pins.push({
+          padNumber: 'P' + (r * 10 + c),
+          x: 1000 + c * PITCH_MIL + shift * 4.173,   // 0.106 mm
+          y: 2000 + r * PITCH_MIL + shift * 0.984,   // 0.025 mm
+          diameter: PAD_MIL,
+          net: 'SIG_' + r + '_' + c
+        });
+      }
+    }
+    const { ctx, fake } = load({ frame: 'show', pins: pins });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.array.ok, false);
+    assert.strictEqual(st.error, 'ragged-grid');
+    assert.strictEqual(st.plan, null);
+  });
+
+  await test('bgaRuleCeiling：给了 Y 间距就按矩形阵算（对角线与较窄方向取小）', function () {
+    const { ctx } = load({ frame: 'show' });
+    assert.ok(Math.abs(ctx.bgaRuleCeiling(0.8, 0.195, 0.15, 0.8) - ctx.bgaRuleCeiling(0.8, 0.195, 0.15)) < 1e-12,
+      'X = Y 时与方阵一致');
+    // 0.65 × 0.8：对角线一半 0.51539 → 2×(0.51539 − 0.195 − 0.15) = 0.34078；较窄方向 0.65 − 0.15 = 0.5
+    const c = ctx.bgaRuleCeiling(0.65, 0.195, 0.15, 0.8);
+    assert.ok(Math.abs(c - 0.3407764) < 1e-6, 'c=' + c);
+  });
+
   // ============ Task 10：设计规则（过孔）============
   // 真机：0.8mm pitch 板扇出后 DRC 报"过孔外径 15.7mil 应 ≥ 19.7mil"，下限来自
   // viaSize 规则的 minRadius（半径，mil）。规则 0.5mm 与对角狗骨几何上限 0.441mm
