@@ -101,6 +101,26 @@
   #netList .netRow { display: flex; align-items: center; gap: 4px; }
   #netList .netRow .net { flex: 1; min-width: 0; }
   #side .netRow select.vt { width: 62px; flex: none; padding: 1px 2px; font-size: 11px; height: 20px; }
+  #blindGenBtn { width: 100%; margin: 0 0 6px; padding: 4px 6px; font-size: 12px; }
+  /* 一键生成盲埋孔规则的对话框：盖在弹窗内容之上，规则列表自己滚动。 */
+  .overlay { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(27, 31, 36, .45); display: flex; align-items: center; justify-content: center; z-index: 50; }
+  .dlg { width: 440px; max-width: 92%; background: #ffffff; border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, .25); padding: 14px 16px; display: flex; flex-direction: column; font-size: 13px; color: #1f2328; }
+  .dlg-title { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
+  .dlg-sub { font-size: 12px; color: #57606a; }
+  .dlg-modes { margin: 8px 0 6px; font-size: 12px; }
+  .dlg-modes label { display: block; margin: 2px 0; }
+  .dlg-modes input { margin-right: 4px; }
+  .dlg-list { border: 1px solid #d0d7de; border-radius: 4px; max-height: 170px; overflow-y: auto; }
+  .dlg-list .row { display: flex; gap: 8px; padding: 4px 8px; border-bottom: 1px solid #eaeef2; font-size: 12px; }
+  .dlg-list .row:last-child { border-bottom: none; }
+  .dlg-list .row .nm { flex: none; width: 56px; font-weight: 600; }
+  .dlg-list .row .ly { flex: 1; }
+  .dlg-list .row .kd { flex: none; color: #57606a; }
+  .dlg-list .row.exists { color: #8c959f; }
+  .dlg-list .row.empty { color: #8c959f; padding: 10px 8px; }
+  .dlg-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+  #blindDlgWrite { background: #5588ff; border-color: #5588ff; color: #ffffff; }
+  #blindDlgWrite:disabled { background: #f6f8fa; border-color: #d0d7de; color: #8c959f; }
   /* 设计规则（过孔尺寸）：六项全表，可逐项修改、显式同步回板子。
      脏格子用琥珀色边框，非法值回滚时用红色边框闪一下（1.5s 后自己恢复）。 */
   #ruleBox { margin-top: 12px; border-top: 1px solid #d0d7de; padding-top: 10px; }
@@ -251,6 +271,7 @@
           <select id="blindRule"></select>
         </div>
         <div id="blindHint"></div>
+        <button id="blindGenBtn" type="button">一键生成盲埋孔规则</button>
         <input id="netSearch" placeholder="搜索网络">
         <div id="netBtns">
           <button id="netAll" type="button">全选</button>
@@ -267,6 +288,21 @@
     <div id="canvasWrap">
       <canvas id="cv"></canvas>
       <div id="empty">请点「选择器件」，然后在画布上点击目标 BGA</div>
+    </div>
+  </div>
+  <div id="blindDlg" class="overlay" style="display:none">
+    <div class="dlg">
+      <div class="dlg-title">生成盲埋孔规则</div>
+      <div class="dlg-sub" id="blindDlgSub"></div>
+      <div class="dlg-modes">
+        <label><input type="radio" name="blindMode" id="blindModeAdjacent" value="adjacent" checked> 相邻两层（1-2、2-3、3-4…）</label>
+        <label><input type="radio" name="blindMode" id="blindModePairs" value="pairs"> 每两层一组（1-2、3-4、5-6…）</label>
+      </div>
+      <div class="dlg-list" id="blindDlgList"></div>
+      <div class="dlg-btns">
+        <button id="blindDlgCancel" type="button">取消</button>
+        <button id="blindDlgWrite" type="button">写入设计规则</button>
+      </div>
     </div>
   </div>
   <div id="conflicts"></div>
@@ -335,7 +371,9 @@
    'ruleCeil', 'ruleBtn', 'ruleUndo', 'ruleWarn', 'ruleErr', 'ruleHint', 'planWarn',
    'ruleBox', 'recBtn', 'stats',
    'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone',
-   'padInfo', 'viaRuleBox', 'blindRule', 'blindHint', 'viaTypeBtns', 'viaAllThrough', 'viaAllBlind'
+   'padInfo', 'viaRuleBox', 'blindRule', 'blindHint', 'viaTypeBtns', 'viaAllThrough', 'viaAllBlind',
+   'blindGenBtn', 'blindDlg', 'blindDlgSub', 'blindDlgList', 'blindDlgCancel', 'blindDlgWrite',
+   'blindModeAdjacent', 'blindModePairs'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
   /* ---------------- 收起 / 展开（0.3.7） ----------------
@@ -387,6 +425,8 @@
     sawCollapsedH = false;
     invalidateSize();
     call('resize', { height: OPEN_HEIGHT });
+    // 收起期间用户可能在 EDA 里改了层数 / 加了盲埋孔规则：展开时重读一遍板子。
+    call('refreshBoard');
     render();
   }
 
@@ -500,9 +540,16 @@
   // 勾选态一律读沙箱的 st.allowedNets：iframe 不另存一份，避免"界面已勾但沙箱没勾"。
   function renderNets(st) {
     if (!st) { return; }
-    // 盲埋孔规则下拉：有规则才显示；没有规则时给一句说明，网络行的类型下拉全部禁用。
+    // 盲埋孔规则下拉：有规则才显示。类型下拉永远可点 —— 能不能选盲埋孔由沙箱判定（层数、规则），它会给提示。
     var rules = st.blindRules || [];
-    var canBlind = !!rules.length && !!(st.actions && typeof st.actions.setNetViaType === 'function');
+    var canAct = !!(st.actions && typeof st.actions.setNetViaType === 'function');
+    var layerN = st.layerCount;
+    var hint = '';
+    if (typeof layerN === 'number' && layerN < 4) {
+      hint = layerN + ' 层板层数太低：请把板子层数改为至少 4 层';
+    } else if (!rules.length) {
+      hint = '当前画布没有盲埋孔规则：可点「一键生成盲埋孔规则」，或先在设计规则里添加';
+    }
     var ruleHtml = '';
     for (var ri = 0; ri < rules.length; ri++) {
       ruleHtml += '<option value="' + esc(rules[ri].name) + '"' +
@@ -511,9 +558,10 @@
     el.blindRule.innerHTML = ruleHtml;
     el.blindRule.value = st.blindRuleName || '';
     el.viaRuleBox.style.display = rules.length ? '' : 'none';
-    el.blindHint.textContent = rules.length ? '' : '板子没有盲埋孔规则（先在设计规则里添加），这里不能选盲埋孔';
-    el.blindHint.style.display = rules.length ? 'none' : '';
-    el.viaTypeBtns.style.display = canBlind ? '' : 'none';
+    el.blindHint.textContent = hint;
+    el.blindHint.style.display = hint ? '' : 'none';
+    el.viaTypeBtns.style.display = canAct ? '' : 'none';
+    el.blindGenBtn.disabled = !(st.actions && typeof st.actions.generateBlindRules === 'function');
 
     var groups = groupNets(st);
     var allowed = st.allowedNets || {};
@@ -539,7 +587,7 @@
                 (allowed[g.net] === true ? ' checked' : '') + '>' +
                 '<span class="nm" title="' + esc(g.net || '(未连接)') + '">' + esc(g.net || '(未连接)') + '</span>' +
                 '<span class="ct">' + g.count + '</span></label>' +
-                '<select class="vt" data-net="' + encodeURIComponent(g.net) + '"' + (canBlind ? '' : ' disabled') + '>' +
+                '<select class="vt" data-net="' + encodeURIComponent(g.net) + '"' + (canAct ? '' : ' disabled') + '>' +
                 '<option value="through"' + (isBlind ? '' : ' selected') + '>通孔</option>' +
                 '<option value="blind"' + (isBlind ? ' selected' : '') + '>盲埋孔</option></select></div>';
       });
@@ -570,8 +618,7 @@
         if (Object.prototype.hasOwnProperty.call(cur, k) && cur[k] === 'blind') { map[k] = 'blind'; }
       }
       if (target.value === 'blind') { map[net] = 'blind'; } else { delete map[net]; }
-      call('setNetViaType', map);
-      render();
+      callAsync('setNetViaType', map);
       return;
     }
     var next = currentNetMap(st);
@@ -580,23 +627,107 @@
     render();
   });
 
+  // 调一个返回 promise 的沙箱动作：先按现有状态重画（被拒绝时下拉弹回原值），落定后再画一次。
+  function callAsync(name, arg, done) {
+    var r = call(name, arg);
+    render();
+    if (r && typeof r.then === 'function') {
+      r.then(function (res) { if (done) { done(res); } render(); }, function () { render(); });
+    } else if (done) { done(r); }
+    return r;
+  }
+
   // 过孔类型批量按钮与盲埋孔规则下拉。
   el.viaAllThrough.addEventListener('click', function () {
     if (!state()) { return; }
-    call('setNetViaType', {});
-    render();
+    callAsync('setNetViaType', {});
   });
   el.viaAllBlind.addEventListener('click', function () {
     var st = state();
     if (!st) { return; }
     var map = {};
     (st.pads || []).forEach(function (p) { map[netOf(p)] = 'blind'; });
-    call('setNetViaType', map);
-    render();
+    callAsync('setNetViaType', map);
   });
   el.blindRule.addEventListener('change', function () {
     call('setBlindRule', el.blindRule.value);
     render();
+  });
+
+  /* ---------------- 一键生成盲埋孔规则 ----------------
+   * 点按钮 -> 沙箱按当前层数出方案（不写板子）-> 弹出对话框，规则列表可滚动。
+   * 「写入设计规则」才真的改板子的设计规则；「取消」什么都不改。 */
+  function blindMode() {
+    return (el.blindModePairs && el.blindModePairs.checked) ? 'pairs' : 'adjacent';
+  }
+
+  function blindDlgOpen() {
+    return el.blindDlg.style.display !== 'none';
+  }
+
+  function renderBlindDlg(st) {
+    var p = st ? st.blindProposal : null;
+    var list = el.blindDlgList;
+    list.innerHTML = '';
+    if (!p || !p.items || !p.items.length) {
+      el.blindDlgSub.textContent = '没有可生成的规则';
+      el.blindDlgWrite.disabled = true;
+      var empty = document.createElement('div');
+      empty.className = 'row empty';
+      empty.textContent = '暂无方案';
+      list.appendChild(empty);
+      return;
+    }
+    var fresh = 0;
+    p.items.forEach(function (it) { if (!it.exists) { fresh++; } });
+    el.blindDlgSub.textContent = p.layerCount + ' 层板，共 ' + p.items.length + ' 条；其中 ' + fresh + ' 条待写入，已存在的不会重复写入';
+    p.items.forEach(function (it) {
+      var row = document.createElement('div');
+      row.className = 'row' + (it.exists ? ' exists' : '');
+      var nm = document.createElement('span');
+      nm.className = 'nm';
+      nm.textContent = it.name;
+      var ly = document.createElement('span');
+      ly.className = 'ly';
+      ly.textContent = it.startLabel + ' → ' + it.endLabel;
+      var kd = document.createElement('span');
+      kd.className = 'kd';
+      kd.textContent = it.kind + (it.exists ? '（已存在）' : '');
+      row.appendChild(nm);
+      row.appendChild(ly);
+      row.appendChild(kd);
+      list.appendChild(row);
+    });
+    el.blindDlgWrite.disabled = fresh === 0;
+  }
+
+  function openBlindDlg() {
+    el.blindDlg.style.display = 'flex';
+    renderBlindDlg(state());
+  }
+
+  function closeBlindDlg() {
+    el.blindDlg.style.display = 'none';
+  }
+
+  el.blindGenBtn.addEventListener('click', function () {
+    callAsync('generateBlindRules', blindMode(), function (res) {
+      if (res && res.ok) { openBlindDlg(); }
+    });
+  });
+
+  function onBlindModeChange() {
+    if (!blindDlgOpen()) { return; }
+    callAsync('generateBlindRules', blindMode(), function () { renderBlindDlg(state()); });
+  }
+  el.blindModeAdjacent.addEventListener('change', onBlindModeChange);
+  el.blindModePairs.addEventListener('change', onBlindModeChange);
+
+  el.blindDlgCancel.addEventListener('click', closeBlindDlg);
+  el.blindDlgWrite.addEventListener('click', function () {
+    callAsync('writeBlindRules', undefined, function (res) {
+      if (res && res.ok) { closeBlindDlg(); }
+    });
   });
 
   el.netSearch.addEventListener('input', function () { renderNets(state()); });
@@ -1519,6 +1650,7 @@
     el.sVia.textContent = plan ? plan.items.length : 0;
     el.sCon.textContent = plan && plan.conflicts ? plan.conflicts.length : 0;
     renderPadInfo(st);
+    if (blindDlgOpen()) { renderBlindDlg(st); }
 
     // 计划级冲突影响所有球，「允许跳过冲突球」救不了：按钮永远禁用。
     var hasPlanGap = !!(plan && plan.conflicts && plan.conflicts.some(function (c) {
@@ -1548,6 +1680,12 @@
     lastW = -1;
     lastH = -1;
     render();
+  });
+
+  // 弹窗重新获得焦点（用户刚从 EDA 的设置里改完层数 / 规则回来）：重读板子。
+  window.addEventListener('focus', function () {
+    var r = call('refreshBoard');
+    if (r && typeof r.then === 'function') { r.then(function () { render(); }, function () { render(); }); }
   });
 
   renderUnitLabels();

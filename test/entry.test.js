@@ -114,6 +114,26 @@ function makeRuleConfig(overrides) {
   return { 'RULE/RADIUS/viaSize': { ruleContext: rc } };
 }
 
+// 真机（4.1.130）getCurrentRuleConfiguration 的结构：{ name, config: { Physics: { ... } } }，
+// 盲埋孔规则在 config.Physics['Blind/Buried Via'].blindVia.table。
+function makeRealRuleConfig(table) {
+  return {
+    name: 'JLCPCB Capability(Ten Layers Board)',
+    config: {
+      Physics: {
+        'Blind/Buried Via': { blindVia: { editName: 'blindVia', isSetDefault: true, table: table || [] } },
+        'Via Size': { viaSize: { editName: 'viaSize', unit: 'mm', isSetDefault: true, form: {
+          viaOuterdiameterMin: 0.5, viaOuterdiameterMax: 10, viaOuterdiameterDefault: 0.61,
+          viaInnerdiameterMin: 0.3, viaInnerdiameterMax: 6.3, viaInnerdiameterDefault: 0.305
+        } } }
+      }
+    }
+  };
+}
+function realRule(name, s, e, key) {
+  return { name: name, startLayer: s, endLayer: e, used: false, key: key || 'blind0', viaSizeRule: '' };
+}
+
 function newEda(cfg) {
   cfg = cfg || {};
   const calls = {
@@ -305,22 +325,40 @@ function newEda(cfg) {
   // 读一次、只在用户点按钮时写一次；get 每次给副本（改返回值不等于改板子），
   // 只有 overwrite 成功才算写进"板子"，因此写失败后重读能看见未变的旧值。
   if (!cfg.noDrcApi) {
-    let board = (cfg.ruleConfig !== undefined) ? cfg.ruleConfig : makeRuleConfig();
+    // boardRef：测试中途可以换板子的规则（模拟用户在 EDA 里加了盲埋孔规则）。
+    const boardRef = cfg.boardRef || { value: (cfg.ruleConfig !== undefined) ? cfg.ruleConfig : makeRuleConfig() };
+    const readBoard = function () {
+      if (cfg.ruleRaw) { return boardRef.value; }
+      return JSON.parse(JSON.stringify(boardRef.value));
+    };
     eda.pcb_Drc = {
       getCurrentRuleConfiguration: function () {
         if (cfg.ruleGetThrows) { throw new Error('rule read failed'); }
         // 0.3.1：真机上这个接口还可能返回 promise / undefined / 完全不同的结构。
         if (cfg.ruleGetReject) { return Promise.reject(new Error('rule read rejected')); }
         if (Object.prototype.hasOwnProperty.call(cfg, 'ruleGetReturns')) { return cfg.ruleGetReturns; }
-        if (cfg.ruleRaw) { return board; }
-        return JSON.parse(JSON.stringify(board));
+        // 真机返回 Promise<{ config, name }>：ruleAsync 模拟这一条。
+        if (cfg.ruleAsync) { return Promise.resolve(readBoard()); }
+        return readBoard();
       },
       overwriteCurrentRuleConfiguration: function (config) {
         calls.ruleWrites.push(config);
         if (cfg.ruleWriteThrows) { throw new Error('rule write failed'); }
         if (Object.prototype.hasOwnProperty.call(cfg, 'ruleWriteReturns')) { return cfg.ruleWriteReturns; }
-        board = JSON.parse(JSON.stringify(config));
+        const copy = JSON.parse(JSON.stringify(config));
+        // 真机结构：写回的是 config 字段，板子仍是 { config, name }。
+        boardRef.value = (boardRef.value && boardRef.value.config) ? { name: boardRef.value.name, config: copy } : copy;
         return true;
+      }
+    };
+  }
+
+  // 铜箔层数（真机：Promise<number>）。默认 10 层：不关心层数的用例不该被"层数太低"挡住。
+  if (!cfg.noLayerApi) {
+    eda.pcb_Layer = {
+      getTheNumberOfCopperLayers: function () {
+        if (cfg.layerThrows) { return Promise.reject(new Error('layer read failed')); }
+        return Promise.resolve(cfg.layerCount === undefined ? 10 : cfg.layerCount);
       }
     };
   }
@@ -2216,19 +2254,19 @@ async function main() {
   await test('bgaSetNetViaType：按网络记过孔类型（只存盲埋孔）；板子没有规则时不接受盲埋孔', async function () {
     const { ctx, fake } = await loadPlanned({ ruleConfig: makeBlindRules() });
     const st = fake.eda.__bgaFanout;
-    ctx.bgaSetNetViaType({ SIG_0_0: 'blind', SIG_0_1: 'through', SIG_0_2: 'blind' });
+    await ctx.bgaSetNetViaType({ SIG_0_0: 'blind', SIG_0_1: 'through', SIG_0_2: 'blind' });
     assert.deepStrictEqual(Object.keys(st.netViaType).sort(), ['SIG_0_0', 'SIG_0_2']);
     assert.strictEqual(st.netViaType.SIG_0_0, 'blind');
-    ctx.bgaSetNetViaType({ SIG_0_0: 'through' });
+    await ctx.bgaSetNetViaType({ SIG_0_0: 'through' });
     assert.deepStrictEqual(Object.keys(st.netViaType), []);
     const noRule = await loadPlanned({});
-    noRule.ctx.bgaSetNetViaType({ SIG_0_0: 'blind' });
+    await noRule.ctx.bgaSetNetViaType({ SIG_0_0: 'blind' });
     assert.deepStrictEqual(Object.keys(noRule.fake.eda.__bgaFanout.netViaType), []);
   });
 
   await test('bgaSetNetViaType：换器件后清空', async function () {
     const { ctx, fake } = await loadPlanned({ ruleConfig: makeBlindRules() });
-    ctx.bgaSetNetViaType({ SIG_0_0: 'blind' });
+    await ctx.bgaSetNetViaType({ SIG_0_0: 'blind' });
     await ctx.bgaLoadComponent({ primitiveId: 'comp_2' });
     assert.deepStrictEqual(Object.keys(fake.eda.__bgaFanout.netViaType), []);
   });
@@ -2252,7 +2290,7 @@ async function main() {
 
   await test('bgaApply：A 网络通孔、B 网络盲埋孔、C 网络通孔 -> viaType 与盲埋孔规则名按网络给', async function () {
     const { ctx, fake } = await loadPlanned({ ruleConfig: makeBlindRules() });
-    ctx.bgaSetNetViaType({ SIG_0_0: 'through', SIG_0_1: 'blind', SIG_0_2: 'through' });
+    await ctx.bgaSetNetViaType({ SIG_0_0: 'through', SIG_0_1: 'blind', SIG_0_2: 'through' });
     ctx.bgaSetBlindRule('L2-L3');
     await ctx.bgaApply();
     assert.strictEqual(fake.calls.vias.length, 9);
@@ -2280,11 +2318,11 @@ async function main() {
 
   await test('重做按撤销时的那组过孔类型写回（撤销之后改了类型也不受影响）', async function () {
     const { ctx, fake } = await loadPlanned({ ruleConfig: makeBlindRules() });
-    ctx.bgaSetNetViaType({ SIG_0_1: 'blind' });
+    await ctx.bgaSetNetViaType({ SIG_0_1: 'blind' });
     await ctx.bgaApply();
     await ctx.bgaUndoLastApply();
     await settle();
-    ctx.bgaSetNetViaType({ SIG_0_1: 'through', SIG_0_2: 'blind' });
+    await ctx.bgaSetNetViaType({ SIG_0_1: 'through', SIG_0_2: 'blind' });
     await ctx.bgaRedoLastApply();
     await settle();
     const redone = fake.calls.vias.slice(9);
@@ -2298,8 +2336,173 @@ async function main() {
   await test('bgaUpdatePlanWarning：有网络用盲埋孔时给一条 HDI 提示', async function () {
     const { ctx, st } = await loadPlanned({ ruleConfig: makeBlindRules() });
     assert.ok(!st.warning || st.warning.indexOf('盲埋孔') < 0, String(st.warning));
-    ctx.bgaSetNetViaType({ SIG_0_0: 'blind', SIG_0_1: 'blind' });
+    await ctx.bgaSetNetViaType({ SIG_0_0: 'blind', SIG_0_1: 'blind' });
     assert.ok(st.warning.indexOf('盲埋孔') >= 0 && st.warning.indexOf('L1-L2') >= 0 && st.warning.indexOf('2') >= 0, String(st.warning));
+  });
+
+  // ============ 板子层数、盲埋孔规则刷新与一键生成 ============
+
+  await test('bgaReadViaRule：真机结构（config.Physics["Blind/Buried Via"].blindVia.table，异步返回）读出盲埋孔规则', async function () {
+    const { ctx, fake } = load({ frame: 'show', ruleConfig: makeRealRuleConfig([realRule('1-3', 1, 16)]), ruleAsync: true });
+    const r = ctx.bgaReadViaRule();
+    assert.strictEqual(typeof r.then, 'function', '异步返回时给调用方一个 promise');
+    await r;
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.blindRules.length, 1);
+    assert.strictEqual(st.blindRules[0].name, '1-3');
+    assert.strictEqual(st.blindRules[0].startLayer, 1);
+    assert.strictEqual(st.blindRules[0].endLayer, 16);
+    assert.strictEqual(st.blindRuleName, '1-3');
+    // 真机结构里没有旧版的 minRadius / minInner：过孔尺寸表照旧收起，不影响盲埋孔规则
+    assert.strictEqual(st.viaRule.ok, false);
+  });
+
+  await test('bgaRefreshBoard：重新读层数与盲埋孔规则（弹窗展开后要能看到板子的新状态）', async function () {
+    const cfg = { frame: 'show', boardRef: { value: makeRealRuleConfig([]) }, layerCount: 2, ruleAsync: true };
+    const { ctx, fake } = load(cfg);
+    await ctx.bgaRefreshBoard();
+    let st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.layerCount, 2);
+    assert.strictEqual(st.blindRules.length, 0);
+    // 用户在 EDA 里把板子改成 10 层并加了一条盲埋孔规则
+    cfg.boardRef.value = makeRealRuleConfig([realRule('1-3', 1, 16)]);
+    cfg.layerCount = 10;
+    const rev = st.revision;
+    await ctx.bgaRefreshBoard();
+    st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.layerCount, 10);
+    assert.deepStrictEqual(Array.from(st.blindRules, function (r) { return r.name; }), ['1-3']);
+    assert.ok(st.revision > rev, '状态变了要 bump，弹窗才会重画');
+    // 没变化就不 bump
+    const rev2 = st.revision;
+    await ctx.bgaRefreshBoard();
+    assert.strictEqual(fake.eda.__bgaFanout.revision, rev2);
+  });
+
+  await test('bgaSetNetViaType：2 层板选盲埋孔 -> 拒绝并提示层数太低，类型不变；通孔不受限', async function () {
+    const { ctx, fake, st } = await loadPlanned({ ruleConfig: makeRealRuleConfig([realRule('1-3', 1, 16)]), layerCount: 2 });
+    await ctx.bgaSetNetViaType({ SIG_0_0: 'blind' });
+    assert.deepStrictEqual(Object.keys(st.netViaType), []);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg, '2 层板层数太低，请把板子层数改为至少 4 层');
+    assert.strictEqual(last.type, 'warn');
+    await ctx.bgaSetNetViaType({});
+    assert.deepStrictEqual(Object.keys(st.netViaType), []);
+  });
+
+  await test('bgaSetNetViaType：≥4 层但板子没有盲埋孔规则 -> 拒绝并提示先加规则', async function () {
+    const { ctx, fake, st } = await loadPlanned({ ruleConfig: makeRealRuleConfig([]), layerCount: 10 });
+    await ctx.bgaSetNetViaType({ SIG_0_0: 'blind' });
+    assert.deepStrictEqual(Object.keys(st.netViaType), []);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.msg, '当前画布没有盲埋孔规则，请添加盲埋孔规则后再更改');
+    assert.strictEqual(last.type, 'warn');
+  });
+
+  await test('bgaSetNetViaType：先重读板子再判定（弹窗收起期间板子改了也算数）', async function () {
+    const cfg = { frame: 'show', pins: makeGridPins(3), boardRef: { value: makeRealRuleConfig([]) }, layerCount: 2, ruleAsync: true };
+    const { ctx, fake } = load(cfg);
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    st.array = ctx.geoDetectArray(st.pads, { minPads: 9 });
+    ctx.bgaComputePlan();
+    await ctx.bgaSetNetViaType({ SIG_0_0: 'blind' });
+    assert.deepStrictEqual(Object.keys(st.netViaType), [], '当时还是 2 层');
+    cfg.boardRef.value = makeRealRuleConfig([realRule('1-3', 1, 16)]);
+    cfg.layerCount = 10;
+    await ctx.bgaSetNetViaType({ SIG_0_0: 'blind' });
+    assert.strictEqual(st.netViaType.SIG_0_0, 'blind');
+  });
+
+  await test('bgaGenerateBlindRules：2 层板拒绝；10 层板按相邻两层生成 9 条（1-2 … 9-10）', async function () {
+    const two = await loadPlanned({ ruleConfig: makeRealRuleConfig([]), layerCount: 2 });
+    const r2 = await two.ctx.bgaGenerateBlindRules('adjacent');
+    assert.strictEqual(r2.ok, false);
+    assert.strictEqual(two.fake.calls.toasts[two.fake.calls.toasts.length - 1].msg, '2 层板层数太低，请把板子层数改为至少 4 层');
+
+    const ten = await loadPlanned({ ruleConfig: makeRealRuleConfig([realRule('2-3', 15, 16, 'blind0')]), layerCount: 10 });
+    const r = await ten.ctx.bgaGenerateBlindRules('adjacent');
+    assert.strictEqual(r.ok, true);
+    assert.strictEqual(r.layerCount, 10);
+    const items = Array.from(r.items, function (it) {
+      return { name: it.name, s: it.startLayer, e: it.endLayer, kind: it.kind, exists: it.exists };
+    });
+    assert.deepStrictEqual(items.map(function (i) { return i.name; }),
+      ['1-2', '2-3', '3-4', '4-5', '5-6', '6-7', '7-8', '8-9', '9-10']);
+    assert.deepStrictEqual(items[0], { name: '1-2', s: 1, e: 15, kind: '盲孔', exists: false });
+    assert.deepStrictEqual(items[1], { name: '2-3', s: 15, e: 16, kind: '埋孔', exists: true });
+    assert.deepStrictEqual(items[8], { name: '9-10', s: 22, e: 2, kind: '盲孔', exists: false });
+
+    const four = await loadPlanned({ ruleConfig: makeRealRuleConfig([]), layerCount: 4 });
+    const r4 = await four.ctx.bgaGenerateBlindRules('adjacent');
+    assert.deepStrictEqual(Array.from(r4.items, function (it) { return it.name; }), ['1-2', '2-3', '3-4']);
+    assert.deepStrictEqual(Array.from(r4.items, function (it) { return it.endLayer; }), [15, 16, 2]);
+
+    const unknown = await loadPlanned({ ruleConfig: makeRealRuleConfig([]), noLayerApi: true });
+    const ru = await unknown.ctx.bgaGenerateBlindRules('adjacent');
+    assert.strictEqual(ru.ok, false);
+    assert.ok(unknown.fake.calls.toasts[unknown.fake.calls.toasts.length - 1].msg.indexOf('层数') >= 0);
+  });
+
+  await test('bgaGenerateBlindRules：每两层一组（1-2、3-4、5-6…）', async function () {
+    const ten = await loadPlanned({ ruleConfig: makeRealRuleConfig([]), layerCount: 10 });
+    const r = await ten.ctx.bgaGenerateBlindRules('pairs');
+    assert.deepStrictEqual(Array.from(r.items, function (it) { return it.name; }), ['1-2', '3-4', '5-6', '7-8', '9-10']);
+    assert.deepStrictEqual(Array.from(r.items, function (it) { return it.endLayer; }), [15, 17, 19, 21, 2]);
+  });
+
+  await test('bgaWriteBlindRules：把生成的规则写进设计规则（只写 config 字段），写完重读', async function () {
+    const board = makeRealRuleConfig([realRule('2-3', 15, 16, 'blind0')]);
+    const { ctx, fake, st } = await loadPlanned({ boardRef: { value: board }, layerCount: 10, ruleAsync: true });
+    await ctx.bgaGenerateBlindRules('adjacent');
+    const res = await ctx.bgaWriteBlindRules();
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.count, 8, '9 条里 2-3 已存在');
+    assert.strictEqual(fake.calls.ruleWrites.length, 1);
+    const written = fake.calls.ruleWrites[0];
+    const table = written.Physics['Blind/Buried Via'].blindVia.table;
+    assert.strictEqual(table.length, 9);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(table[1])),
+      { name: '1-2', startLayer: 1, endLayer: 15, used: false, key: 'blind1', viaSizeRule: '' });
+    assert.strictEqual(table[0].name, '2-3', '已存在的规则排在最前、原样保留');
+    assert.strictEqual(table[0].key, 'blind0', '已存在的规则 key 不变');
+    // 板子里的原对象没有被就地改动
+    assert.strictEqual(board.config.Physics['Blind/Buried Via'].blindVia.table.length, 1);
+    assert.deepStrictEqual(Array.from(st.blindRules, function (r) { return r.name; }).sort(),
+      ['1-2', '2-3', '3-4', '4-5', '5-6', '6-7', '7-8', '8-9', '9-10'].sort());
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('8') >= 0 && last.msg.indexOf('盲埋孔规则') >= 0, last.msg);
+    assert.strictEqual(last.type, 'success');
+  });
+
+  await test('bgaWriteBlindRules：平台拒绝 -> 报错、不谎报，规则清单不变', async function () {
+    const { ctx, fake, st } = await loadPlanned({ ruleConfig: makeRealRuleConfig([]), layerCount: 10, ruleWriteReturns: false });
+    await ctx.bgaGenerateBlindRules('adjacent');
+    const res = await ctx.bgaWriteBlindRules();
+    assert.strictEqual(res.ok, false);
+    assert.strictEqual(st.blindRules.length, 0);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.strictEqual(last.type, 'error');
+  });
+
+  await test('bgaWriteBlindRules：没点过生成 / 读不到盲埋孔列表 -> 一条都不写', async function () {
+    const a = await loadPlanned({ ruleConfig: makeRealRuleConfig([]), layerCount: 10 });
+    const ra = await a.ctx.bgaWriteBlindRules();
+    assert.strictEqual(ra.ok, false);
+    assert.strictEqual(a.fake.calls.ruleWrites.length, 0);
+    const b = await loadPlanned({ ruleConfig: makeRuleConfig(), layerCount: 10 });   // 旧结构里没有盲埋孔列表
+    await b.ctx.bgaGenerateBlindRules('adjacent');
+    const rb = await b.ctx.bgaWriteBlindRules();
+    assert.strictEqual(rb.ok, false);
+    assert.strictEqual(b.fake.calls.ruleWrites.length, 0);
+  });
+
+  await test('bgaInstallActions：安装 refreshBoard / generateBlindRules / writeBlindRules', function () {
+    const { ctx } = load({ frame: 'show' });
+    const actions = ctx.bgaInstallActions();
+    assert.strictEqual(actions.refreshBoard, ctx.bgaRefreshBoard);
+    assert.strictEqual(actions.generateBlindRules, ctx.bgaGenerateBlindRules);
+    assert.strictEqual(actions.writeBlindRules, ctx.bgaWriteBlindRules);
   });
 
   // ============ Task 10：设计规则（过孔）============
@@ -2986,8 +3189,12 @@ async function main() {
 
   await test('规则诊断：getCurrentRuleConfiguration 拒绝 -> stage=reject，error 非空', async function () {
     const { ctx, fake } = load({ frame: 'show', ruleGetReject: true });
-    assert.strictEqual(ctx.bgaReadViaRule().ok, false);
+    // 异步返回时 bgaReadViaRule 交回一个 promise（而不是同步的 viaRule），等它落定再断言。
+    const pending = ctx.bgaReadViaRule();
+    assert.strictEqual(typeof pending.then, 'function');
+    await pending;
     await settle();
+    assert.strictEqual(fake.eda.__bgaFanout.viaRule.ok, false);
 
     const d = fake.eda.__bgaFanout.ruleDebug;
     assert.ok(d, '拒绝路径上没有留下 ruleDebug');

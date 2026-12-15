@@ -3,7 +3,8 @@
  *   A. 预览里的焊盘按外形画，并显示编号与网络（截图人工看）
  *   B. 单击焊盘 -> 顶部属性行：焊盘 → 层 → 网络 → 形状 → 宽 → 高 →（矩形）圆角；
  *      网络只显示四位、悬浮看全名，无网络写"网络无"；点空白取消选中
- *   C. 网络行的过孔类型下拉与盲埋孔规则下拉：有规则才可选，改动回调沙箱
+ *   C. 网络行的过孔类型下拉与盲埋孔规则下拉：下拉永远可点，层数 / 规则只影响提示
+ *   D. 一键生成盲埋孔规则：弹出对话框、列表可滚动、可切换分组、写入 / 取消
  * 任一断言失败 exitCode = 1；PADINFO_SHOT=1 时把截图存到系统临时目录。
  *
  * 运行：node tools\pad-info-check.cjs
@@ -80,6 +81,8 @@ function buildState() {
     blindRules: [],
     blindRuleName: '',
     netViaType: {},
+    layerCount: 10,
+    blindProposal: null,
     lastApply: null,
     redoStack: [],
     revision: 7
@@ -101,8 +104,46 @@ function check(label, ok, detail) {
       pick: noop, cancelPick: noop, setParams: noop, setNets: noop, highlight: noop,
       apply: noop, undoLast: noop, redoLast: noop, recommend: noop,
       lowerRule: noop, writeRule: noop, resize: noop, locate: function () { return true; },
-      setNetViaType: function (m) { window.__calls.push('setNetViaType:' + JSON.stringify(m)); st.netViaType = m; st.revision++; },
-      setBlindRule: function (n) { window.__calls.push('setBlindRule:' + n); st.blindRuleName = n; st.revision++; }
+      setNetViaType: function (m) {
+        window.__calls.push('setNetViaType:' + JSON.stringify(m)); st.netViaType = m; st.revision++;
+        return Promise.resolve(st.netViaType);
+      },
+      setBlindRule: function (n) { window.__calls.push('setBlindRule:' + n); st.blindRuleName = n; st.revision++; return Promise.resolve(n); },
+      refreshBoard: function () { window.__calls.push('refreshBoard'); return Promise.resolve(st); },
+      generateBlindRules: function (mode) {
+        window.__calls.push('generateBlindRules:' + mode);
+        var n = st.layerCount;
+        if (typeof n !== 'number' || n < 4) {
+          st.blindProposal = null; st.revision++;
+          return Promise.resolve({ ok: false, reason: 'layers', items: [] });
+        }
+        var names = [];
+        var step = mode === 'pairs' ? 2 : 1;
+        for (var a = 0; a + 1 < n; a += step) { names.push((a + 1) + '-' + (a + 2)); }
+        var items = names.map(function (nm) {
+          var q = nm.split('-');
+          return {
+            name: nm, startLayer: 0, endLayer: 0,
+            startLabel: q[0] === '1' ? '顶层' : ('内层' + (q[0] - 1)),
+            endLabel: q[1] === String(n) ? '底层' : ('内层' + (q[1] - 1)),
+            kind: (q[0] === '1' || q[1] === String(n)) ? '盲孔' : '埋孔',
+            exists: false
+          };
+        });
+        st.blindProposal = { mode: mode, layerCount: n, items: items };
+        st.revision++;
+        return Promise.resolve({ ok: true, layerCount: n, items: items });
+      },
+      writeBlindRules: function () {
+        window.__calls.push('writeBlindRules');
+        var pr = st.blindProposal;
+        var fresh = pr ? pr.items.filter(function (it) { return !it.exists; }) : [];
+        st.blindRules = fresh.map(function (it) { return { name: it.name, startLayer: 1, endLayer: 2 }; });
+        st.blindRuleName = st.blindRules.length ? st.blindRules[0].name : '';
+        st.blindProposal = null;
+        st.revision++;
+        return Promise.resolve({ ok: true, count: fresh.length });
+      }
     };
     window.__calls = [];
     var eda = { __bgaFanout: st, __bgaFanoutAlive: Date.now() };
@@ -228,57 +269,132 @@ function check(label, ok, detail) {
   var blank = await info();
   allOk = check('点空白取消选中', blank.display === 'none', 'display=' + blank.display) && allOk;
 
-  console.log('\n=== C. 按网络选过孔类型 ===');
-  var noRule = await page.evaluate(function () {
-    return {
-      ruleBox: getComputedStyle(document.querySelector('#viaRuleBox')).display,
-      hint: document.querySelector('#blindHint').textContent,
-      disabled: Array.prototype.every.call(document.querySelectorAll('#netList select.vt'), function (s) { return s.disabled; }),
-      count: document.querySelectorAll('#netList select.vt').length
-    };
-  });
-  allOk = check('没有盲埋孔规则：规则下拉隐藏、给提示、类型下拉全禁用',
-    noRule.ruleBox === 'none' && noRule.hint.indexOf('盲埋孔') >= 0 && noRule.disabled && noRule.count > 0,
-    JSON.stringify(noRule)) && allOk;
+  function netState() {
+    return page.evaluate(function () {
+      return {
+        ruleBox: getComputedStyle(document.querySelector('#viaRuleBox')).display,
+        hint: document.querySelector('#blindHint').textContent,
+        hintShown: getComputedStyle(document.querySelector('#blindHint')).display !== 'none',
+        enabled: Array.prototype.every.call(document.querySelectorAll('#netList select.vt'), function (s) { return !s.disabled; }),
+        count: document.querySelectorAll('#netList select.vt').length,
+        genDisabled: document.querySelector('#blindGenBtn').disabled
+      };
+    });
+  }
+  function setBoard(patch) {
+    return page.evaluate(function (p) {
+      var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+      Object.keys(p).forEach(function (k) { st[k] = p[k]; });
+      st.revision++;
+    }, patch);
+  }
+  function callsNoRefresh() {
+    return page.evaluate(function () {
+      return window.__calls.filter(function (c) { return c.indexOf('refreshBoard') !== 0; });
+    });
+  }
 
-  await page.evaluate(function () {
-    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
-    st.blindRules = [{ name: 'L1-L2', startLayer: 1, endLayer: 15 }, { name: 'L2-L3', startLayer: 15, endLayer: 16 }];
-    st.blindRuleName = 'L1-L2';
-    st.revision++;
-  });
+  console.log('\n=== C. 按网络选过孔类型 ===');
+  var noRule = await netState();
+  allOk = check('没有盲埋孔规则（10 层）：规则下拉隐藏、提示缺规则、类型下拉可点',
+    noRule.ruleBox === 'none' && noRule.hint.indexOf('当前画布没有盲埋孔规则') >= 0 && noRule.hintShown &&
+    noRule.enabled && noRule.count > 0 && !noRule.genDisabled, JSON.stringify(noRule)) && allOk;
+
+  await setBoard({ layerCount: 2 });
+  await page.waitForTimeout(400);
+  var two = await netState();
+  allOk = check('2 层板：提示层数太低，类型下拉仍然可点',
+    two.hint.indexOf('2 层板层数太低') >= 0 && two.enabled && two.count > 0, JSON.stringify(two)) && allOk;
+
+  await setBoard({ layerCount: 10, blindRules: [{ name: 'L1-L2', startLayer: 1, endLayer: 15 }, { name: 'L2-L3', startLayer: 15, endLayer: 16 }], blindRuleName: 'L1-L2' });
   await page.waitForTimeout(500);
-  var withRule = await page.evaluate(function () {
-    return {
-      ruleBox: getComputedStyle(document.querySelector('#viaRuleBox')).display,
-      options: Array.prototype.map.call(document.querySelectorAll('#blindRule option'), function (o) { return o.value; }),
-      enabled: Array.prototype.every.call(document.querySelectorAll('#netList select.vt'), function (s) { return !s.disabled; }),
-      btns: getComputedStyle(document.querySelector('#viaTypeBtns')).display
-    };
+  var withRule = await netState();
+  var options = await page.evaluate(function () {
+    return Array.prototype.map.call(document.querySelectorAll('#blindRule option'), function (o) { return o.value; });
   });
-  allOk = check('有盲埋孔规则：规则下拉列出规则、类型下拉可选、批量按钮出现',
-    withRule.ruleBox !== 'none' && withRule.options.join(',') === 'L1-L2,L2-L3' && withRule.enabled && withRule.btns !== 'none',
-    JSON.stringify(withRule)) && allOk;
+  allOk = check('有盲埋孔规则：规则下拉列出规则、提示消失、类型下拉可点',
+    withRule.ruleBox !== 'none' && options.join(',') === 'L1-L2,L2-L3' && !withRule.hintShown && withRule.enabled,
+    JSON.stringify(withRule) + ' options=' + options.join(',')) && allOk;
 
   await page.selectOption('#blindRule', 'L2-L3');
   await page.waitForTimeout(400);
   await page.selectOption('#netList select.vt[data-net="NET_LONG_NAME_01"]', 'blind');
   await page.waitForTimeout(400);
-  calls = await page.evaluate(function () { return window.__calls; });
+  calls = await callsNoRefresh();
   allOk = check('改规则与网络类型都回调沙箱',
     calls.join('|') === 'setBlindRule:L2-L3|setNetViaType:{"NET_LONG_NAME_01":"blind"}', calls.join('|')) && allOk;
   await page.click('#viaAllBlind');
   await page.waitForTimeout(400);
   await page.click('#viaAllThrough');
   await page.waitForTimeout(400);
-  calls = await page.evaluate(function () { return window.__calls; });
+  calls = await callsNoRefresh();
   allOk = check('批量按钮：全部盲埋孔再全部通孔',
     calls[calls.length - 2].indexOf('setNetViaType:{') === 0 && calls[calls.length - 2].indexOf('"NET_LONG_NAME_01":"blind"') > 0 &&
     calls[calls.length - 1] === 'setNetViaType:{}', calls.slice(-2).join('|')) && allOk;
-
-  // 留一张"有规则 + 一个网络选了盲埋孔 + 选中一颗焊盘"的截图
   await page.selectOption('#netList select.vt[data-net="NET_LONG_NAME_01"]', 'blind');
   await page.waitForTimeout(400);
+
+  console.log('\n=== D. 一键生成盲埋孔规则 ===');
+  await setBoard({ layerCount: 2 });
+  await page.waitForTimeout(400);
+  await page.click('#blindGenBtn');
+  await page.waitForTimeout(500);
+  var dlg2 = await page.evaluate(function () { return getComputedStyle(document.querySelector('#blindDlg')).display; });
+  allOk = check('2 层板点生成：沙箱拒绝，不弹对话框', dlg2 === 'none', dlg2) && allOk;
+
+  await setBoard({ layerCount: 10 });
+  await page.waitForTimeout(400);
+  await page.click('#blindGenBtn');
+  await page.waitForTimeout(600);
+  function dlgState() {
+    return page.evaluate(function () {
+      var list = document.querySelector('#blindDlgList');
+      return {
+        display: getComputedStyle(document.querySelector('#blindDlg')).display,
+        rows: Array.prototype.map.call(list.querySelectorAll('.row'), function (r) { return r.textContent.replace(/\s+/g, ' ').trim(); }),
+        scrollHeight: list.scrollHeight, clientHeight: list.clientHeight,
+        sub: document.querySelector('#blindDlgSub').textContent,
+        writeDisabled: document.querySelector('#blindDlgWrite').disabled
+      };
+    });
+  }
+  var dlg = await dlgState();
+  allOk = check('10 层板点生成：弹出对话框，列出 9 条相邻层规则',
+    dlg.display === 'flex' && dlg.rows.length === 9 && dlg.rows[0].indexOf('1-2') >= 0 &&
+    dlg.rows[0].indexOf('顶层') >= 0 && dlg.rows[0].indexOf('内层1') >= 0 && dlg.rows[0].indexOf('盲孔') >= 0 &&
+    dlg.rows[8].indexOf('9-10') >= 0 && dlg.rows[8].indexOf('底层') >= 0, JSON.stringify(dlg.rows)) && allOk;
+  allOk = check('规则列表可以滚动（内容比可视区高）', dlg.scrollHeight > dlg.clientHeight + 1,
+    'scrollHeight=' + dlg.scrollHeight + ' clientHeight=' + dlg.clientHeight) && allOk;
+  if (process.env.PADINFO_SHOT === '1') {
+    var shotDlg = path.join(os.tmpdir(), 'blind-dlg.png');
+    await page.screenshot({ path: shotDlg });
+    console.log('  screenshot: ' + shotDlg);
+  }
+  await page.check('#blindModePairs');
+  await page.waitForTimeout(600);
+  var pairs = await dlgState();
+  allOk = check('切到「每两层一组」：5 条（1-2、3-4、5-6、7-8、9-10）',
+    pairs.display === 'flex' && pairs.rows.length === 5 && pairs.rows[1].indexOf('3-4') >= 0, JSON.stringify(pairs.rows)) && allOk;
+  await page.click('#blindDlgWrite');
+  await page.waitForTimeout(600);
+  var afterWrite = await page.evaluate(function () {
+    return {
+      display: getComputedStyle(document.querySelector('#blindDlg')).display,
+      options: Array.prototype.map.call(document.querySelectorAll('#blindRule option'), function (o) { return o.value; })
+    };
+  });
+  calls = await callsNoRefresh();
+  allOk = check('写入设计规则：对话框关闭，规则下拉出现新规则',
+    calls[calls.length - 1] === 'writeBlindRules' && afterWrite.display === 'none' &&
+    afterWrite.options.join(',') === '1-2,3-4,5-6,7-8,9-10', JSON.stringify(afterWrite) + ' calls=' + calls.slice(-1).join('|')) && allOk;
+  await page.click('#blindGenBtn');
+  await page.waitForTimeout(600);
+  await page.click('#blindDlgCancel');
+  await page.waitForTimeout(200);
+  var afterCancel = await page.evaluate(function () { return getComputedStyle(document.querySelector('#blindDlg')).display; });
+  allOk = check('取消：对话框关闭', afterCancel === 'none', afterCancel) && allOk;
+
+  // 留一张"有规则 + 一个网络选了盲埋孔 + 选中一颗焊盘"的截图
   await page.mouse.click(pos(1).x, pos(1).y);
   await page.waitForTimeout(300);
   if (process.env.PADINFO_SHOT === '1') {

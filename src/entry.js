@@ -73,9 +73,13 @@ function bgaState() {
       redoStack: [],
       // 按网络选的过孔类型：只有选了盲埋孔的网络记在这里（'blind'），其余默认通孔。
       netViaType: {},
-      // 板子的盲埋孔规则（来自 viaSize 规则的 blinds.content）与当前选中的那条规则名。
+      // 板子的盲埋孔规则（真机：config.Physics['Blind/Buried Via'].blindVia.table）与当前选中的那条规则名。
       blindRules: [],
       blindRuleName: '',
+      // 板子的铜箔层数；读不到就是 null（判定时按"未知"处理）。
+      layerCount: null,
+      // 「一键生成盲埋孔规则」给出的方案（只出方案，写入由用户点按钮触发）。
+      blindProposal: null,
       params: JSON.parse(JSON.stringify(BGA_DEFAULTS)),
       // 网络清单：netClasses 是分类结果（signal|power|ground|none），
       // allowedNets 是弹窗里勾选框的真实来源（net -> boolean）。
@@ -790,6 +794,7 @@ function bgaLoadComponent(comp) {
       // 规则只读：换器件后顺手读一次，弹窗里的"设计规则（过孔）"才有值，
       // 几何上限也才有 pitch/padR 可算。写规则永远只由用户点按钮触发。
       bgaReadViaRule();
+      try { bgaReadLayerCount().then(function () { bgaBump(); }); } catch (e) { /* 读不到层数不影响扇出 */ }
       bgaComputePlan();
       return st;
     });
@@ -1101,22 +1106,235 @@ function bgaSetParams(params) {
   return st.params;
 }
 
-/* 按网络选过孔类型：整份替换。只有 'blind'（盲埋孔）会被记下，其余网络一律通孔；
- * 板子没有盲埋孔规则时盲埋孔不被接受（没有规则名，平台会拒绝这样的过孔）。 */
+/* ---------------- 板子层数与盲埋孔规则（刷新 / 校验 / 一键生成） ---------------- */
+
+// 铜箔层数（真机 Promise<number>）。读不到就是 null：判定时按"未知"处理，不冤枉用户。
+function bgaReadLayerCount() {
+  var st = bgaState();
+  var api = null;
+  try { api = (typeof eda === 'undefined') ? null : eda.pcb_Layer; } catch (e) { api = null; }
+  if (!api || typeof api.getTheNumberOfCopperLayers !== 'function') {
+    st.layerCount = null;
+    return Promise.resolve(null);
+  }
+  var r;
+  try { r = api.getTheNumberOfCopperLayers(); } catch (e2) {
+    st.layerCount = null;
+    return Promise.resolve(null);
+  }
+  return bgaAsPromise(function () { return r; }).then(function (n) {
+    st.layerCount = (typeof n === 'number' && isFinite(n) && n > 0) ? Math.round(n) : null;
+    return st.layerCount;
+  }, function () {
+    st.layerCount = null;
+    return null;
+  });
+}
+
+// 板子状态的签名：层数 + 盲埋孔规则 + 过孔尺寸规则（读得到时）。用来判断"重读之后到底变没变"。
+function bgaBoardSig(st) {
+  var rules = st.blindRules || [];
+  var parts = [];
+  for (var i = 0; i < rules.length; i++) {
+    parts.push(rules[i].name + ':' + rules[i].startLayer + '-' + rules[i].endLayer);
+  }
+  var via = '';
+  try { via = (st.viaRule && st.viaRule.ok) ? JSON.stringify(st.viaRule.mm) : ''; } catch (e) { via = ''; }
+  return String(st.layerCount) + '|' + parts.join(',') + '|' + via;
+}
+
+/* 重新读板子的层数与盲埋孔规则：弹窗展开 / 获得焦点 / 改过孔类型之前都先走一遍，
+ * 这样用户在 EDA 里改了层数或加了规则之后，弹窗不用重开就能看到。返回 promise。 */
+function bgaRefreshBoard() {
+  var st;
+  try { st = bgaState(); } catch (e) { return Promise.resolve(null); }
+  var before = bgaBoardSig(st);
+  return bgaReadLayerCount().then(function () {
+    return bgaAsPromise(function () { return bgaReadViaRule(); });
+  }).then(function () {
+    if (bgaBoardSig(st) !== before) { bgaBump(); }
+    return st;
+  }, function () { return st; });
+}
+
+// 现在能不能把网络改成盲埋孔：不能就返回一句给用户看的原因，能就返回 ''。
+function bgaBlindBlockReason(st) {
+  var n = st.layerCount;
+  if (typeof n === 'number' && n < 4) {
+    return n + ' 层板层数太低，请把板子层数改为至少 4 层';
+  }
+  if (!st.blindRules || !st.blindRules.length) {
+    return '当前画布没有盲埋孔规则，请添加盲埋孔规则后再更改';
+  }
+  return '';
+}
+
+/* 按网络选过孔类型：整份替换，只有 'blind'（盲埋孔）会被记下，其余网络一律通孔。
+ * 先重读板子再判定（层数 / 盲埋孔规则可能刚被用户在 EDA 里改过）：
+ *   - 层数低于 4 层，或板子没有盲埋孔规则 -> 一条都不改，toast 说明原因；
+ *   - 没有任何网络要盲埋孔 -> 直接接受（通孔不需要规则）。
+ * 返回 promise。 */
 function bgaSetNetViaType(map) {
   var st = bgaState();
+  var wants = false;
   var next = {};
-  var canBlind = !!(st.blindRules && st.blindRules.length);
   if (map && typeof map === 'object') {
     for (var k in map) {
       if (!Object.prototype.hasOwnProperty.call(map, k)) { continue; }
-      if (map[k] === 'blind' && canBlind) { next[k] = 'blind'; }
+      if (map[k] === 'blind') { wants = true; next[k] = 'blind'; }
     }
   }
-  st.netViaType = next;
-  bgaUpdatePlanWarning(st);
-  bgaBump();
-  return st.netViaType;
+  return bgaRefreshBoard().then(function () {
+    if (wants) {
+      var why = bgaBlindBlockReason(st);
+      if (why) {
+        bgaToast(why, 'warn');
+        bgaLogLine('[bga-fanout] 过孔类型未改：' + why);
+        bgaBump();   // 弹窗据此把下拉弹回原值
+        return st.netViaType;
+      }
+    }
+    st.netViaType = next;
+    bgaUpdatePlanWarning(st);
+    bgaBump();
+    return st.netViaType;
+  });
+}
+
+// 板子的叠层顺序（按图层 id）：顶层、内层1…内层(n-2)、底层。EPCB_LayerId.INNER_1 = 15，往下依次 +1。
+function bgaBlindStack(n) {
+  var ids = [1];
+  for (var i = 0; i < n - 2; i++) { ids.push(15 + i); }
+  ids.push(2);
+  return ids;
+}
+
+function bgaBlindLayerLabel(pos, n) {
+  if (pos === 1) { return '顶层'; }
+  if (pos === n) { return '底层'; }
+  return '内层' + (pos - 1);
+}
+
+/* 一键生成盲埋孔规则（只出方案，不写板子）：
+ *   'adjacent' 相邻两层：1-2、2-3、3-4…
+ *   'pairs'    每两层一组：1-2、3-4、5-6…
+ * 返回 { ok, reason, layerCount, items: [{ name, startLayer, endLayer, startLabel, endLabel, kind, exists }] }。 */
+function bgaGenerateBlindRules(mode) {
+  var st = bgaState();
+  return bgaRefreshBoard().then(function () {
+    var n = st.layerCount;
+    if (typeof n !== 'number' || n < 4) {
+      var why = (typeof n === 'number') ? bgaBlindBlockReason(st) : '读不到板子层数，无法生成盲埋孔规则';
+      bgaToast(why, 'warn');
+      st.blindProposal = null;
+      bgaBump();
+      return { ok: false, reason: 'layers', layerCount: (typeof n === 'number') ? n : null, items: [] };
+    }
+    var ids = bgaBlindStack(n);
+    var existing = {};
+    var rules = st.blindRules || [];
+    for (var i = 0; i < rules.length; i++) { existing[rules[i].name] = true; }
+    var items = [];
+    var step = (mode === 'pairs') ? 2 : 1;
+    for (var a = 0; a + 1 < n; a += step) {
+      var name = (a + 1) + '-' + (a + 2);
+      items.push({
+        name: name,
+        startLayer: ids[a],
+        endLayer: ids[a + 1],
+        startLabel: bgaBlindLayerLabel(a + 1, n),
+        endLabel: bgaBlindLayerLabel(a + 2, n),
+        kind: (a === 0 || a + 2 === n) ? '盲孔' : '埋孔',
+        exists: !!existing[name]
+      });
+    }
+    st.blindProposal = { mode: mode === 'pairs' ? 'pairs' : 'adjacent', layerCount: n, items: items };
+    bgaBump();
+    return { ok: true, reason: '', layerCount: n, items: items };
+  });
+}
+
+// 写规则时该传什么：真机要的是 getCurrentRuleConfiguration 返回值里的 config 字段，旧结构传整份。
+function bgaRuleWritePayload(root) {
+  return (root && typeof root === 'object' && root.config && typeof root.config === 'object') ? root.config : root;
+}
+
+/* 把生成的盲埋孔规则写进板子的设计规则，写完重读。返回 { ok, count }，永不抛。 */
+function bgaWriteBlindRules() {
+  var st = bgaState();
+  var proposal = st.blindProposal;
+  var todo = [];
+  if (proposal && proposal.items) {
+    for (var i = 0; i < proposal.items.length; i++) {
+      if (!proposal.items[i].exists) { todo.push(proposal.items[i]); }
+    }
+  }
+  if (!todo.length) {
+    bgaToast('没有可写入的新盲埋孔规则', 'info');
+    return Promise.resolve({ ok: false, count: 0 });
+  }
+  var api = null;
+  try { api = (typeof eda === 'undefined') ? null : eda.pcb_Drc; } catch (e) { api = null; }
+  if (!api || typeof api.getCurrentRuleConfiguration !== 'function' ||
+      typeof api.overwriteCurrentRuleConfiguration !== 'function') {
+    bgaToast('读不到设计规则，无法写入盲埋孔规则', 'error');
+    return Promise.resolve({ ok: false, count: 0 });
+  }
+  var read;
+  try { read = api.getCurrentRuleConfiguration(); } catch (e2) {
+    bgaToast('读不到设计规则，无法写入盲埋孔规则', 'error');
+    return Promise.resolve({ ok: false, count: 0 });
+  }
+  var failRead = function () {
+    bgaToast('读不到设计规则，无法写入盲埋孔规则', 'error');
+    return { ok: false, count: 0 };
+  };
+  return bgaAsPromise(function () { return read; }).then(function (root) {
+    if (!root || typeof root !== 'object') { return failRead(); }
+    var copy;
+    try { copy = JSON.parse(JSON.stringify(bgaRuleWritePayload(root))); } catch (e3) {
+      bgaToast('设计规则结构无法复制，未写入', 'error');
+      return { ok: false, count: 0 };
+    }
+    var blind = bgaFindBlindTable(copy);
+    if (!blind || blind.kind !== 'table') {
+      bgaToast('读不到设计规则里的盲埋孔列表，无法写入', 'error');
+      return { ok: false, count: 0 };
+    }
+    // key 不能和已有的撞：接着现有 blindN 往下编。
+    var nextKey = 0;
+    for (var j = 0; j < blind.list.length; j++) {
+      var m = /^blind(\d+)$/.exec(String((blind.list[j] && blind.list[j].key) || ''));
+      if (m && Number(m[1]) >= nextKey) { nextKey = Number(m[1]) + 1; }
+    }
+    for (var t = 0; t < todo.length; t++) {
+      blind.list.push({
+        name: todo[t].name, startLayer: todo[t].startLayer, endLayer: todo[t].endLayer,
+        used: false, key: 'blind' + (nextKey + t), viaSizeRule: ''
+      });
+    }
+    var wrote;
+    var writeErr = null;
+    try { wrote = api.overwriteCurrentRuleConfiguration(copy); } catch (e4) { wrote = false; writeErr = bgaErrText(e4); }
+    return bgaAsPromise(function () { return wrote; }).then(function (ok) {
+      if (ok === false) {
+        bgaToast('写入盲埋孔规则失败：' + (writeErr || '平台拒绝了本次写入'), 'error');
+        bgaLogLine('[bga-fanout] 盲埋孔规则写入失败：' + (writeErr || 'rejected'));
+        return bgaAsPromise(function () { return bgaReadViaRule(); }).then(function () {
+          bgaBump();
+          return { ok: false, count: 0 };
+        });
+      }
+      st.blindProposal = null;
+      return bgaAsPromise(function () { return bgaReadViaRule(); }).then(function () {
+        var msg = '已写入 ' + todo.length + ' 条盲埋孔规则';
+        bgaToast(msg, 'success');
+        bgaLogLine('[bga-fanout] ' + msg + '：' + todo.map(function (x) { return x.name; }).join('、'));
+        bgaBump();
+        return { ok: true, count: todo.length };
+      });
+    });
+  }, failRead);
 }
 
 // 选一条板子里已有的盲埋孔规则；不存在的名字原样忽略。
@@ -1598,23 +1816,81 @@ function bgaUpdateRuleCheck(st) {
  * 一律落成 st.viaRule = { ok: false }，弹窗把整块规则区收起来（不显示六个"—"）。
  * 成功后 st.ruleRoot 保留根配置对象（写回时用它，保证写的是同一份结构）。
  * 每条失败路径同时写 st.ruleDebug（0.3.1）：真机读不到时必须能回答"到底拿到了什么"。 */
-/* 板子的盲埋孔规则：viaSize 规则节点上的 blinds.content
- * （每条 { name, staLayerId, endLayerId, viaSizeRule }）。残缺条目不算规则。 */
-function bgaBlindRulesFromNode(node) {
+/* 板子的盲埋孔规则。真机（4.1.130）在 config.Physics['Blind/Buried Via'].blindVia.table，
+ * 每条 { name, startLayer, endLayer, used, key, viaSizeRule }；旧结构在 viaSize 节点的
+ * blinds.content，每条 { name, staLayerId, endLayerId, viaSizeRule }。残缺条目不算规则。 */
+function bgaBlindRuleFromEntry(b, kind) {
+  if (!b || typeof b !== 'object' || typeof b.name !== 'string' || !b.name) { return null; }
+  var s = Number(kind === 'table' ? b.startLayer : b.staLayerId);
+  var e = Number(kind === 'table' ? b.endLayer : b.endLayerId);
+  if (!isFinite(s) || !isFinite(e) || s <= 0 || e <= 0 || s === e) { return null; }
+  return { name: b.name, startLayer: s, endLayer: e };
+}
+
+function bgaBlindRulesFromList(list, kind) {
   var out = [];
   try {
-    var list = node && node.blinds && node.blinds.content;
     if (Object.prototype.toString.call(list) !== '[object Array]') { return out; }
     for (var i = 0; i < list.length; i++) {
-      var b = list[i];
-      if (!b || typeof b.name !== 'string' || !b.name) { continue; }
-      var s = Number(b.staLayerId);
-      var e = Number(b.endLayerId);
-      if (!isFinite(s) || !isFinite(e) || s <= 0 || e <= 0 || s === e) { continue; }
-      out.push({ name: b.name, startLayer: s, endLayer: e });
+      var r = bgaBlindRuleFromEntry(list[i], kind);
+      if (r) { out.push(r); }
     }
   } catch (e) { return []; }
   return out;
+}
+
+// 在整份规则配置里找盲埋孔列表：先找真机的 blindVia.table，找不到再找旧结构的 blinds.content。
+// 返回 { list, kind, path }，找不到就是 null。
+function bgaFindBlindTable(root) {
+  var found = null;
+  var seen = [];
+  var isArr = function (v) { return Object.prototype.toString.call(v) === '[object Array]'; };
+  var walkTable = function (cur, path, d) {
+    if (found || !cur || typeof cur !== 'object' || d > 14 || seen.indexOf(cur) >= 0) { return; }
+    seen.push(cur);
+    var keys = Object.keys(cur);
+    var i;
+    var v;
+    for (i = 0; i < keys.length; i++) {
+      if (keys[i] !== 'blindVia') { continue; }
+      try { v = cur.blindVia; } catch (e) { continue; }
+      if (v && typeof v === 'object' && isArr(v.table)) {
+        found = { list: v.table, kind: 'table', path: path ? (path + '.blindVia') : 'blindVia' };
+        return;
+      }
+    }
+    for (i = 0; i < keys.length; i++) {
+      try { v = cur[keys[i]]; } catch (e2) { continue; }
+      if (v && typeof v === 'object') {
+        walkTable(v, path ? (path + '.' + keys[i]) : keys[i], d + 1);
+        if (found) { return; }
+      }
+    }
+  };
+  try { walkTable(root, '', 0); } catch (e3) { found = null; }
+  if (found) { return found; }
+
+  seen = [];
+  var walkContent = function (cur, path, d) {
+    if (found || !cur || typeof cur !== 'object' || d > 14 || seen.indexOf(cur) >= 0) { return; }
+    seen.push(cur);
+    var b = cur.blinds;
+    if (b && typeof b === 'object' && isArr(b.content)) {
+      found = { list: b.content, kind: 'content', path: path ? (path + '.blinds') : 'blinds' };
+      return;
+    }
+    var keys = Object.keys(cur);
+    for (var i = 0; i < keys.length; i++) {
+      var v;
+      try { v = cur[keys[i]]; } catch (e) { continue; }
+      if (v && typeof v === 'object') {
+        walkContent(v, path ? (path + '.' + keys[i]) : keys[i], d + 1);
+        if (found) { return; }
+      }
+    }
+  };
+  try { walkContent(root, '', 0); } catch (e4) { found = null; }
+  return found;
 }
 
 // 选中的盲埋孔规则：原来的那条还在就留着，否则取第一条，没有就是 ''。
@@ -1628,11 +1904,11 @@ function bgaPickBlindRuleName(rules, prev) {
 
 function bgaReadViaRule() {
   var st = bgaState();
+  var sigBefore = bgaBoardSig(st);
   st.ruleRoot = null;
   st.viaRule = { ok: false };
   st.ruleDebug = null;
   st.blindRules = [];
-  st.blindRuleName = '';
 
   var api = null;
   try { api = (typeof eda === 'undefined') ? null : eda.pcb_Drc; } catch (e0) { api = null; }
@@ -1640,6 +1916,7 @@ function bgaReadViaRule() {
   if (!bgaFnOk(api, 'getCurrentRuleConfiguration')) {
     // 接口不在或改了名：ruleDebug.api 里 hasDrc / 四个 typeof 就是直接答案。
     st.ruleDebug = bgaRuleDebugMake('api-missing', shape, null, undefined);
+    st.blindRuleName = '';
     try { bgaUpdateRuleCheck(st); } catch (e1) { /* 忽略：上限算不出来也不影响读取结论 */ }
     return st.viaRule;
   }
@@ -1650,6 +1927,8 @@ function bgaReadViaRule() {
   } catch (e2) {
     st.ruleRoot = null;
     st.viaRule = { ok: false };
+    st.blindRules = [];
+    st.blindRuleName = '';
     st.ruleDebug = bgaRuleDebugMake('throw', shape, bgaErrText(e2), undefined);
     try { bgaUpdateRuleCheck(st); } catch (e3) { /* 忽略 */ }
     return st.viaRule;
@@ -1662,10 +1941,12 @@ function bgaReadViaRule() {
   if (thenable) {
     st.ruleDebug = bgaRuleDebugMake('empty', shape, null, root);
     try { bgaUpdateRuleCheck(st); } catch (e5) { /* 忽略 */ }
+    var pending = null;
     try {
-      root.then(function (cfg) {
+      pending = root.then(function (cfg) {
         try { bgaRuleApplyConfig(st, shape, cfg); } catch (e6) { /* 回调里绝不让异常冒出去 */ }
-        try { bgaBump(); } catch (e7) { /* 界面重画失败也不影响结论 */ }
+        // 没变就不 bump：刷新会重画网络清单，不能打断用户正在点的下拉。
+        try { if (bgaBoardSig(st) !== sigBefore) { bgaBump(); } } catch (e7) { /* 界面重画失败也不影响结论 */ }
       }, function (err) {
         try {
           st.ruleRoot = null;
@@ -1677,8 +1958,9 @@ function bgaReadViaRule() {
         } catch (e8) { /* 忽略 */ }
         try { bgaBump(); } catch (e9) { /* 忽略 */ }
       });
-    } catch (e10) { /* then 不可靠：保留 empty 结论，不再往下走 */ }
-    return st.viaRule;
+    } catch (e10) { pending = null; /* then 不可靠：保留 empty 结论，不再往下走 */ }
+    // 异步返回时把 promise 交给调用方（刷新 / 写入都要等它落定）。
+    return (pending && typeof pending.then === 'function') ? pending : st.viaRule;
   }
 
   return bgaRuleApplyConfig(st, shape, root);
@@ -1693,14 +1975,20 @@ function bgaRuleApplyConfig(st, shape, root) {
   st.ruleDebug = null;
   var isObj = false;
   try { isObj = !!(root && typeof root === 'object'); } catch (e0) { isObj = false; }
+  // 盲埋孔规则与过孔尺寸规则各读各的：真机上没有旧版 minRadius / minInner，
+  // 过孔尺寸表照旧收起，但盲埋孔列表必须照读。
+  st.blindRules = [];
+  try {
+    var blind = isObj ? bgaFindBlindTable(root) : null;
+    if (blind) { st.blindRules = bgaBlindRulesFromList(blind.list, blind.kind); }
+  } catch (eB) { st.blindRules = []; }
+  st.blindRuleName = bgaPickBlindRuleName(st.blindRules, st.blindRuleName);
   try {
     if (isObj) {
       var hit = bgaFindViaRuleNode(root, '', 0);
       if (hit && hit.node) {
         var snap = bgaRuleSnapshot(hit.node);
         st.ruleRoot = root;
-        st.blindRules = bgaBlindRulesFromNode(hit.node);
-        st.blindRuleName = bgaPickBlindRuleName(st.blindRules, st.blindRuleName);
         st.viaRule = {
           ok: true,
           path: hit.path,
@@ -1792,7 +2080,7 @@ function bgaLowerRuleToParams() {
   var wrote;
   var writeErr = null;
   try {
-    wrote = eda.pcb_Drc.overwriteCurrentRuleConfiguration(st.ruleRoot);
+    wrote = eda.pcb_Drc.overwriteCurrentRuleConfiguration(bgaRuleWritePayload(st.ruleRoot));
   } catch (e3) {
     wrote = false;
     writeErr = bgaErrText(e3);
@@ -1901,7 +2189,7 @@ function bgaWriteViaRule(edits) {
   var wrote;
   var writeErr = null;
   try {
-    wrote = eda.pcb_Drc.overwriteCurrentRuleConfiguration(st.ruleRoot);
+    wrote = eda.pcb_Drc.overwriteCurrentRuleConfiguration(bgaRuleWritePayload(st.ruleRoot));
   } catch (e3) {
     wrote = false;
     writeErr = bgaErrText(e3);
@@ -2315,6 +2603,9 @@ function bgaInstallActions() {
     redoLast: bgaRedoLastApply,
     setNetViaType: bgaSetNetViaType,
     setBlindRule: bgaSetBlindRule,
+    refreshBoard: bgaRefreshBoard,
+    generateBlindRules: bgaGenerateBlindRules,
+    writeBlindRules: bgaWriteBlindRules,
     lowerRule: bgaLowerRuleToParams,
     writeRule: bgaWriteViaRule,
     recommend: bgaRecommendParams,
