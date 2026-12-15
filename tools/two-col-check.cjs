@@ -19,7 +19,7 @@ var chromium = require('E:/deepseek harness/lceda-tests/node_modules/playwright'
 
 var ROOT = path.join(__dirname, '..');
 var HTML = 'file:///' + ROOT.replace(/\\/g, '/').replace(/ /g, '%20') + '/iframe/fanout.html';
-var WIDTH = 1090;
+var WIDTH = 1250;
 var HEIGHT = 660;
 
 function buildState(cols, rows) {
@@ -153,8 +153,8 @@ function round(v) { return Math.round(v * 10) / 10; }
       a.params.right <= a.nets.left + 0.5 && near(a.params.top, a.nets.top, 0.5) && near(a.nets.top - a.side.top, 10, 0.5),
       'params.right=' + round(a.params.right) + ' nets.left=' + round(a.nets.left) +
       ' params.top=' + round(a.params.top) + ' nets.top=' + round(a.nets.top) + ' side.top=' + round(a.side.top)) && allOk;
-    allOk = check('A3 两列内容宽都约 244px，#side 无横向溢出',
-      near(a.params.content, 244.5, 1.5) && near(a.nets.content, 244.5, 1.5) &&
+    allOk = check('A3 参数列 244px、网络选择列约 405px，#side 无横向溢出',
+      near(a.params.content, 244, 1.5) && near(a.nets.content, 405, 1.5) &&
       a.side.scrollWidth <= a.side.clientWidth + 1,
       'params=' + round(a.params.content) + ' nets=' + round(a.nets.content) +
       ' side.scrollWidth=' + a.side.scrollWidth + ' clientWidth=' + a.side.clientWidth) && allOk;

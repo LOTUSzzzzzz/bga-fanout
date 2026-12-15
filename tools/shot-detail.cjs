@@ -64,6 +64,7 @@ const state = {
   blindRuleName: 'L1-L2',
   layerCount: 10,
   netViaType: { NET_0_0: 'blind', NET_1_1: 'blind' },
+  netBlindRule: { NET_0_0: 'L1-L2' },
   lastApply: { vias: items.map(function (it) { return 'via_' + it.number; }), lines: [], count: items.length, at: Date.now() },
   redoStack: [],
   revision: 7
@@ -72,7 +73,7 @@ const state = {
 (async () => {
   fs.mkdirSync(path.dirname(out), { recursive: true });
   const browser = await chromium.launch({ channel: 'msedge' });
-  const page = await browser.newPage({ viewport: { width: 1090, height: 660 } });
+  const page = await browser.newPage({ viewport: { width: 1250, height: 660 } });
   await page.addInitScript((st) => {
     // 动作必须在页面里建：addInitScript 的参数会被序列化，函数传不过去，
     // 少了它们「应用 / 撤销 / 重做」会被画成禁用。
@@ -81,7 +82,7 @@ const state = {
       pick: noop, cancelPick: noop, setParams: noop, setNets: noop, highlight: noop,
       apply: noop, undoLast: noop, redoLast: noop, recommend: noop,
       lowerRule: noop, writeRule: noop, resize: noop, setNetViaType: noop, setBlindRule: noop,
-      refreshBoard: noop, generateBlindRules: noop, writeBlindRules: noop,
+      refreshBoard: noop, generateBlindRules: noop, writeBlindRules: noop, setNetBlindRule: noop,
       locate: function () { return true; }
     };
     const eda = { __bgaFanout: st, __bgaFanoutAlive: Date.now() };

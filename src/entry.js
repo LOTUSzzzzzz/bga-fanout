@@ -11,7 +11,7 @@ var BGA = {
   version: '0.4.2',
   iframeId: 'bgaFanout',
   html: '/iframe/fanout.html',
-  width: 1090,   // 两列侧栏 538 + 画布 552
+  width: 1250,   // 两列侧栏 698（参数 244 + 网络选择 405）+ 画布 552
   height: 660,
   // 每次平台调用的超时兜底（ms）。真机上窗口销毁后 showIFrame 可能永不 settle，
   // 没有它整条开窗链会挂死，"点菜单毫无反应"就是这么来的。
@@ -73,6 +73,8 @@ function bgaState() {
       redoStack: [],
       // 按网络选的过孔类型：只有选了盲埋孔的网络记在这里（'blind'），其余默认通孔。
       netViaType: {},
+      // 按网络选的盲埋孔规则（哪两层）：没单独选的网络用默认规则 st.blindRuleName。
+      netBlindRule: {},
       // 板子的盲埋孔规则（真机：config.Physics['Blind/Buried Via'].blindVia.table）与当前选中的那条规则名。
       blindRules: [],
       blindRuleName: '',
@@ -774,6 +776,7 @@ function bgaLoadComponent(comp) {
       st.netsDirty = false;
       // 过孔类型是"这颗器件的某张网络"的属性：换器件就不能带到下一颗上。
       st.netViaType = {};
+      st.netBlindRule = {};
       // 收敛说明属于"上一颗器件的那次调整"，不能跟着新器件走（新的焊盘尺寸可能更大，
       // 旧的收敛结论就不再成立）。参数本身保留：只降不升，绝不因为换器件而放大。
       st.vipNotes = [];
@@ -999,7 +1002,15 @@ function bgaUpdatePlanWarning(st) {
   }
   var blindNets = bgaCountBlindNets(s);
   if (blindNets) {
-    notes.push(blindNets + ' 个网络用盲埋孔（规则「' + s.blindRuleName + '」），属于 HDI 工艺，请确认板厂支持');
+    var usedRules = [];
+    var typeMap = s.netViaType || {};
+    for (var bk in typeMap) {
+      if (!Object.prototype.hasOwnProperty.call(typeMap, bk) || typeMap[bk] !== 'blind') { continue; }
+      var rn = bgaBlindRuleForNet(s, bk);
+      if (rn && usedRules.indexOf(rn) < 0) { usedRules.push(rn); }
+    }
+    notes.push(blindNets + ' 个网络用盲埋孔（规则 ' + (usedRules.length ? usedRules.join('、') : '未选') +
+      '），属于 HDI 工艺，请确认板厂支持');
   }
   var fab = geoFabNotes(p, s.recommend);
   for (i = 0; i < fab.length; i++) { notes.push(fab[i]); }
@@ -1341,6 +1352,41 @@ function bgaWriteBlindRules() {
       });
     });
   }, failRead);
+}
+
+// 某个网络实际用哪条盲埋孔规则：自己选过的那条（板子上还在）优先，否则用默认规则。
+function bgaBlindRuleForNet(st, net) {
+  var rules = (st && st.blindRules) || [];
+  var own = (st && st.netBlindRule) ? st.netBlindRule[net] : '';
+  var i;
+  if (own) {
+    for (i = 0; i < rules.length; i++) { if (rules[i].name === own) { return own; } }
+  }
+  var def = (st && st.blindRuleName) || '';
+  for (i = 0; i < rules.length; i++) { if (rules[i].name === def) { return def; } }
+  return '';
+}
+
+/* 按网络选盲埋孔规则（哪两层）：整份替换，只记板子里已有的规则名。
+ * 先重读板子再记（规则可能刚被用户在 EDA 里改过）。返回 promise。 */
+function bgaSetNetBlindRule(map) {
+  var st = bgaState();
+  return bgaRefreshBoard().then(function () {
+    var rules = st.blindRules || [];
+    var next = {};
+    if (map && typeof map === 'object') {
+      for (var k in map) {
+        if (!Object.prototype.hasOwnProperty.call(map, k)) { continue; }
+        for (var i = 0; i < rules.length; i++) {
+          if (rules[i].name === map[k]) { next[k] = map[k]; break; }
+        }
+      }
+    }
+    st.netBlindRule = next;
+    bgaUpdatePlanWarning(st);
+    bgaBump();
+    return st.netBlindRule;
+  });
 }
 
 // 选一条板子里已有的盲埋孔规则；不存在的名字原样忽略。
@@ -2277,7 +2323,9 @@ function bgaWriteItem(params, it, toMil, acc) {
   var via;
   // 过孔类型按网络给：盲埋孔（1）必须带板子里已有的盲埋孔规则名，通孔（0）不带。
   var blind = !!(params.netViaType && params.netViaType[it.net] === 'blind');
-  var ruleName = blind ? (params.blindRuleName || '') : '';
+  // 写入时按快照里的选择给：这个网络自己选的规则优先，否则用当时的默认规则。
+  var own = (params.netBlindRule && params.netBlindRule[it.net]) || '';
+  var ruleName = blind ? (own || params.blindRuleName || '') : '';
   if (blind && !ruleName) {
     // 选了盲埋孔却没有任何规则：宁可不写，也不能写成一个没有层定义的"盲埋孔"。
     acc.viaFail++;
@@ -2377,9 +2425,14 @@ function bgaApply() {
   for (var tk in srcTypes) {
     if (Object.prototype.hasOwnProperty.call(srcTypes, tk) && srcTypes[tk] === 'blind') { typeMap[tk] = 'blind'; }
   }
+  var ruleMap = {};
+  var srcRules = st.netBlindRule || {};
+  for (var rk in srcRules) {
+    if (Object.prototype.hasOwnProperty.call(srcRules, rk) && srcRules[rk]) { ruleMap[rk] = srcRules[rk]; }
+  }
   var params = {
     viaDrill: st.params.viaDrill, viaDiameter: st.params.viaDiameter, trackWidth: st.params.trackWidth,
-    netViaType: typeMap, blindRuleName: st.blindRuleName || ''
+    netViaType: typeMap, blindRuleName: st.blindRuleName || '', netBlindRule: ruleMap
   };
   return bgaWriteBatch(params, list, toMil, acc).then(function () {
     var failed = acc.viaFail + acc.lineFail;
@@ -2565,7 +2618,7 @@ function bgaRedoLastApply() {
   }
   var params = redo.params || {
     viaDrill: st.params.viaDrill, viaDiameter: st.params.viaDiameter, trackWidth: st.params.trackWidth,
-    netViaType: {}, blindRuleName: ''
+    netViaType: {}, blindRuleName: '', netBlindRule: {}
   };
   var toMil = function (v) { return eda.sys_Unit.mmToMil(v); };
   var acc = { viaOk: 0, lineOk: 0, viaFail: 0, lineFail: 0, viaIds: [], lineIds: [], items: [] };
@@ -2609,6 +2662,7 @@ function bgaInstallActions() {
     redoLast: bgaRedoLastApply,
     setNetViaType: bgaSetNetViaType,
     setBlindRule: bgaSetBlindRule,
+    setNetBlindRule: bgaSetNetBlindRule,
     refreshBoard: bgaRefreshBoard,
     generateBlindRules: bgaGenerateBlindRules,
     writeBlindRules: bgaWriteBlindRules,

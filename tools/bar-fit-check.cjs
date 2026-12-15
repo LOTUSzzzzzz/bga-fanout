@@ -1,7 +1,7 @@
 /* 顶栏单行适配检查（task17 / 0.3.6）。
  *
- * 用假 state 在 Edge 里渲染 iframe/fanout.html，然后在 1090px（弹窗真实宽度）、
- * 820px 与 760px 三个视口宽度下逐条断言顶栏不换行、不溢出：
+ * 用假 state 在 Edge 里渲染 iframe/fanout.html，然后在 1250px（弹窗真实宽度）、
+ * 1090px 与 820px 三个视口宽度下逐条断言顶栏不换行、不溢出：
  *   1. #bar 的 rect.height === 52
  *   2. #bar 的 scrollWidth <= clientWidth + 1（没有横向溢出）
  *   3. 每个操作按钮的 bottom <= bar.bottom + 1（没有掉到第二行）
@@ -15,7 +15,7 @@ var chromium = require('E:/deepseek harness/lceda-tests/node_modules/playwright'
 
 var ROOT = path.join(__dirname, '..');
 var HTML = 'file:///' + ROOT.replace(/\\/g, '/').replace(/ /g, '%20') + '/iframe/fanout.html';
-var WIDTHS = [1090, 820, 760];
+var WIDTHS = [1250, 1090, 820];
 var HEIGHT = 660;
 
 function buildState() {

@@ -5,6 +5,7 @@
  *      网络只显示四位、悬浮看全名，无网络写"网络无"；点空白取消选中
  *   C. 网络行的过孔类型下拉与盲埋孔规则下拉：下拉永远可点，层数 / 规则只影响提示
  *   D. 一键生成盲埋孔规则：弹出对话框、列表可滚动、可切换分组、写入 / 取消
+ *   E. 网络清单的表头、焊盘编号列、每行的盲埋孔层下拉、网络选择列宽度
  * 任一断言失败 exitCode = 1；PADINFO_SHOT=1 时把截图存到系统临时目录。
  *
  * 运行：node tools\pad-info-check.cjs
@@ -15,7 +16,7 @@ var chromium = require('E:/deepseek harness/lceda-tests/node_modules/playwright'
 
 var ROOT = path.join(__dirname, '..');
 var HTML = 'file:///' + ROOT.replace(/\\/g, '/').replace(/ /g, '%20') + '/iframe/fanout.html';
-var WIDTH = 1090;
+var WIDTH = 1250;
 var HEIGHT = 660;
 
 var COLS = 4;
@@ -39,6 +40,7 @@ function buildState() {
     for (var c = 0; c < COLS; c++) {
       var i = r * COLS + c;
       var sp = SPEC[i] || { shape: 'ELLIPSE', w: 0.5, h: 0.5, layer: 12, corner: null, rotation: 0, net: 'NET_' + r + '_' + c };
+      if (i === 7) { sp = Object.assign({}, sp, { net: 'GND' }); }   // 让 GND 网络有两颗焊盘（A4、A8）
       var number = 'A' + (i + 1);
       var x = c * PITCH;
       var y = -r * PITCH;
@@ -81,6 +83,7 @@ function buildState() {
     blindRules: [],
     blindRuleName: '',
     netViaType: {},
+    netBlindRule: {},
     layerCount: 10,
     blindProposal: null,
     lastApply: null,
@@ -109,6 +112,7 @@ function check(label, ok, detail) {
         return Promise.resolve(st.netViaType);
       },
       setBlindRule: function (n) { window.__calls.push('setBlindRule:' + n); st.blindRuleName = n; st.revision++; return Promise.resolve(n); },
+      setNetBlindRule: function (m) { window.__calls.push('setNetBlindRule:' + JSON.stringify(m)); st.netBlindRule = m; st.revision++; return Promise.resolve(m); },
       refreshBoard: function () { window.__calls.push('refreshBoard'); return Promise.resolve(st); },
       generateBlindRules: function (mode) {
         window.__calls.push('generateBlindRules:' + mode);
@@ -338,6 +342,58 @@ function check(label, ok, detail) {
     calls[calls.length - 1] === 'setNetViaType:{}', calls.slice(-2).join('|')) && allOk;
   await page.selectOption('#netList select.vt[data-net="NET_LONG_NAME_01"]', 'blind');
   await page.waitForTimeout(400);
+
+  console.log('\n=== E. 焊盘编号列与每行的盲埋孔层 ===');
+  var head = await page.evaluate(function () {
+    return Array.prototype.map.call(document.querySelectorAll('#netList .netHead span'), function (s) { return s.textContent; });
+  });
+  allOk = check('表头：焊盘编号 / 网络 / 过孔 / 盲埋孔层', head.join('|') === '|焊盘编号|网络|过孔|盲埋孔层', head.join('|')) && allOk;
+  function rowsInfo() {
+    return page.evaluate(function () {
+      return Array.prototype.map.call(document.querySelectorAll('#netList .netRow'), function (row) {
+        var vr = row.querySelector('.vr');
+        return {
+          pn: row.querySelector('.pn').textContent,
+          pnTitle: row.querySelector('.pn').title,
+          nm: row.querySelector('.nm').textContent,
+          vt: row.querySelector('.vt').value,
+          vrDisabled: vr.disabled,
+          vr: vr.value,
+          vrOptions: Array.prototype.map.call(vr.options, function (o) { return o.textContent; }),
+          checked: row.querySelector('input').checked
+        };
+      });
+    });
+  }
+  function rowOf(rows, net) { return rows.filter(function (r) { return r.nm === net; })[0]; }
+  var rows = await rowsInfo();
+  var gnd = rowOf(rows, 'GND');
+  allOk = check('网络名前面列出焊盘编号（同一网络多颗焊盘都列出）',
+    !!gnd && gnd.pn === 'A4, A8' && gnd.pnTitle === 'A4, A8', JSON.stringify(gnd)) && allOk;
+  var longRow = rowOf(rows, 'NET_LONG_NAME_01');
+  allOk = check('盲埋孔行：盲埋孔层下拉可用，选项带起止层',
+    !!longRow && longRow.vt === 'blind' && !longRow.vrDisabled && longRow.vrOptions.length === 2 &&
+    longRow.vrOptions[0].indexOf('L1-L2') >= 0 && longRow.vrOptions[0].indexOf('顶层') >= 0 &&
+    longRow.vrOptions[0].indexOf('内层1') >= 0, JSON.stringify(longRow)) && allOk;
+  var n2 = rowOf(rows, 'N2');
+  allOk = check('通孔行：盲埋孔层下拉禁用', !!n2 && n2.vt === 'through' && n2.vrDisabled, JSON.stringify(n2)) && allOk;
+  await page.selectOption('#netList select.vr[data-net="NET_LONG_NAME_01"]', 'L2-L3');
+  await page.waitForTimeout(500);
+  calls = await callsNoRefresh();
+  allOk = check('改盲埋孔层回调沙箱', calls[calls.length - 1] === 'setNetBlindRule:{"NET_LONG_NAME_01":"L2-L3"}', calls.slice(-1).join('|')) && allOk;
+  rows = await rowsInfo();
+  longRow = rowOf(rows, 'NET_LONG_NAME_01');
+  allOk = check('改完后下拉显示新选的层，这一行的勾选没有被切换',
+    !!longRow && longRow.vr === 'L2-L3' && longRow.checked === true, JSON.stringify(longRow)) && allOk;
+  var widths = await page.evaluate(function () {
+    var a = document.querySelector('#sideParams').getBoundingClientRect();
+    var b = document.querySelector('#sideNets').getBoundingClientRect();
+    var c = document.querySelector('#canvasWrap').getBoundingClientRect();
+    return { params: a.width, nets: b.width, canvas: c.width, vw: window.innerWidth };
+  });
+  allOk = check('网络选择列加宽，参数列与画布宽度不变',
+    Math.abs(widths.params - 244) < 1 && widths.nets >= 400 && Math.abs(widths.canvas - 552) < 1 && widths.vw === 1250,
+    JSON.stringify(widths)) && allOk;
 
   console.log('\n=== D. 一键生成盲埋孔规则 ===');
   await setBoard({ layerCount: 2 });

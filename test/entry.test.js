@@ -593,7 +593,7 @@ async function main() {
     const open = fake.calls.iframe.filter(function (c) { return c[0] === 'open'; })[0];
     assert.ok(open, 'openIFrame 未被调用');
     assert.strictEqual(open[1], '/iframe/fanout.html');
-    assert.strictEqual(open[2], 1090);   // 两列侧栏（参数 + 网络选择）+ 画布 552
+    assert.strictEqual(open[2], 1250);   // 两列侧栏（参数 244 + 网络选择 405）+ 画布 552
     assert.strictEqual(open[3], 660);
     assert.strictEqual(open[4], 'bgaFanout');
     assert.strictEqual(open[5].title, '自定义BGA扇出');
@@ -2509,6 +2509,68 @@ async function main() {
     assert.strictEqual(actions.refreshBoard, ctx.bgaRefreshBoard);
     assert.strictEqual(actions.generateBlindRules, ctx.bgaGenerateBlindRules);
     assert.strictEqual(actions.writeBlindRules, ctx.bgaWriteBlindRules);
+  });
+
+  await test('bgaSetNetBlindRule：按网络记盲埋孔规则；不在板子里的规则名不记；没单独指定的用默认规则', async function () {
+    const cfg = { frame: 'show', pins: makeGridPins(3), layerCount: 10, ruleAsync: true,
+      boardRef: { value: makeRealRuleConfig([realRule('1-2', 1, 15), realRule('2-3', 15, 16, 'blind1')]) } };
+    const { ctx, fake } = load(cfg);
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.blindRuleName, '1-2');
+    await ctx.bgaSetNetBlindRule({ SIG_0_0: '2-3', SIG_0_1: '不存在' });
+    assert.deepStrictEqual(Object.keys(st.netBlindRule), ['SIG_0_0']);
+    assert.strictEqual(ctx.bgaBlindRuleForNet(st, 'SIG_0_0'), '2-3');
+    assert.strictEqual(ctx.bgaBlindRuleForNet(st, 'SIG_0_1'), '1-2', '没单独指定的用默认规则');
+    // 板子上那条规则没了：回落到默认规则
+    cfg.boardRef.value = makeRealRuleConfig([realRule('1-2', 1, 15)]);
+    await ctx.bgaRefreshBoard();
+    assert.strictEqual(ctx.bgaBlindRuleForNet(st, 'SIG_0_0'), '1-2');
+  });
+
+  await test('bgaApply：盲埋孔按各网络自己选的规则写（A 用 2-3，B 用默认 1-2）', async function () {
+    const { ctx, fake } = await loadPlanned({
+      ruleConfig: makeRealRuleConfig([realRule('1-2', 1, 15), realRule('2-3', 15, 16, 'blind1')]), layerCount: 10
+    });
+    await ctx.bgaSetNetViaType({ SIG_0_0: 'blind', SIG_0_1: 'blind' });
+    await ctx.bgaSetNetBlindRule({ SIG_0_0: '2-3' });
+    await ctx.bgaApply();
+    const byNet = {};
+    fake.calls.vias.forEach(function (v) { byNet[v.net] = v; });
+    assert.strictEqual(byNet.SIG_0_0.viaType, 1);
+    assert.strictEqual(byNet.SIG_0_0.blindName, '2-3');
+    assert.strictEqual(byNet.SIG_0_1.viaType, 1);
+    assert.strictEqual(byNet.SIG_0_1.blindName, '1-2');
+    assert.strictEqual(byNet.SIG_0_2.viaType, 0);
+  });
+
+  await test('重做按撤销时各网络选的盲埋孔规则写回（之后改了也不受影响）', async function () {
+    const { ctx, fake } = await loadPlanned({
+      ruleConfig: makeRealRuleConfig([realRule('1-2', 1, 15), realRule('2-3', 15, 16, 'blind1')]), layerCount: 10
+    });
+    await ctx.bgaSetNetViaType({ SIG_0_0: 'blind' });
+    await ctx.bgaSetNetBlindRule({ SIG_0_0: '2-3' });
+    await ctx.bgaApply();
+    await ctx.bgaUndoLastApply();
+    await settle();
+    await ctx.bgaSetNetBlindRule({ SIG_0_0: '1-2' });
+    await ctx.bgaRedoLastApply();
+    await settle();
+    const redone = fake.calls.vias.slice(9).filter(function (v) { return v.net === 'SIG_0_0'; })[0];
+    assert.strictEqual(redone.viaType, 1);
+    assert.strictEqual(redone.blindName, '2-3');
+  });
+
+  await test('bgaSetNetBlindRule：换器件后清空', async function () {
+    const { ctx, fake } = await loadPlanned({ ruleConfig: makeRealRuleConfig([realRule('1-2', 1, 15)]), layerCount: 10 });
+    await ctx.bgaSetNetBlindRule({ SIG_0_0: '1-2' });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_2' });
+    assert.deepStrictEqual(Object.keys(fake.eda.__bgaFanout.netBlindRule), []);
+  });
+
+  await test('bgaInstallActions：安装 setNetBlindRule', function () {
+    const { ctx } = load({ frame: 'show' });
+    assert.strictEqual(ctx.bgaInstallActions().setNetBlindRule, ctx.bgaSetNetBlindRule);
   });
 
   // ============ Task 10：设计规则（过孔）============

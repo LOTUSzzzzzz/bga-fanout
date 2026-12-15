@@ -36,8 +36,8 @@
   #main { flex: 1; display: flex; min-height: 0; }
   /* 两列侧栏（0.4.2）：参数列在左、网络选择列在右，两列共用 #side 的一个滚动条。
      列宽用 flex 摊平：滚动条出现时两列各让出几个像素，不会冒出横向滚动条。 */
-  #side { width: 538px; padding: 10px 12px; border-right: 1px solid #d0d7de; overflow-y: auto; font-size: 13px; background: #ffffff; display: flex; align-items: flex-start; gap: 12px; }
-  #sideParams { flex: 1 1 0; min-width: 0; }
+  #side { width: 698px; padding: 10px 12px; border-right: 1px solid #d0d7de; overflow-y: auto; font-size: 13px; background: #ffffff; display: flex; align-items: flex-start; gap: 12px; }
+  #sideParams { flex: 0 0 244px; min-width: 0; }
   #sideNets { flex: 1 1 0; min-width: 0; padding-left: 12px; border-left: 1px solid #d0d7de; }
   #side label { display: block; margin: 8px 0 3px; color: #57606a; font-size: 12px; }
   #side input, #side select { width: 100%; background: #ffffff; color: #1f2328; border: 1px solid #d0d7de; border-radius: 4px; padding: 4px 6px; font-size: 13px; }
@@ -80,17 +80,21 @@
   #sideNets #netBox { margin-top: 0; border-top: none; padding-top: 0; }
   #sideNets #netList { max-height: none; overflow: visible; }
   /* 分组标题吸顶时要盖住 #side 的 10px 上内边距，否则它上面会露出一条滚过去的行。 */
-  #sideNets #netList .grp { top: -10px; }
+  #sideNets #netList .grp { top: 8px; }   /* 吸在表头下面 */
   #netSearch { width: 100%; background: #ffffff; color: #1f2328; border: 1px solid #d0d7de; border-radius: 4px; padding: 4px 6px; font-size: 12px; }
   #netBtns { display: flex; gap: 6px; margin: 6px 0; }
   #netBtns button { flex: 1; padding: 3px 0; font-size: 12px; }
   #netList { max-height: 240px; overflow-y: auto; font-size: 12px; border: 1px solid #d0d7de; border-radius: 4px; padding: 0 4px 4px; }
   #netList .grp { position: sticky; top: 0; background: #ffffff; color: #57606a; margin-top: 6px; padding: 2px 0; display: flex; gap: 6px; border-bottom: 1px solid #eaeef2; }
   #netList .grp .grp-sel { margin-left: auto; color: #8c959f; }
-  #netList .net { display: flex; gap: 6px; align-items: center; padding: 1px 0; color: #1f2328; margin: 0; font-size: 12px; }
-  #netList .net input { width: auto; flex: none; }
-  #netList .net .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #netList .net .ct { color: #8c959f; flex: none; }
+  /* 网络清单是一张表：勾选 | 焊盘编号 | 网络 | 过孔 | 盲埋孔层。表头与行用同一套列宽。 */
+  #netList .netHead, #netList .netRow { display: grid; grid-template-columns: 16px 70px minmax(0, 1fr) 64px 120px; gap: 4px; align-items: center; }
+  #netList .netHead { position: sticky; top: -10px; z-index: 2; background: #ffffff; color: #57606a; font-size: 11px; padding: 2px 0; border-bottom: 1px solid #d0d7de; }
+  #netList .netRow { padding: 1px 0; color: #1f2328; margin: 0; font-size: 12px; }
+  #netList .netRow input { width: auto; }
+  #netList .netRow .pn { color: #57606a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #netList .netRow .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #side .netRow select { width: 100%; padding: 1px 2px; font-size: 11px; height: 20px; }
   #netList .emptyList { color: #8c959f; padding: 6px 2px; }
   /* 按网络选过孔类型：盲埋孔规则下拉、批量按钮、每行的类型下拉。 */
   #viaRuleBox { margin: 0 0 6px; }
@@ -98,9 +102,6 @@
   #blindHint { font-size: 11px; line-height: 1.35; color: #8c959f; margin: 0 0 6px; }
   #viaTypeBtns { display: flex; gap: 6px; margin: 0 0 6px; }
   #viaTypeBtns button { flex: 1; padding: 3px 0; font-size: 12px; }
-  #netList .netRow { display: flex; align-items: center; gap: 4px; }
-  #netList .netRow .net { flex: 1; min-width: 0; }
-  #side .netRow select.vt { width: 62px; flex: none; padding: 1px 2px; font-size: 11px; height: 20px; }
   #blindGenBtn { width: 100%; margin: 0 0 6px; padding: 4px 6px; font-size: 12px; }
   /* 一键生成盲埋孔规则的对话框：盖在弹窗内容之上，规则列表自己滚动。 */
   .overlay { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(27, 31, 36, .45); display: flex; align-items: center; justify-content: center; z-index: 50; }
@@ -267,7 +268,7 @@
       <div id="netBox">
         <label>网络选择</label>
         <div id="viaRuleBox" style="display:none">
-          <label>盲埋孔规则</label>
+          <label>默认盲埋孔规则</label>
           <select id="blindRule"></select>
         </div>
         <div id="blindHint"></div>
@@ -528,13 +529,27 @@
       var net = netOf(p);
       if (!Object.prototype.hasOwnProperty.call(byNet, net)) {
         var cls = (st.netClasses && st.netClasses[net]) ? st.netClasses[net] : 'signal';
-        var g = { net: net, count: 0 };
+        var g = { net: net, count: 0, numbers: [] };
         byNet[net] = g;
         (groups[cls] || groups.signal).push(g);
       }
       byNet[net].count++;
+      var num = (p.number === undefined || p.number === null) ? '' : String(p.number);
+      if (num) { byNet[net].numbers.push(num); }
     });
     return groups;
+  }
+
+  // 图层 id -> 中文层名（盲埋孔规则的起止层）。
+  function layerLabelById(id) {
+    if (id === 1) { return '顶层'; }
+    if (id === 2) { return '底层'; }
+    if (typeof id === 'number' && id >= 15 && id <= 44) { return '内层' + (id - 14); }
+    return '层' + id;
+  }
+
+  function ruleOptionText(r) {
+    return r.name + '（' + layerLabelById(r.startLayer) + '→' + layerLabelById(r.endLayer) + '）';
   }
 
   // 勾选态一律读沙箱的 st.allowedNets：iframe 不另存一份，避免"界面已勾但沙箱没勾"。
@@ -550,10 +565,11 @@
     } else if (!rules.length) {
       hint = '当前画布没有盲埋孔规则：可点「一键生成盲埋孔规则」，或先在设计规则里添加';
     }
+    var canSetRule = !!(st.actions && typeof st.actions.setNetBlindRule === 'function');
     var ruleHtml = '';
     for (var ri = 0; ri < rules.length; ri++) {
       ruleHtml += '<option value="' + esc(rules[ri].name) + '"' +
-        (rules[ri].name === st.blindRuleName ? ' selected' : '') + '>' + esc(rules[ri].name) + '</option>';
+        (rules[ri].name === st.blindRuleName ? ' selected' : '') + '>' + esc(ruleOptionText(rules[ri])) + '</option>';
     }
     el.blindRule.innerHTML = ruleHtml;
     el.blindRule.value = st.blindRuleName || '';
@@ -566,8 +582,9 @@
     var groups = groupNets(st);
     var allowed = st.allowedNets || {};
     var types = st.netViaType || {};
+    var perNet = st.netBlindRule || {};
     var q = (el.netSearch.value || '').toLowerCase();
-    var html = '';
+    var html = '<div class="netHead"><span></span><span>焊盘编号</span><span>网络</span><span>过孔</span><span>盲埋孔层</span></div>';
     CLASS_ORDER.forEach(function (cls) {
       var all = groups[cls];
       if (!all.length) { return; }
@@ -583,13 +600,24 @@
               '<span class="grp-sel">已选 ' + picked + '</span></div>';
       list.forEach(function (g) {
         var isBlind = types[g.net] === 'blind';
-        html += '<div class="netRow"><label class="net"><input type="checkbox" data-net="' + encodeURIComponent(g.net) + '"' +
+        var nums = g.numbers.join(', ');
+        // 盲埋孔层：自己选过的那条优先，否则默认规则；通孔行不可选。
+        var cur = isBlind ? (perNet[g.net] || st.blindRuleName || '') : '';
+        var optHtml = '';
+        if (!isBlind) { optHtml = '<option value="">—</option>'; }
+        for (var oi = 0; oi < rules.length; oi++) {
+          optHtml += '<option value="' + esc(rules[oi].name) + '"' + (rules[oi].name === cur ? ' selected' : '') + '>' +
+            esc(ruleOptionText(rules[oi])) + '</option>';
+        }
+        html += '<label class="netRow"><input type="checkbox" data-net="' + encodeURIComponent(g.net) + '"' +
                 (allowed[g.net] === true ? ' checked' : '') + '>' +
+                '<span class="pn" title="' + esc(nums) + '">' + esc(nums) + '</span>' +
                 '<span class="nm" title="' + esc(g.net || '(未连接)') + '">' + esc(g.net || '(未连接)') + '</span>' +
-                '<span class="ct">' + g.count + '</span></label>' +
                 '<select class="vt" data-net="' + encodeURIComponent(g.net) + '"' + (canAct ? '' : ' disabled') + '>' +
                 '<option value="through"' + (isBlind ? '' : ' selected') + '>通孔</option>' +
-                '<option value="blind"' + (isBlind ? ' selected' : '') + '>盲埋孔</option></select></div>';
+                '<option value="blind"' + (isBlind ? ' selected' : '') + '>盲埋孔</option></select>' +
+                '<select class="vr" data-net="' + encodeURIComponent(g.net) + '"' +
+                ((isBlind && rules.length && canSetRule) ? '' : ' disabled') + '>' + optHtml + '</select></label>';
       });
     });
     el.netList.innerHTML = html || '<div class="emptyList">' + (st.pads && st.pads.length ? '无网络' : '等待读取器件…') + '</div>';
@@ -619,6 +647,17 @@
       }
       if (target.value === 'blind') { map[net] = 'blind'; } else { delete map[net]; }
       callAsync('setNetViaType', map);
+      return;
+    }
+    if (target.className === 'vr') {
+      // 这个网络的盲埋孔层：整份替换（沙箱只记板子里已有的规则名）。
+      var rmap = {};
+      var rcur = st.netBlindRule || {};
+      for (var rk in rcur) {
+        if (Object.prototype.hasOwnProperty.call(rcur, rk) && rcur[rk]) { rmap[rk] = rcur[rk]; }
+      }
+      if (target.value) { rmap[net] = target.value; } else { delete rmap[net]; }
+      callAsync('setNetBlindRule', rmap);
       return;
     }
     var next = currentNetMap(st);
