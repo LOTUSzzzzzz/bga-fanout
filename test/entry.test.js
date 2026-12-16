@@ -2722,6 +2722,60 @@ async function main() {
     assert.strictEqual(st.plan, null);
   });
 
+  // 0.4 mm \u4e0d\u89c4\u5219\u6392\u5e03\uff1a\u4e0b\u9762\u4e09\u6210\u7684\u884c\u6574\u4f53\u5e73\u79fb 0.052 / 0.012 mm\uff1b\u710a\u76d8 0.2 mm\u3002
+  function makeTightPins04() {
+    const pins = [];
+    for (let r = 0; r < 10; r++) {
+      for (let c = 0; c < 10; c++) {
+        const low = r >= 7;
+        pins.push({
+          padNumber: 'P' + (r * 10 + c),
+          x: 1000 + c * (0.4 / MIL2MM) + (low ? 0.052 / MIL2MM : 0),
+          y: 2000 + r * (0.4 / MIL2MM) + (low ? 0.012 / MIL2MM : 0),
+          diameter: 0.2 / MIL2MM,
+          net: 'SIG_' + r + '_' + c
+        });
+      }
+    }
+    return pins;
+  }
+
+  await test('\u4e0d\u89c4\u5219\u6392\u5e03 0.4 mm / \u710a\u76d8 0.2\uff1a\u5168\u90e8\u7403\u90fd\u6709\u4f4d\u7f6e\uff0c\u63d0\u793a\u91cc\u5199\u660e\u76d8\u4e2d\u5b54\u3001POFV \u4e0e\u5b54\u76d8\u6ea2\u51fa', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeTightPins04() });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    ctx.bgaSetParams({ viaDiameter: 0.25, viaDrill: 0.15, trackWidth: 0.15, clearance: 0.10 });
+    assert.strictEqual(st.planMode, 'loose');
+    assert.strictEqual(st.plan.conflicts.length, 0, JSON.stringify(st.plan.conflicts.slice(0, 3)));
+    assert.strictEqual(st.plan.items.length, 100);
+    assert.ok(st.plan.vipCount > 0, '\u5e94\u6709\u7403\u6539\u7528\u76d8\u4e2d\u5b54');
+    assert.strictEqual(st.plan.vipOverflow, true);
+    assert.ok(st.warning.indexOf('\u6539\u7528\u76d8\u4e2d\u5b54') >= 0 && st.warning.indexOf('POFV') >= 0, String(st.warning));
+    assert.ok(st.warning.indexOf('\u6ea2\u51fa') >= 0, String(st.warning));
+  });
+
+  await test('\u4e0d\u89c4\u5219\u6392\u5e03\uff1a\u5b54\u76d8\u4f4e\u4e8e\u677f\u5382\u6700\u5c0f\u5b54\u76d8\u65f6\u4e0d\u515c\u5e95\uff0c\u63d0\u793a\u4e0e no-spot \u7684\u539f\u56e0\u90fd\u5199\u660e', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeTightPins04() });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    ctx.bgaSetParams({ viaDiameter: 0.2, viaDrill: 0.15, trackWidth: 0.15, clearance: 0.10 });
+    assert.ok(st.plan.vipBlocked && st.plan.vipBlocked.indexOf('\u5b54\u76d8') >= 0, String(st.plan.vipBlocked));
+    assert.strictEqual(st.plan.vipCount, 0);
+    assert.ok(st.plan.conflicts.length > 0 && st.plan.conflicts.every(function (c) {
+      return c.kind === 'no-spot' && c.detail.indexOf('\u5b54\u76d8') >= 0;
+    }), JSON.stringify(st.plan.conflicts.slice(0, 2)));
+    assert.ok(st.warning.indexOf('\u76d8\u4e2d\u5b54\u515c\u5e95\u672a\u542f\u7528') >= 0, String(st.warning));
+  });
+
+  await test('\u4e0d\u89c4\u5219\u6392\u5e03\uff1a\u5b54\u5f84\u771f\u7684\u4f20\u7ed9\u4e86\u51e0\u4f55\uff08\u73af\u5bbd\u4e0d\u8db3\u65f6\u515c\u5e95\u88ab\u62e6\u4e0b\uff09', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeTightPins04() });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    ctx.bgaSetParams({ viaDiameter: 0.3, viaDrill: 0.25, trackWidth: 0.15, clearance: 0.10 });
+    assert.ok(st.plan.vipBlocked && st.plan.vipBlocked.indexOf('\u73af\u5bbd') >= 0, String(st.plan.vipBlocked));
+    assert.strictEqual(st.plan.vipCount, 0);
+  });
+
   await test('bgaRuleCeiling：给了 Y 间距就按矩形阵算（对角线与较窄方向取小）', function () {
     const { ctx } = load({ frame: 'show' });
     assert.ok(Math.abs(ctx.bgaRuleCeiling(0.8, 0.195, 0.15, 0.8) - ctx.bgaRuleCeiling(0.8, 0.195, 0.15)) < 1e-12,

@@ -1039,6 +1039,12 @@ function bgaUpdatePlanWarning(st) {
     notes.push(nNo
       ? '焊盘不在规则网格上，按逐球避让扇出：' + nNo + ' 颗球找不到不冲突的位置，不会写入'
       : '焊盘不在规则网格上，按逐球避让扇出');
+    if (lp && lp.vipBlocked) { notes.push('盘中孔兜底未启用：' + lp.vipBlocked); }
+    // 方向选「盘中孔」时上面 center 分支已经写过 POFV 提示，这里只管逐球兜底出来的那部分。
+    if (p.direction !== 'center') {
+      if (lp && lp.vipCount) { notes.push(lp.vipCount + ' 颗球改用盘中孔（POFV 工艺，请确认板厂支持）'); }
+      if (lp && lp.vipOverflow) { notes.push('过孔盘径大于焊盘直径，盘中孔会溢出焊盘边缘'); }
+    }
   }
   var fab = geoFabNotes(p, s.recommend);
   for (i = 0; i < fab.length; i++) { notes.push(fab[i]); }
@@ -1073,6 +1079,8 @@ function bgaComputePlan() {
     // allowedNets 非空时以清单为准：勾选优先于"跳过电源/地"开关。
     allowedNets: st.allowedNets || undefined,
     viaDiameter: st.params.viaDiameter,
+    // 孔径也要传：逐球避让里孔边到孔边按它查。
+    viaDrill: st.params.viaDrill,
     trackWidth: st.params.trackWidth,
     clearance: st.params.clearance
   };
