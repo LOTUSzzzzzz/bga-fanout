@@ -11,6 +11,7 @@
  *   H. 网络行按焊盘编号排序（打乱焊盘顺序也不变）
  *   I. 「按焊盘编号排序」「按网络名称排序」两个按钮
  *   J. 参数列与网络列各自滚动（互不影响）
+ *   K. 紧焊盘确认对话框（应用先问沙箱）；预览里紧焊盘的孔为橙色
  * 任一断言失败 exitCode = 1；PADINFO_SHOT=1 时把截图存到系统临时目录。
  *
  * 运行：node tools\pad-info-check.cjs
@@ -110,7 +111,8 @@ function check(label, ok, detail) {
     var noop = function () {};
     st.actions = {
       pick: noop, cancelPick: noop, setParams: noop, setNets: noop, highlight: noop,
-      apply: noop, undoLast: noop, redoLast: noop, recommend: noop,
+      apply: function (o) { window.__calls.push('apply:' + JSON.stringify(o || null)); return Promise.resolve(window.__applyResult || null); },
+      undoLast: noop, redoLast: noop, recommend: noop,
       lowerRule: noop, writeRule: noop, resize: noop, locate: function () { return true; },
       setNetViaType: function (m, rules) {
         window.__calls.push('setNetViaType:' + JSON.stringify(m) + '|' + JSON.stringify(rules || null));
@@ -742,6 +744,112 @@ function check(label, ok, detail) {
     await page.screenshot({ path: shot });
     console.log('  screenshot: ' + shot);
   }
+
+  console.log('\n=== K. 紧焊盘确认对话框 ===');
+  // 把 A1 换成紧焊盘项（盘中孔），并让 apply 返回清单
+  await page.evaluate(function () {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    var p = st.pads[0];
+    st.plan.items[0] = {
+      number: p.number, net: p.net, pad: { x: p.x, y: p.y },
+      via: { x: p.x, y: p.y, r: 0.125, net: p.net, vip: true }, trace: null, vip: true,
+      tight: true, tightPitch: 0.4, tightVia: { diameter: 0.25, drill: 0.15 },
+      tightStatus: 'ok', tightReason: '', tightOverflow: true
+    };
+    st.plan.conflicts = [];
+    st.revision++;
+    window.__applyResult = {
+      pending: {
+        count: 2, hasRule: true, ruleName: '1-2',
+        pads: [
+          { number: 'A1', net: 'NET_LONG_NAME_01', pitch: 0.4, status: 'ok', reason: '', overflow: true, viaDiameter: 0.25, viaDrill: 0.15, rule: '1-2' },
+          { number: 'A2', net: 'N2', pitch: 0.34, status: 'over', reason: '孔边到孔边 0.19 mm 低于板厂下限 0.2 mm', overflow: false, viaDiameter: 0.25, viaDrill: 0.15, rule: '1-2' }
+        ]
+      }
+    };
+  });
+  await page.waitForTimeout(500);
+  // 预览里紧焊盘的孔是橙色：取孔环上一点的像素（234,88,12）
+  var ringPx = await page.evaluate(function (pt) {
+    var cv = document.querySelector('#cv');
+    var rect = cv.getBoundingClientRect();
+    var x = Math.round((pt.x - rect.left) * cv.width / rect.width);
+    var y = Math.round((pt.y - rect.top) * cv.height / rect.height);
+    var d = cv.getContext('2d').getImageData(x, y, 1, 1).data;
+    return [d[0], d[1], d[2], d[3]];
+  }, { x: pos(0).x + 0.125 * s, y: pos(0).y });
+  allOk = check('预览里紧焊盘的孔是橙色（234,88,12）',
+    Math.abs(ringPx[0] - 234) <= 40 && Math.abs(ringPx[1] - 88) <= 40 && Math.abs(ringPx[2] - 12) <= 40 && ringPx[3] === 255,
+    ringPx.join(',')) && allOk;
+
+  function tightDlg() {
+    return page.evaluate(function () {
+      return {
+        display: getComputedStyle(document.querySelector('#tightDlg')).display,
+        title: document.querySelector('#tightDlgTitle').textContent,
+        sub: document.querySelector('#tightDlgSub').textContent,
+        rows: Array.prototype.map.call(document.querySelectorAll('#tightDlgList .row'), function (r) { return r.className + '|' + r.textContent; }),
+        rule: document.querySelector('#tightDlgRule').textContent,
+        blindDisabled: document.querySelector('#tightBlind').disabled
+      };
+    });
+  }
+  await page.click('#applyBtn');
+  await page.waitForTimeout(500);
+  calls = await callsNoRefresh();
+  var k0 = await tightDlg();
+  allOk = check('点「应用」：先问沙箱并弹出确认对话框（标题、说明、两行清单、规则行）',
+    calls[calls.length - 1] === 'apply:null' && k0.display === 'flex' &&
+    k0.title.indexOf('2') >= 0 && k0.title.indexOf('≤0.4 mm') >= 0 && k0.sub.indexOf('只能生成盲埋孔') >= 0 &&
+    k0.rows.length === 2 && k0.rows[0].indexOf('A1') >= 0 && k0.rows[0].indexOf('0.4') >= 0 && k0.rows[0].indexOf('0.25') >= 0 &&
+    k0.rows[1].indexOf('over') >= 0 && k0.rows[1].indexOf('孔边到孔边') >= 0 &&
+    k0.rule.indexOf('1-2') >= 0 && k0.blindDisabled === false,
+    calls.slice(-1).join('|') + ' ' + JSON.stringify(k0)) && allOk;
+  if (process.env.PADINFO_SHOT === '1') {
+    var shotTight = path.join(os.tmpdir(), 'tight-dlg.png');
+    await page.screenshot({ path: shotTight });
+    console.log('  screenshot: ' + shotTight);
+  }
+  await page.click('#tightSkip');
+  await page.waitForTimeout(400);
+  calls = await callsNoRefresh();
+  var k1 = await tightDlg();
+  allOk = check('点「不生成」：按 skip 再问一次沙箱，对话框关闭',
+    calls[calls.length - 1] === 'apply:{"tight":"skip"}' && k1.display === 'none', calls.slice(-1).join('|') + ' display=' + k1.display) && allOk;
+  await page.click('#applyBtn');
+  await page.waitForTimeout(400);
+  await page.click('#tightBlind');
+  await page.waitForTimeout(400);
+  calls = await callsNoRefresh();
+  var k2 = await tightDlg();
+  allOk = check('点「按盲埋孔生成」：按 blind 再问一次沙箱，对话框关闭',
+    calls[calls.length - 1] === 'apply:{"tight":"blind"}' && k2.display === 'none', calls.slice(-1).join('|') + ' display=' + k2.display) && allOk;
+  await page.click('#applyBtn');
+  await page.waitForTimeout(400);
+  var beforeCancel = (await callsNoRefresh()).length;
+  await page.click('#tightCancel');
+  await page.waitForTimeout(300);
+  calls = await callsNoRefresh();
+  var k3 = await tightDlg();
+  allOk = check('点「取消」：不再问沙箱，对话框关闭', calls.length === beforeCancel && k3.display === 'none',
+    'calls ' + beforeCancel + ' → ' + calls.length + ' display=' + k3.display) && allOk;
+  await page.evaluate(function () {
+    var r = window.__applyResult;
+    r.pending.hasRule = false; r.pending.ruleName = '';
+    r.pending.pads.forEach(function (p) { p.rule = ''; });
+  });
+  await page.click('#applyBtn');
+  await page.waitForTimeout(400);
+  var k4 = await tightDlg();
+  allOk = check('板子没有盲埋孔规则：「按盲埋孔生成」不可用，规则行写明',
+    k4.display === 'flex' && k4.blindDisabled === true && k4.rule.indexOf('盲埋孔规则') >= 0, JSON.stringify(k4)) && allOk;
+  await page.click('#tightCancel');
+  await page.waitForTimeout(200);
+  await page.evaluate(function () { window.__applyResult = null; });
+  await page.click('#applyBtn');
+  await page.waitForTimeout(400);
+  var k5 = await tightDlg();
+  allOk = check('没有紧焊盘：不弹对话框', k5.display === 'none', k5.display) && allOk;
 
   await browser.close();
   console.log('\n' + (allOk ? 'ALL PASS' : 'SOME CHECKS FAILED'));

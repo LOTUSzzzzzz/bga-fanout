@@ -127,6 +127,14 @@
   .dlg-list .row .kd { flex: none; color: #57606a; }
   .dlg-list .row.exists { color: #8c959f; }
   .dlg-list .row.empty { color: #8c959f; padding: 10px 8px; }
+  /* 紧焊盘确认：编号 | 网络 | 间距 | 孔尺寸（盘 / 孔）| 状态；超出板厂极限的行标红。 */
+  #tightDlg .dlg { width: 620px; }
+  #tightDlgList .row .no { flex: none; width: 64px; font-weight: 600; }
+  #tightDlgList .row .nt { flex: none; width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #tightDlgList .row .pt { flex: none; width: 76px; }
+  #tightDlgList .row .sz { flex: none; width: 120px; }
+  #tightDlgList .row .st { flex: 1; }
+  #tightDlgList .row.over { color: #b42318; background: #ffebe9; }
   .dlg-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
   #blindDlgWrite { background: #5588ff; border-color: #5588ff; color: #ffffff; }
   #blindDlgWrite:disabled { background: #f6f8fa; border-color: #d0d7de; color: #8c959f; }
@@ -318,6 +326,19 @@
       </div>
     </div>
   </div>
+  <div id="tightDlg" class="overlay" style="display:none">
+    <div class="dlg">
+      <div class="dlg-title" id="tightDlgTitle"></div>
+      <div class="dlg-sub" id="tightDlgSub">这些焊盘无法在非盘中孔情况下生成，只能生成盲埋孔。</div>
+      <div class="dlg-list" id="tightDlgList"></div>
+      <div class="dlg-sub" id="tightDlgRule"></div>
+      <div class="dlg-btns">
+        <button id="tightCancel" type="button">取消</button>
+        <button id="tightSkip" type="button">不生成（这些焊盘不扇出）</button>
+        <button id="tightBlind" type="button">按盲埋孔生成</button>
+      </div>
+    </div>
+  </div>
   <div id="conflicts"></div>
 <script>
 /* 弹窗只做预览与调参。它不碰 eda 的图元接口，也不引用沙箱里的任何顶层函数：
@@ -389,6 +410,7 @@
    'padInfo', 'viaRuleBox', 'blindRule', 'blindHint', 'viaTypeBtns', 'viaAllThrough', 'viaAllBlind',
    'blindGenBtn', 'blindDlg', 'blindDlgSub', 'blindDlgList', 'blindDlgCancel', 'blindDlgWrite',
    'netSortPad', 'netSortNet',
+   'tightDlg', 'tightDlgTitle', 'tightDlgSub', 'tightDlgList', 'tightDlgRule', 'tightCancel', 'tightSkip', 'tightBlind',
    'blindModeAll', 'blindModeAdjacent'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
@@ -873,6 +895,74 @@
     });
   });
 
+  /* ---------------- 紧焊盘确认（间距 ≤0.4 mm：只能盘中孔，而且只能盲埋孔） ----------------
+   * 点「应用」后沙箱先不写、返回清单；这里列出来，由用户决定：按盲埋孔生成 / 不生成 / 取消。 */
+  var tightPending = null;
+
+  function tightStatusText(q) {
+    if (q.status === 'over') { return '超出板厂极限：' + (q.reason || ''); }
+    if (q.status === 'min') { return '改用板厂最小孔' + (q.overflow ? '（孔盘大于焊盘）' : ''); }
+    return '可盘中孔' + (q.overflow ? '（孔盘大于焊盘）' : '');
+  }
+
+  function renderTightDlg(p) {
+    el.tightDlgTitle.textContent = p.count + ' 颗焊盘间距 ≤0.4 mm，只能用盘中孔';
+    el.tightDlgSub.textContent = '这些焊盘无法在非盘中孔情况下生成，只能生成盲埋孔。';
+    var list = el.tightDlgList;
+    list.innerHTML = '';
+    var pads = p.pads || [];
+    var shown = pads.slice(0, 200);
+    shown.forEach(function (q) {
+      var row = document.createElement('div');
+      row.className = 'row' + (q.status === 'over' ? ' over' : '');
+      var cell = function (txt, cls) {
+        var s = document.createElement('span');
+        s.className = cls;
+        s.textContent = txt;
+        row.appendChild(s);
+      };
+      cell(q.number, 'no');
+      cell(q.net || '（无网络）', 'nt');
+      cell(unitFormat(q.pitch, unit), 'pt');
+      cell(unitFormat(q.viaDiameter, unit) + ' / ' + unitFormat(q.viaDrill, unit), 'sz');
+      cell(tightStatusText(q), 'st');
+      list.appendChild(row);
+    });
+    if (pads.length > shown.length) {
+      var more = document.createElement('div');
+      more.className = 'row empty';
+      more.textContent = '…另有 ' + (pads.length - shown.length) + ' 颗';
+      list.appendChild(more);
+    }
+    var rules = [];
+    pads.forEach(function (q) { if (q.rule && rules.indexOf(q.rule) < 0) { rules.push(q.rule); } });
+    var canBlind = !!p.hasRule && rules.length > 0;
+    el.tightDlgRule.textContent = canBlind
+      ? '将使用的盲埋孔规则：' + rules.join('、')
+      : '板子没有盲埋孔规则，无法按盲埋孔生成；请先点「一键生成盲埋孔规则」';
+    el.tightBlind.disabled = !canBlind;
+  }
+
+  function openTightDlg(p) {
+    tightPending = p;
+    el.tightDlg.style.display = 'flex';
+    renderTightDlg(p);
+  }
+
+  function closeTightDlg() {
+    el.tightDlg.style.display = 'none';
+    tightPending = null;
+  }
+
+  function decideTight(mode) {
+    if (!tightPending) { return; }
+    closeTightDlg();
+    callAsync('apply', { tight: mode });
+  }
+  el.tightCancel.addEventListener('click', closeTightDlg);
+  el.tightSkip.addEventListener('click', function () { decideTight('skip'); });
+  el.tightBlind.addEventListener('click', function () { decideTight('blind'); });
+
   el.netSearch.addEventListener('input', function () { renderNets(state()); });
 
   el.netAll.addEventListener('click', function () {
@@ -1298,7 +1388,14 @@
     render();
   });
   el.applyBtn.addEventListener('click', function () {
-    call('apply'); // Task 7 才会安装 actions.apply；没装则是空操作
+    // 沙箱遇到紧焊盘（间距 ≤0.4 mm）会先返回清单、一条都不写：弹出来让用户决定。
+    var r = call('apply');
+    if (r && typeof r.then === 'function') {
+      r.then(function (res) {
+        if (res && res.pending) { openTightDlg(res.pending); }
+        render();
+      }, function () { render(); });
+    }
     render();
   });
   el.undoBtn.addEventListener('click', function () {
@@ -1329,6 +1426,8 @@
   var PAD_TEXT_EDGE_BOTTOM = '#5b7fc7';
   var VIA_COLOR = '#5588ff';
   var VIA_BLIND_COLOR = '#d97706';
+  // 紧焊盘（间距 ≤0.4 mm）的盘中孔：橙色、加粗，和通孔 / 盲埋孔的狗骨区分开。
+  var VIA_TIGHT_COLOR = '#ea580c';
 
   // 焊盘宽高（mm）：真机投影里有 width / height，老状态退回直径。
   function padSize(p) {
@@ -1522,9 +1621,10 @@
       }
       ctx.beginPath();
       ctx.arc(tx(it.via.x), ty(it.via.y), Math.max(1.4, (it.via.r || 0.2) * s), 0, Math.PI * 2);
-      // 盲埋孔用琥珀色，和通孔区分开。
-      ctx.strokeStyle = (st.netViaType && st.netViaType[it.net] === 'blind') ? VIA_BLIND_COLOR : VIA_COLOR;
-      ctx.lineWidth = 1;
+      // 盲埋孔用琥珀色，和通孔区分开；紧焊盘的盘中孔用橙色并加粗。
+      ctx.strokeStyle = it.tight ? VIA_TIGHT_COLOR
+        : ((st.netViaType && st.netViaType[it.net] === 'blind') ? VIA_BLIND_COLOR : VIA_COLOR);
+      ctx.lineWidth = it.tight ? 2 : 1;
       ctx.stroke();
     });
 
