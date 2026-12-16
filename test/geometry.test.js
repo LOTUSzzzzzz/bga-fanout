@@ -1223,4 +1223,32 @@ test('vipFallback: false：不兜底', () => {
   assert.ok(plan.conflicts.length > 0);
 });
 
+console.log('\ngeoTightFlags / geoTightVia（紧焊盘）');
+
+test('紧焊盘判定：最近邻 0.40 算紧，0.41 不算', () => {
+  const two = (d) => [{ x: 0, y: 0, number: 'A1' }, { x: d, y: 0, number: 'A2' }];
+  const a = g.geoTightFlags(two(0.40), g.GEO_TIGHT_PITCH + g.GEO_TIGHT_TOL);
+  assert.deepStrictEqual(Array.from(a), [{ tight: true, pitch: 0.40 }, { tight: true, pitch: 0.40 }]);
+  const b = g.geoTightFlags(two(0.41), g.GEO_TIGHT_PITCH + g.GEO_TIGHT_TOL);
+  assert.deepStrictEqual(Array.from(b), [{ tight: false, pitch: null }, { tight: false, pitch: null }]);
+});
+
+test('紧焊盘的孔尺寸：当前尺寸够用 -> ok；不够 -> 改用最小孔 min；最小孔也不够 -> over 并写原因', () => {
+  const ok = g.geoTightVia(0.4, 0.2, 0.25, 0.15, undefined, 0.10);
+  assert.deepStrictEqual(ok, { status: 'ok', diameter: 0.25, drill: 0.15, reason: '', overflow: true });
+  const min = g.geoTightVia(0.4, 0.2, 0.4, 0.2, undefined, 0.10);
+  assert.strictEqual(min.status, 'min');
+  assert.strictEqual(min.diameter, 0.25);
+  assert.strictEqual(min.drill, 0.15);
+  const hole = g.geoTightVia(0.34, 0.2, 0.25, 0.15, undefined, 0.10);
+  assert.strictEqual(hole.status, 'over');
+  assert.ok(hole.reason.indexOf('孔边到孔边') >= 0, hole.reason);
+  const pad = g.geoTightVia(0.4, 0.18, 0.25, 0.15, undefined, 0.10);
+  assert.strictEqual(pad.status, 'over');
+  assert.ok(pad.reason.indexOf('焊盘') >= 0, pad.reason);
+  const clr = g.geoTightVia(0.4, 0.2, 0.25, 0.15, undefined, 0.20);
+  assert.strictEqual(clr.status, 'over');
+  assert.ok(clr.reason.indexOf('间隙') >= 0, clr.reason);
+});
+
 console.log('\n' + passed + ' passed');

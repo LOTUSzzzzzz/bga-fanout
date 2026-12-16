@@ -601,6 +601,98 @@ function geoLoosePadDia(p) {
   return geoRadiusOf(p, 0.195) * 2;
 }
 
+/* ---------------- 紧焊盘（间距 ≤0.4 mm） ----------------
+ * 间距 ≤0.4 mm 的焊盘放不下狗骨孔，只能做盘中孔；这些孔只能生成盲埋孔，写入前由用户确认。 */
+
+var GEO_TIGHT_PITCH = 0.4;   // 紧焊盘阈值（mm）：到最近邻焊盘的中心距不超过它
+var GEO_TIGHT_TOL = 0.005;   // 容差：0.4 mm 的封装读数会带浮点尾数
+
+// 每颗焊盘到最近邻焊盘的中心距（只在 limit 以内才算）。
+// 返回与 pads 等长的 [{ tight, pitch }]；pitch 只在 tight 时有值。
+// 相邻格子（1 mm）里找：limit 远小于格子边长，不会漏掉。
+function geoTightFlags(pads, limit) {
+  var out = [];
+  var cell = 1;
+  var grid = {};
+  var i;
+  for (i = 0; i < pads.length; i++) {
+    var k = Math.floor(pads[i].x / cell) + ',' + Math.floor(pads[i].y / cell);
+    (grid[k] || (grid[k] = [])).push(i);
+  }
+  for (i = 0; i < pads.length; i++) {
+    var p = pads[i];
+    var cx = Math.floor(p.x / cell);
+    var cy = Math.floor(p.y / cell);
+    var best = Infinity;
+    for (var ix = cx - 1; ix <= cx + 1; ix++) {
+      for (var iy = cy - 1; iy <= cy + 1; iy++) {
+        var list = grid[ix + ',' + iy];
+        if (!list) { continue; }
+        for (var j = 0; j < list.length; j++) {
+          if (list[j] === i) { continue; }
+          var dx = p.x - pads[list[j]].x;
+          var dy = p.y - pads[list[j]].y;
+          var d = Math.sqrt(dx * dx + dy * dy);
+          if (d < best) { best = d; }
+        }
+      }
+    }
+    out.push({ tight: best <= limit, pitch: best <= limit ? best : null });
+  }
+  return out;
+}
+
+// 紧焊盘的盘中孔尺寸与状态：
+//   ok  — 当前孔尺寸在这个间距下满足板厂规则（与用户的安全间距），用它；
+//   min — 当前尺寸放不下，改用板厂最小孔；
+//   over — 连最小孔也放不下（超出板厂极限），reason 写明是哪一条；仍然列出，由用户决定。
+// overflow：孔盘大于焊盘（会溢出焊盘边缘）。
+function geoTightVia(pitch, padDia, viaDia, viaDrill, rules, clearance) {
+  var R = geoVipRules(rules);
+  var E = GEO_GAP_EPS;
+  var need = Math.max(typeof clearance === 'number' ? clearance : 0, R.bridge);
+  function whyNot(vd, dr) {
+    if (padDia < R.minPad - E) {
+      return '焊盘 ' + geoMmText(padDia) + ' mm 低于板厂 BGA 焊盘下限 ' + geoMmText(R.minPad) + ' mm';
+    }
+    if (dr < R.minViaDrill - E || dr > R.maxViaDrill + E) {
+      return '孔径 ' + geoMmText(dr) + ' mm 不在板厂盘中孔范围 ' + geoMmText(R.minViaDrill) + '–' + geoMmText(R.maxViaDrill) + ' mm';
+    }
+    if (vd < R.minViaPad - E) {
+      return '孔盘 ' + geoMmText(vd) + ' mm 低于板厂最小孔盘 ' + geoMmText(R.minViaPad) + ' mm';
+    }
+    if ((vd - dr) / 2 < R.minRing - E) {
+      return '环宽 ' + geoMmText((vd - dr) / 2) + ' mm 低于必须值 ' + geoMmText(R.minRing) + ' mm';
+    }
+    if (pitch - dr < R.minHoleGap - E) {
+      return '孔边到孔边 ' + geoMmText(pitch - dr) + ' mm 低于板厂下限 ' + geoMmText(R.minHoleGap) + ' mm';
+    }
+    if (pitch - Math.max(padDia, vd) < R.bridge - E) {
+      return '阻焊桥 ' + geoMmText(pitch - Math.max(padDia, vd)) + ' mm 低于板厂下限 ' + geoMmText(R.bridge) + ' mm';
+    }
+    if (pitch - vd < need - E) {
+      return '孔盘间隙 ' + geoMmText(pitch - vd) + ' mm 小于 ' + geoMmText(need) + ' mm（安全间距 / 阻焊桥）';
+    }
+    if (pitch - vd / 2 - padDia / 2 < need - E) {
+      return '孔盘到相邻焊盘 ' + geoMmText(pitch - vd / 2 - padDia / 2) + ' mm 小于 ' + geoMmText(need) + ' mm（安全间距 / 阻焊桥）';
+    }
+    return '';
+  }
+  var whyCur = whyNot(viaDia, viaDrill);
+  if (!whyCur) {
+    return { status: 'ok', diameter: viaDia, drill: viaDrill, reason: '', overflow: viaDia > padDia + E };
+  }
+  var whyMin = whyNot(R.minViaPad, R.minViaDrill);
+  if (!whyMin) {
+    return {
+      status: 'min', diameter: R.minViaPad, drill: R.minViaDrill,
+      reason: '当前孔 ' + geoMmText(viaDia) + ' / ' + geoMmText(viaDrill) + ' mm 放不下（' + whyCur + '），改用板厂最小孔',
+      overflow: R.minViaPad > padDia + E
+    };
+  }
+  return { status: 'over', diameter: R.minViaPad, drill: R.minViaDrill, reason: whyMin, overflow: R.minViaPad > padDia + E };
+}
+
 // 盘中孔兜底是否可用：过孔尺寸对照板厂规则里与 pitch 无关的几条。返回原因；可用返回 null。
 function geoLooseVipBlock(viaDia, viaDrill, R) {
   var E = GEO_GAP_EPS;
@@ -1024,6 +1116,10 @@ if (typeof module !== 'undefined' && module.exports) {
     geoFirstPlanGap: geoFirstPlanGap,
     geoPlan: geoPlan,
     geoLooseStep: geoLooseStep,
+    GEO_TIGHT_PITCH: GEO_TIGHT_PITCH,
+    GEO_TIGHT_TOL: GEO_TIGHT_TOL,
+    geoTightFlags: geoTightFlags,
+    geoTightVia: geoTightVia,
     geoDistanceSegmentSegment: geoDistanceSegmentSegment,
     geoPlanLoose: geoPlanLoose
   };
