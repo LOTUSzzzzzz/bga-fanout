@@ -104,6 +104,8 @@ function measure(page) {
         scrollTop: nets.scrollTop, rowTop: row ? row.getBoundingClientRect().top : null,
         paramsTop: info('#sideParams').top,
         headTop: document.querySelector('#netList .netHead').getBoundingClientRect().top,
+        headBottom: document.querySelector('#netList .netHead').getBoundingClientRect().bottom,
+        grpTop: document.querySelector('#netList .grp').getBoundingClientRect().top,
         colTop: nets.getBoundingClientRect().top
       };
     }
@@ -200,6 +202,9 @@ function round(v) { return Math.round(v * 10) / 10; }
     allOk = check('B4 网络列滚到底：表头完整吸在网络列顶部（不被裁掉）',
       near(b.after.headTop, b.after.colTop, 1),
       'head.top=' + round(b.after.headTop) + ' col.top=' + round(b.after.colTop)) && allOk;
+    allOk = check('B5 分组标题紧贴表头下面（中间不留会透出行的缝）',
+      near(b.after.grpTop, b.after.headBottom, 1),
+      'grp.top=' + round(b.after.grpTop) + ' head.bottom=' + round(b.after.headBottom)) && allOk;
   }
   if (process.env.TWOCOL_SHOT === '1') {
     var shotB = path.join(os.tmpdir(), 'two-col-B.png');
