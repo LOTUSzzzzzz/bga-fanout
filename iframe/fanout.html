@@ -36,9 +36,10 @@
   #main { flex: 1; display: flex; min-height: 0; }
   /* 两列侧栏（0.4.2）：参数列在左、网络选择列在右，两列共用 #side 的一个滚动条。
      列宽用 flex 摊平：滚动条出现时两列各让出几个像素，不会冒出横向滚动条。 */
-  #side { width: 698px; padding: 10px 12px; border-right: 1px solid #d0d7de; overflow-y: auto; font-size: 13px; background: #ffffff; display: flex; align-items: flex-start; gap: 12px; }
-  #sideParams { flex: 0 0 244px; min-width: 0; }
-  #sideNets { flex: 1 1 0; min-width: 0; padding-left: 12px; border-left: 1px solid #d0d7de; }
+  /* 两列各自滚动：#side 只做容器，参数列与网络列各有各的滚动条（点靠后的焊盘只滚网络列）。 */
+  #side { width: 698px; padding: 10px 12px; border-right: 1px solid #d0d7de; overflow: hidden; font-size: 13px; background: #ffffff; display: flex; align-items: stretch; gap: 12px; }
+  #sideParams { flex: 0 0 244px; min-width: 0; min-height: 0; overflow-y: auto; }
+  #sideNets { flex: 1 1 0; min-width: 0; min-height: 0; padding-left: 12px; border-left: 1px solid #d0d7de; overflow-y: auto; }
   #side label { display: block; margin: 8px 0 3px; color: #57606a; font-size: 12px; }
   #side input, #side select { width: 100%; background: #ffffff; color: #1f2328; border: 1px solid #d0d7de; border-radius: 4px; padding: 4px 6px; font-size: 13px; }
   #side input:focus, #side select:focus { outline: none; border-color: #5588ff; box-shadow: 0 0 0 2px rgba(85, 136, 255, .18); }
@@ -80,7 +81,7 @@
   #sideNets #netBox { margin-top: 0; border-top: none; padding-top: 0; }
   #sideNets #netList { max-height: none; overflow: visible; }
   /* 分组标题吸顶时要盖住 #side 的 10px 上内边距，否则它上面会露出一条滚过去的行。 */
-  #sideNets #netList .grp { top: 8px; }   /* 吸在表头下面 */
+  #sideNets #netList .grp { top: var(--net-head-h, 19px); }   /* 吸在表头下面；表头高度由 JS 量出 */
   #netSearch { width: 100%; background: #ffffff; color: #1f2328; border: 1px solid #d0d7de; border-radius: 4px; padding: 4px 6px; font-size: 12px; }
   #netBtns { display: flex; gap: 6px; margin: 6px 0; }
   #netBtns button { flex: 1; padding: 3px 0; font-size: 12px; }
@@ -89,7 +90,7 @@
   #netList .grp .grp-sel { margin-left: auto; color: #8c959f; }
   /* 网络清单是一张表：勾选 | 焊盘编号 | 网络 | 过孔 | 盲埋孔层。表头与行用同一套列宽。 */
   #netList .netHead, #netList .netRow { display: grid; grid-template-columns: 20px 70px minmax(0, 1fr) 64px 120px; gap: 4px; align-items: center; }
-  #netList .netHead { position: sticky; top: -10px; z-index: 2; background: #ffffff; color: #57606a; font-size: 11px; padding: 2px 0; border-bottom: 1px solid #d0d7de; }
+  #netList .netHead { position: sticky; top: 0; z-index: 2; background: #ffffff; color: #57606a; font-size: 11px; padding: 2px 0; border-bottom: 1px solid #d0d7de; }
   /* 行是 div 不是 label：点行只高亮这个网络的焊盘，不会顺手把勾选框切换掉。 */
   /* scroll-margin：点焊盘后把对应行滚进可视区时，留出吸顶表头与分组标题的位置，行不会藏在它们下面。 */
   #netList .netRow { padding: 2px 0; color: #1f2328; margin: 0; font-size: 12px; cursor: pointer; scroll-margin-top: 46px; scroll-margin-bottom: 4px; }
@@ -689,6 +690,9 @@
       });
     });
     el.netList.innerHTML = html || '<div class="emptyList">' + (st.pads && st.pads.length ? '无网络' : '等待读取器件…') + '</div>';
+    // 表头高度写进 CSS 变量：分组标题要吸在表头下面（纯 CSS 拿不到另一个元素的高度）。
+    var headEl = el.netList.querySelector ? el.netList.querySelector('.netHead') : null;
+    if (headEl && headEl.offsetHeight) { el.netList.style.setProperty('--net-head-h', headEl.offsetHeight + 'px'); }
   }
 
   function currentNetMap(st) {

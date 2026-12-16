@@ -10,6 +10,7 @@
  *   G. 点预览里的焊盘：左边对应的网络行高亮，靠后的行自动滚进可视区
  *   H. 网络行按焊盘编号排序（打乱焊盘顺序也不变）
  *   I. 「按焊盘编号排序」「按网络名称排序」两个按钮
+ *   J. 参数列与网络列各自滚动（互不影响）
  * 任一断言失败 exitCode = 1；PADINFO_SHOT=1 时把截图存到系统临时目录。
  *
  * 运行：node tools\pad-info-check.cjs
@@ -557,18 +558,20 @@ function check(label, ok, detail) {
   await page.mouse.click(pos(15).x, pos(15).y);   // A16 -> NET_3_3
   await page.waitForTimeout(500);
   var g2 = await page.evaluate(function () {
-    var side = document.querySelector('#side');
-    var sRect = side.getBoundingClientRect();
+    var nets = document.querySelector('#sideNets');
+    var nRect = nets.getBoundingClientRect();
     var row = document.querySelector('#netList .netRow[data-net="NET_3_3"]');
     var r = row.getBoundingClientRect();
     var head = document.querySelector('#netList .netHead').getBoundingClientRect();
     return {
       on: row.className.indexOf('on') >= 0, top: r.top, bottom: r.bottom,
-      sideTop: sRect.top, sideBottom: sRect.bottom, headBottom: head.bottom, scrollTop: side.scrollTop
+      colTop: nRect.top, colBottom: nRect.bottom, headTop: head.top, headBottom: head.bottom,
+      scrollTop: nets.scrollTop, paramsScrollTop: document.querySelector('#sideParams').scrollTop
     };
   });
-  allOk = check('点靠后的焊盘：对应网络行高亮并滚进可视区（不藏在吸顶表头下面）',
-    g2.on === true && g2.scrollTop > 0 && g2.top >= g2.headBottom - 1 && g2.bottom <= g2.sideBottom + 1,
+  allOk = check('点靠后的焊盘：对应网络行高亮并滚进可视区（不藏在吸顶表头下面），参数列不跟着滚，表头完整可见',
+    g2.on === true && g2.scrollTop > 0 && g2.top >= g2.headBottom - 1 && g2.bottom <= g2.colBottom + 1 &&
+    g2.paramsScrollTop === 0 && g2.headTop >= g2.colTop - 1,
     JSON.stringify(g2)) && allOk;
   var g2b = await rowState('N2');
   allOk = check('换成这颗焊盘后，之前那行不再高亮', g2b.on === false, JSON.stringify(g2b)) && allOk;
@@ -637,6 +640,36 @@ function check(label, ok, detail) {
   var b2 = await sortBtns();
   allOk = check('点「按焊盘编号排序」：换回按编号排',
     colPad.join('|') === want && b2.padOn && !b2.netOn, colPad.join('|') + ' ' + JSON.stringify(b2)) && allOk;
+
+  console.log('\n=== J. 两列各自滚动 ===');
+  var ov = await page.evaluate(function () {
+    function cs(id) { return getComputedStyle(document.querySelector(id)).overflowY; }
+    return { side: cs('#side'), params: cs('#sideParams'), nets: cs('#sideNets') };
+  });
+  allOk = check('#side 不滚动，两列各自滚动', ov.side === 'hidden' && ov.params === 'auto' && ov.nets === 'auto', JSON.stringify(ov)) && allOk;
+  var j1 = await page.evaluate(function () {
+    var nets = document.querySelector('#sideNets');
+    var params = document.querySelector('#sideParams');
+    nets.scrollTop = nets.scrollHeight;
+    return { nets: nets.scrollTop, params: params.scrollTop,
+      headTop: document.querySelector('#netList .netHead').getBoundingClientRect().top,
+      colTop: nets.getBoundingClientRect().top };
+  });
+  // 这个用例里列表很短：滚到底表头也没到顶部，吸顶交给 two-col-check 的 300 网络用例去验证。
+  allOk = check('网络列滚到底：参数列不动',
+    j1.nets > 0 && j1.params === 0, JSON.stringify(j1)) && allOk;
+  await page.setViewportSize({ width: WIDTH, height: 360 });
+  await page.waitForTimeout(400);
+  var j2 = await page.evaluate(function () {
+    var nets = document.querySelector('#sideNets');
+    var params = document.querySelector('#sideParams');
+    var netsBefore = nets.scrollTop;
+    params.scrollTop = params.scrollHeight;
+    return { netsBefore: netsBefore, nets: nets.scrollTop, params: params.scrollTop };
+  });
+  allOk = check('参数列滚到底：网络列不动', j2.params > 0 && j2.nets === j2.netsBefore, JSON.stringify(j2)) && allOk;
+  await page.setViewportSize({ width: WIDTH, height: HEIGHT });
+  await page.waitForTimeout(400);
 
   console.log('\n=== D. 一键生成盲埋孔规则 ===');
   await setBoard({ layerCount: 2 });

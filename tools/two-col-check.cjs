@@ -1,14 +1,15 @@
-/* 两列布局检查：参数列在左、网络选择列在右，两列共用 #side 的一个滚动条。
+/* 两列布局检查：参数列在左、网络选择列在右，两列各自一个滚动条。
  *
- * 在 Edge 里用假 state 渲染 iframe/fanout.html（视口 = 弹窗真实宽度 1090x660），断言：
- *   A（9 个网络，侧栏不出现滚动条）
- *     1. #sideParams / #sideNets 都在，且只有 #side 是纵向滚动容器
+ * 在 Edge 里用假 state 渲染 iframe/fanout.html（视口 = 弹窗真实宽度 1250x660），断言：
+ *   A（9 个网络，两列都不出现滚动条）
+ *     1. #side 不滚动；#sideParams / #sideNets 各自是纵向滚动容器
  *     2. 两列并排、顶对齐：网络选择顶到侧栏最上面
- *     3. 两列内容宽都约 244px（与旧的单列一致），#side 没有横向溢出
+ *     3. 两列内容宽约 244 / 405px，#side 没有横向溢出
  *     4. 画布宽仍是 552px（加宽都加在侧栏上）
- *   B（300 个网络，侧栏出现滚动条）
- *     5. #side 可纵向滚动、仍无横向溢出，#netList 自己不再有滚动条
- *     6. 滚动 #side 时两列一起动（共用同一个滚动条）
+ *   B（300 个网络，网络列出现滚动条）
+ *     5. #sideNets 可纵向滚动、#side 不可滚动、仍无横向溢出，#netList 自己不再有滚动条
+ *     6. 滚动 #sideNets 时参数列不动
+ *     7. 滚到底时表头完整吸在网络列顶部
  * 每条打印 PASS/FAIL；任一失败 exitCode = 1。
  *
  * 运行：node tools\two-col-check.cjs        （TWOCOL_SHOT=1 时把两张截图存到系统临时目录）
@@ -94,10 +95,17 @@ function measure(page) {
       side: info('#side'), params: info('#sideParams'), nets: info('#sideNets'),
       netList: info('#netList'), canvas: info('#canvasWrap')
     };
-    var side = document.querySelector('#side');
-    if (side && out.params && out.nets) {
-      side.scrollTop = 200;
-      out.after = { scrollTop: side.scrollTop, paramsTop: out.params && info('#sideParams').top, netsTop: info('#sideNets').top };
+    var nets = document.querySelector('#sideNets');
+    if (nets && out.params) {
+      var row = document.querySelector('#netList .netRow');
+      out.before = { rowTop: row ? row.getBoundingClientRect().top : null, paramsTop: info('#sideParams').top };
+      nets.scrollTop = nets.scrollHeight;
+      out.after = {
+        scrollTop: nets.scrollTop, rowTop: row ? row.getBoundingClientRect().top : null,
+        paramsTop: info('#sideParams').top,
+        headTop: document.querySelector('#netList .netHead').getBoundingClientRect().top,
+        colTop: nets.getBoundingClientRect().top
+      };
     }
     return out;
   });
@@ -144,8 +152,8 @@ function round(v) { return Math.round(v * 10) / 10; }
       'params=' + (a.params ? 'yes' : 'no') + ' nets=' + (a.nets ? 'yes' : 'no'));
   } else {
     allOk = check('A1 #sideParams / #sideNets 存在', true) && allOk;
-    allOk = check('A1 只有 #side 是纵向滚动容器',
-      a.side.overflowY === 'auto' && a.params.overflowY === 'visible' && a.nets.overflowY === 'visible' &&
+    allOk = check('A1 #side 不滚动，两列各自滚动',
+      a.side.overflowY === 'hidden' && a.params.overflowY === 'auto' && a.nets.overflowY === 'auto' &&
       a.netList.overflowY === 'visible',
       'side=' + a.side.overflowY + ' params=' + a.params.overflowY + ' nets=' + a.nets.overflowY +
       ' netList=' + a.netList.overflowY) && allOk;
@@ -174,20 +182,24 @@ function round(v) { return Math.round(v * 10) / 10; }
   if (!b.params || !b.nets) {
     allOk = check('B1 #side 可纵向滚动', false, '两列不存在') && allOk;
   } else {
-    allOk = check('B1 #side 可纵向滚动、仍无横向溢出，#netList 自己不滚动',
-      b.side.scrollHeight > b.side.clientHeight + 1 && b.side.scrollWidth <= b.side.clientWidth + 1 &&
-      b.netList.scrollHeight <= b.netList.clientHeight + 1,
-      'side.scrollHeight=' + b.side.scrollHeight + ' clientHeight=' + b.side.clientHeight +
+    allOk = check('B1 网络列可纵向滚动、#side 不滚动、仍无横向溢出，#netList 自己不滚动',
+      b.nets.scrollHeight > b.nets.clientHeight + 1 && b.side.scrollHeight <= b.side.clientHeight + 1 &&
+      b.side.scrollWidth <= b.side.clientWidth + 1 && b.netList.scrollHeight <= b.netList.clientHeight + 1,
+      'nets.scrollHeight=' + b.nets.scrollHeight + ' clientHeight=' + b.nets.clientHeight +
+      ' side.scrollHeight=' + b.side.scrollHeight + ' clientHeight=' + b.side.clientHeight +
       ' side.scrollWidth=' + b.side.scrollWidth + ' clientWidth=' + b.side.clientWidth +
       ' netList.scrollHeight=' + b.netList.scrollHeight + ' clientHeight=' + b.netList.clientHeight) && allOk;
-    var movedParams = b.params.top - b.after.paramsTop;
-    var movedNets = b.nets.top - b.after.netsTop;
-    allOk = check('B2 滚动 #side 时两列一起动（共用一个滚动条）',
-      b.after.scrollTop > 0 && movedParams > 150 && near(movedParams, movedNets, 1),
-      'scrollTop=' + round(b.after.scrollTop) + ' params 移动 ' + round(movedParams) + 'px，nets 移动 ' + round(movedNets) + 'px') && allOk;
+    var movedRow = b.before.rowTop - b.after.rowTop;
+    allOk = check('B2 滚动网络列时参数列不动',
+      b.after.scrollTop > 0 && movedRow > 150 && near(b.before.paramsTop, b.after.paramsTop, 0.5),
+      'scrollTop=' + round(b.after.scrollTop) + ' 网络行移动 ' + round(movedRow) + 'px，params.top ' +
+      round(b.before.paramsTop) + ' → ' + round(b.after.paramsTop)) && allOk;
     allOk = check('B3 出现滚动条后两列仍并排、无横向溢出',
       b.params.right <= b.nets.left + 0.5 && b.side.scrollWidth <= b.side.clientWidth + 1,
       'params.content=' + round(b.params.content) + ' nets.content=' + round(b.nets.content)) && allOk;
+    allOk = check('B4 网络列滚到底：表头完整吸在网络列顶部（不被裁掉）',
+      near(b.after.headTop, b.after.colTop, 1),
+      'head.top=' + round(b.after.headTop) + ' col.top=' + round(b.after.colTop)) && allOk;
   }
   if (process.env.TWOCOL_SHOT === '1') {
     var shotB = path.join(os.tmpdir(), 'two-col-B.png');
