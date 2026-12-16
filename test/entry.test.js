@@ -2740,40 +2740,96 @@ async function main() {
     return pins;
   }
 
-  await test('\u4e0d\u89c4\u5219\u6392\u5e03 0.4 mm / \u710a\u76d8 0.2\uff1a\u5168\u90e8\u7403\u90fd\u6709\u4f4d\u7f6e\uff0c\u63d0\u793a\u91cc\u5199\u660e\u76d8\u4e2d\u5b54\u3001POFV \u4e0e\u5b54\u76d8\u6ea2\u51fa', async function () {
-    const { ctx, fake } = load({ frame: 'show', pins: makeTightPins04() });
+  function tightFixture() {
+    return load({ frame: 'show', pins: makeTightPins04(), layerCount: 10, ruleAsync: true,
+      boardRef: { value: makeRealRuleConfig([realRule('1-2', 1, 15)]) } });
+  }
+  const P04 = { viaDiameter: 0.25, viaDrill: 0.15, trackWidth: 0.15, clearance: 0.10 };
+
+  await test('不规则排布 0.4 mm：全部是紧焊盘、只做盘中孔；提示写明只能盘中孔', async function () {
+    const { ctx, fake } = tightFixture();
     await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
     const st = fake.eda.__bgaFanout;
-    ctx.bgaSetParams({ viaDiameter: 0.25, viaDrill: 0.15, trackWidth: 0.15, clearance: 0.10 });
+    ctx.bgaSetParams(P04);
     assert.strictEqual(st.planMode, 'loose');
-    assert.strictEqual(st.plan.conflicts.length, 0, JSON.stringify(st.plan.conflicts.slice(0, 3)));
     assert.strictEqual(st.plan.items.length, 100);
-    assert.ok(st.plan.vipCount > 0, '\u5e94\u6709\u7403\u6539\u7528\u76d8\u4e2d\u5b54');
-    assert.strictEqual(st.plan.vipOverflow, true);
-    assert.ok(st.warning.indexOf('\u6539\u7528\u76d8\u4e2d\u5b54') >= 0 && st.warning.indexOf('POFV') >= 0, String(st.warning));
-    assert.ok(st.warning.indexOf('\u6ea2\u51fa') >= 0, String(st.warning));
+    assert.strictEqual(st.plan.conflicts.length, 0);
+    assert.strictEqual(st.plan.tightCount, 100);
+    assert.ok(st.plan.items.every(function (it) { return it.tight && it.trace === null && it.tightStatus === 'ok'; }));
+    assert.ok(st.warning.indexOf('≤0.4 mm') >= 0 && st.warning.indexOf('只能用盘中孔') >= 0, String(st.warning));
   });
 
-  await test('\u4e0d\u89c4\u5219\u6392\u5e03\uff1a\u5b54\u76d8\u4f4e\u4e8e\u677f\u5382\u6700\u5c0f\u5b54\u76d8\u65f6\u4e0d\u515c\u5e95\uff0c\u63d0\u793a\u4e0e no-spot \u7684\u539f\u56e0\u90fd\u5199\u660e', async function () {
-    const { ctx, fake } = load({ frame: 'show', pins: makeTightPins04() });
+  await test('应用：遇到紧焊盘先返回清单、一条都不写', async function () {
+    const { ctx, fake } = tightFixture();
     await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
-    const st = fake.eda.__bgaFanout;
-    ctx.bgaSetParams({ viaDiameter: 0.2, viaDrill: 0.15, trackWidth: 0.15, clearance: 0.10 });
-    assert.ok(st.plan.vipBlocked && st.plan.vipBlocked.indexOf('\u5b54\u76d8') >= 0, String(st.plan.vipBlocked));
-    assert.strictEqual(st.plan.vipCount, 0);
-    assert.ok(st.plan.conflicts.length > 0 && st.plan.conflicts.every(function (c) {
-      return c.kind === 'no-spot' && c.detail.indexOf('\u5b54\u76d8') >= 0;
-    }), JSON.stringify(st.plan.conflicts.slice(0, 2)));
-    assert.ok(st.warning.indexOf('\u76d8\u4e2d\u5b54\u515c\u5e95\u672a\u542f\u7528') >= 0, String(st.warning));
+    ctx.bgaSetParams(P04);
+    const res = await ctx.bgaApply();
+    assert.ok(res && res.pending, '应返回 pending');
+    assert.strictEqual(res.pending.count, 100);
+    assert.strictEqual(res.pending.hasRule, true);
+    assert.strictEqual(res.pending.ruleName, '1-2');
+    assert.strictEqual(res.pending.pads.length, 100);
+    const p0 = res.pending.pads[0];
+    assert.strictEqual(p0.rule, '1-2');
+    assert.strictEqual(p0.status, 'ok');
+    assert.ok(Math.abs(p0.pitch - 0.4) < 1e-9 && Math.abs(p0.viaDiameter - 0.25) < 1e-9 && Math.abs(p0.viaDrill - 0.15) < 1e-9,
+      JSON.stringify(p0));
+    assert.strictEqual(fake.calls.vias.length, 0, '没做决定前不该写');
   });
 
-  await test('\u4e0d\u89c4\u5219\u6392\u5e03\uff1a\u5b54\u5f84\u771f\u7684\u4f20\u7ed9\u4e86\u51e0\u4f55\uff08\u73af\u5bbd\u4e0d\u8db3\u65f6\u515c\u5e95\u88ab\u62e6\u4e0b\uff09', async function () {
+  await test('应用：按盲埋孔生成 —— 孔在焊盘中心、盲埋孔、规则 1-2、尺寸 0.25 / 0.15', async function () {
+    const { ctx, fake } = tightFixture();
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    ctx.bgaSetParams(P04);
+    await ctx.bgaApply({ tight: 'blind' });
+    assert.strictEqual(fake.calls.vias.length, 100);
+    assert.ok(fake.calls.vias.every(function (v) {
+      return v.viaType === 1 && v.blindName === '1-2' &&
+        Math.abs(v.dia - 0.25 / MIL2MM) < 1e-6 && Math.abs(v.drill - 0.15 / MIL2MM) < 1e-6;
+    }), JSON.stringify(fake.calls.vias[0]));
+    assert.strictEqual(fake.calls.lines.length, 0, '盘中孔不画短线');
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('按盲埋孔生成') >= 0, last.msg);
+  });
+
+  await test('应用：不生成 —— 这些焊盘不扇出', async function () {
+    const { ctx, fake } = tightFixture();
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    ctx.bgaSetParams(P04);
+    await ctx.bgaApply({ tight: 'skip' });
+    assert.strictEqual(fake.calls.vias.length, 0);
+    assert.strictEqual(fake.calls.lines.length, 0);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('未扇出') >= 0, last.msg);
+  });
+
+  await test('应用：板子没有盲埋孔规则时拒绝按盲埋孔生成', async function () {
     const { ctx, fake } = load({ frame: 'show', pins: makeTightPins04() });
     await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    ctx.bgaSetParams(P04);
+    const res = await ctx.bgaApply();
+    assert.strictEqual(res.pending.hasRule, false);
+    await ctx.bgaApply({ tight: 'blind' });
+    assert.strictEqual(fake.calls.vias.length, 0);
+    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
+    assert.ok(last.msg.indexOf('盲埋孔规则') >= 0 && last.type === 'error', last.msg);
+  });
+
+  await test('撤销 / 重做覆盖紧焊盘写出的孔', async function () {
+    const { ctx, fake } = tightFixture();
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
     const st = fake.eda.__bgaFanout;
-    ctx.bgaSetParams({ viaDiameter: 0.3, viaDrill: 0.25, trackWidth: 0.15, clearance: 0.10 });
-    assert.ok(st.plan.vipBlocked && st.plan.vipBlocked.indexOf('\u73af\u5bbd') >= 0, String(st.plan.vipBlocked));
-    assert.strictEqual(st.plan.vipCount, 0);
+    ctx.bgaSetParams(P04);
+    await ctx.bgaApply({ tight: 'blind' });
+    const before = fake.calls.vias.map(function (v) { return JSON.stringify(v); });
+    assert.strictEqual(before.length, 100);
+    await ctx.bgaUndoLastApply();
+    await settle();
+    assert.strictEqual(st.lastApply, null);
+    await ctx.bgaRedoLastApply();
+    await settle();
+    assert.strictEqual(fake.calls.vias.length, 200);
+    assert.deepStrictEqual(fake.calls.vias.slice(100).map(function (v) { return JSON.stringify(v); }), before);
   });
 
   await test('bgaRuleCeiling：给了 Y 间距就按矩形阵算（对角线与较窄方向取小）', function () {
@@ -3196,14 +3252,22 @@ async function main() {
     assert.ok(st.warning.indexOf('超限') < 0, String(st.warning));
   });
 
-  await test('0.4mm / 0.25：应用只写过孔（孔径 0.15、盘径 0.25），不写短线', async function () {
-    const { ctx, fake, st } = await loadVip04();
-    await ctx.bgaApply();
+  await test('0.4mm / 0.25：应用先返回紧焊盘清单；确认按盲埋孔后只写过孔（孔径 0.15、盘径 0.25），不写短线', async function () {
+    const { ctx, fake, st } = await loadVip04({
+      layerCount: 10, ruleAsync: true, boardRef: { value: makeRealRuleConfig([realRule('1-2', 1, 15)]) }
+    });
+    const res = await ctx.bgaApply();
+    assert.strictEqual(res.pending.count, 196);
+    assert.strictEqual(res.pending.hasRule, true);
+    assert.strictEqual(fake.calls.vias.length, 0, '没做决定前不该写');
+    await ctx.bgaApply({ tight: 'blind' });
     assert.strictEqual(fake.calls.vias.length, 196);
     assert.strictEqual(fake.calls.lines.length, 0);
     const v = fake.calls.vias[0];
     assert.ok(Math.abs(v.drill - 0.15 / MIL2MM) < 1e-6, 'drill=' + v.drill);
     assert.ok(Math.abs(v.dia - 0.25 / MIL2MM) < 1e-6, 'dia=' + v.dia);
+    assert.strictEqual(v.viaType, 1, '紧焊盘只能盲埋孔');
+    assert.strictEqual(v.blindName, '1-2');
     assert.strictEqual(st.lastApply.vias.length, 196);
   });
 

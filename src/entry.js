@@ -40,6 +40,9 @@ var BGA_DEFAULTS = {
  */
 var BGA_TOP_LAYER = 1;
 
+// 紧焊盘阈值（mm）：到最近邻焊盘的中心距 ≤ 它 → 只做盘中孔，写入前由用户确认。
+var BGA_TIGHT_PITCH = 0.4;
+
 // 一批并发写多少条。几百个球一条条 await 会慢到用户以为卡死；一次全发又会压垮
 // 客户端。10 条一批是"够快 + 单条失败还能各自记账"的折中。
 var BGA_WRITE_BATCH = 10;
@@ -1039,12 +1042,11 @@ function bgaUpdatePlanWarning(st) {
     notes.push(nNo
       ? '焊盘不在规则网格上，按逐球避让扇出：' + nNo + ' 颗球找不到不冲突的位置，不会写入'
       : '焊盘不在规则网格上，按逐球避让扇出');
-    if (lp && lp.vipBlocked) { notes.push('盘中孔兜底未启用：' + lp.vipBlocked); }
-    // 方向选「盘中孔」时上面 center 分支已经写过 POFV 提示，这里只管逐球兜底出来的那部分。
-    if (p.direction !== 'center') {
-      if (lp && lp.vipCount) { notes.push(lp.vipCount + ' 颗球改用盘中孔（POFV 工艺，请确认板厂支持）'); }
-      if (lp && lp.vipOverflow) { notes.push('过孔盘径大于焊盘直径，盘中孔会溢出焊盘边缘'); }
-    }
+  }
+  // 紧焊盘（间距 ≤0.4 mm）：规则阵列与不规则排布都一样提示。
+  if (s.plan && s.plan.tightCount) {
+    notes.push(s.plan.tightCount + ' 颗焊盘间距 ≤0.4 mm，放不下狗骨孔，只能用盘中孔；点「应用」后确认是否按盲埋孔生成');
+    if (s.plan.tightOver) { notes.push('其中 ' + s.plan.tightOver + ' 颗超出板厂盘中孔极限'); }
   }
   var fab = geoFabNotes(p, s.recommend);
   for (i = 0; i < fab.length; i++) { notes.push(fab[i]); }
@@ -1082,7 +1084,8 @@ function bgaComputePlan() {
     // 孔径也要传：逐球避让里孔边到孔边按它查。
     viaDrill: st.params.viaDrill,
     trackWidth: st.params.trackWidth,
-    clearance: st.params.clearance
+    clearance: st.params.clearance,
+    tightLimit: BGA_TIGHT_PITCH
   };
   if (loose) {
     var step = geoLooseStep(st.pads);
@@ -2396,8 +2399,17 @@ function bgaPushApplyHistory(st) {
 // params 是写的时候用的那组尺寸（viaDrill / viaDiameter / trackWidth），重做要按它写回去。
 function bgaWriteItem(params, it, toMil, acc) {
   var via;
+  // 紧焊盘（间距 ≤0.4 mm）：用户选「不生成」就不写；选「按盲埋孔生成」就只能写盲埋孔，
+  // 尺寸用计划项里定的那组。
+  var tight = !!it.tight;
+  if (tight && params.tightMode === 'skip') {
+    acc.tightSkipped = (acc.tightSkipped || 0) + 1;
+    return Promise.resolve();
+  }
   // 过孔类型按网络给：盲埋孔（1）必须带板子里已有的盲埋孔规则名，通孔（0）不带。
-  var blind = !!(params.netViaType && params.netViaType[it.net] === 'blind');
+  var blind = tight ? params.tightMode === 'blind' : !!(params.netViaType && params.netViaType[it.net] === 'blind');
+  var drill = tight && it.tightVia ? it.tightVia.drill : params.viaDrill;
+  var dia = tight && it.tightVia ? it.tightVia.diameter : params.viaDiameter;
   // 写入时按快照里的选择给：这个网络自己选的规则优先，否则用当时的默认规则。
   var own = (params.netBlindRule && params.netBlindRule[it.net]) || '';
   var ruleName = blind ? (own || params.blindRuleName || '') : '';
@@ -2409,7 +2421,7 @@ function bgaWriteItem(params, it, toMil, acc) {
   }
   try {
     via = eda.pcb_PrimitiveVia.create(it.net, toMil(it.via.x), toMil(it.via.y),
-      toMil(params.viaDrill), toMil(params.viaDiameter), blind ? 1 : 0, blind ? ruleName : null);
+      toMil(drill), toMil(dia), blind ? 1 : 0, blind ? ruleName : null);
   } catch (e) {
     // 同步抛（接口缺失/参数被拒）与异步 reject 等价：这一项记失败，继续下一项。
     acc.viaFail++;
@@ -2460,7 +2472,23 @@ function bgaWriteBatch(params, list, toMil, acc) {
   return run();
 }
 
-function bgaApply() {
+// 紧焊盘清单：应用前交回弹窗，由用户决定。
+function bgaTightReport(st, items) {
+  var pads = items.map(function (it) {
+    var size = it.tightVia || { diameter: st.params.viaDiameter, drill: st.params.viaDrill };
+    return {
+      number: it.number, net: it.net, pitch: it.tightPitch, status: it.tightStatus,
+      reason: it.tightReason || '', overflow: !!it.tightOverflow,
+      viaDiameter: size.diameter, viaDrill: size.drill,
+      rule: bgaBlindRuleForNet(st, it.net)
+    };
+  });
+  return {
+    count: pads.length, hasRule: !!((st.blindRules || []).length), ruleName: st.blindRuleName || '', pads: pads
+  };
+}
+
+function bgaApply(opts) {
   var st = bgaState();
   var plan = st.plan;
   var items = (plan && plan.items) ? plan.items : [];
@@ -2492,6 +2520,17 @@ function bgaApply() {
     return Promise.resolve();
   }
 
+  // 紧焊盘（间距 ≤0.4 mm）只能生成盲埋孔：没带决定先不写，把清单交回弹窗。
+  var tightMode = (opts && (opts.tight === 'blind' || opts.tight === 'skip')) ? opts.tight : '';
+  var tightItems = list.filter(function (it) { return !!it.tight; });
+  if (tightItems.length && !tightMode) {
+    return Promise.resolve({ pending: bgaTightReport(st, tightItems) });
+  }
+  if (tightMode === 'blind' && !(st.blindRules && st.blindRules.length)) {
+    bgaToast('板子没有盲埋孔规则，无法按盲埋孔生成；请先点「一键生成盲埋孔规则」', 'error');
+    return Promise.resolve();
+  }
+
   var toMil = function (v) { return eda.sys_Unit.mmToMil(v); };
   var acc = { viaOk: 0, lineOk: 0, viaFail: 0, lineFail: 0, viaIds: [], lineIds: [], items: [] };
   // 写的时候用哪组参数要记下来：重做按当时的尺寸与过孔类型写回去，而不是按"现在的"参数。
@@ -2507,12 +2546,18 @@ function bgaApply() {
   }
   var params = {
     viaDrill: st.params.viaDrill, viaDiameter: st.params.viaDiameter, trackWidth: st.params.trackWidth,
-    netViaType: typeMap, blindRuleName: st.blindRuleName || '', netBlindRule: ruleMap
+    netViaType: typeMap, blindRuleName: st.blindRuleName || '', netBlindRule: ruleMap,
+    tightMode: tightMode
   };
   return bgaWriteBatch(params, list, toMil, acc).then(function () {
     var failed = acc.viaFail + acc.lineFail;
     var msg = '已生成 ' + acc.viaOk + ' 个过孔、' + acc.lineOk + ' 段短线' + (failed ? '，失败 ' + failed : '');
     if (acc.blindNoRule) { msg += '（' + acc.blindNoRule + ' 个盲埋孔没有可用的盲埋孔规则，未写入）'; }
+    if (tightItems.length) {
+      msg += tightMode === 'blind'
+        ? '；' + tightItems.length + ' 颗 ≤0.4 mm 焊盘按盲埋孔生成'
+        : '；' + tightItems.length + ' 颗 ≤0.4 mm 焊盘未扇出';
+    }
     bgaToast(msg, failed ? 'warn' : 'success');
     bgaLogLine('[bga-fanout] 写入结果：' + msg +
       '（计划 ' + items.length + ' 项，跳过冲突 ' + (items.length - list.length) + ' 项）');
