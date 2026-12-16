@@ -693,28 +693,17 @@ function geoTightVia(pitch, padDia, viaDia, viaDrill, rules, clearance) {
   return { status: 'over', diameter: R.minViaPad, drill: R.minViaDrill, reason: whyMin, overflow: R.minViaPad > padDia + E };
 }
 
-// 盘中孔兜底是否可用：过孔尺寸对照板厂规则里与 pitch 无关的几条。返回原因；可用返回 null。
-function geoLooseVipBlock(viaDia, viaDrill, R) {
-  var E = GEO_GAP_EPS;
-  if (viaDrill < R.minViaDrill - E || viaDrill > R.maxViaDrill + E) {
-    return '孔径 ' + geoMmText(viaDrill) + ' mm 不在板厂盘中孔范围 ' + geoMmText(R.minViaDrill) + '–' + geoMmText(R.maxViaDrill) + ' mm';
-  }
-  if (viaDia < R.minViaPad - E) {
-    return '孔盘 ' + geoMmText(viaDia) + ' mm 低于板厂最小孔盘 ' + geoMmText(R.minViaPad) + ' mm';
-  }
-  var ring = (viaDia - viaDrill) / 2;
-  if (ring < R.minRing - E) {
-    return '环宽 ' + geoMmText(ring) + ' mm 低于必须值 ' + geoMmText(R.minRing) + ' mm（孔盘须比孔径大 ' + geoMmText(2 * R.minRing) + ' mm）';
-  }
-  return null;
-}
-
-// vipFirst：false = 对角优先、放不下再盘中孔（默认）；true = 盘中孔优先、放不下再对角。
-function geoPlanLoosePass(pads, opts, vipFirst) {
+/* 逐球避让：不要求阵列。
+ *   - 紧焊盘（到最近邻焊盘 ≤0.4 mm）：不做狗骨，只做盘中孔（孔在焊盘中心）。
+ *   - 其余焊盘：只按所选方向找狗骨位置 —— 标准长度 → 逐档缩短（5% 一档，到孔盘刚好离开
+ *     自己的焊盘）→ 加长；都放不下就记 no-spot（这颗球不写）。不换方向，不自动改盘中孔。
+ * 放进去的图元按构造满足间距，所以返回的计划里除了 no-spot 不会有别的冲突。 */
+function geoPlanLoose(pads, opts) {
   opts = opts || {};
   pads = pads || [];
   var isCenter = opts.direction === 'center';
   var pref = (!isCenter && GEO_DIRS[opts.direction]) ? opts.direction : 'ne';
+  var dv = GEO_DIRS[pref];
   var step = (typeof opts.step === 'number' && isFinite(opts.step) && opts.step > 0) ? opts.step : 0.4;
   var viaDia = opts.viaDiameter || 0.4;
   var viaR = viaDia / 2;
@@ -728,11 +717,8 @@ function geoPlanLoosePass(pads, opts, vipFirst) {
   var skipPower = opts.skipPower !== false;
   var skipNC = opts.skipNC !== false;
   var cell = 1;   // 索引格子边长（mm）
-
-  // 兜底只在过孔尺寸满足板厂盘中孔规则时启用。
-  var vipFallback = opts.vipFallback !== false && !isCenter;
-  var vipBlocked = vipFallback ? geoLooseVipBlock(viaDia, viaDrill, R) : null;
-  if (vipBlocked) { vipFallback = false; }
+  var tightLimit = (typeof opts.tightLimit === 'number' && opts.tightLimit > 0) ? opts.tightLimit : GEO_TIGHT_PITCH;
+  var tightFlags = geoTightFlags(pads, tightLimit + GEO_TIGHT_TOL);
 
   function key(ix, iy) { return ix + ',' + iy; }
   function each(grid, x0, y0, x1, y1, fn) {
@@ -766,16 +752,18 @@ function geoPlanLoosePass(pads, opts, vipFirst) {
   var items = [];
   var conflicts = [];
   var skipped = { power: 0, none: 0, deselected: 0 };
-  var vipCount = 0;
-  var vipOverflow = false;
+  var tightCount = 0;
+  var tightOver = 0;
 
-  // 这个位置放下去是否与一切都不冲突。copperNeed：孔盘与别的铜皮（焊盘 / 孔盘）的最小间隙；
-  // atCenter：孔在焊盘中心（盘中孔），不查"孔不能压在自己这颗焊盘上"。
-  function spotOk(p, vx, vy, hasTrace, copperNeed, atCenter) {
+  // 这个位置放下去是否与一切都不冲突。
+  //   copperNeed：孔盘与别的铜皮（焊盘 / 孔盘）的最小间隙；
+  //   atCenter  ：孔在焊盘中心（盘中孔），不查"孔不能压在自己这颗焊盘上"；
+  //   vr / vdr  ：这次要放的孔的半径与孔径（紧焊盘可能用比参数更小的孔）。
+  function spotOk(p, vx, vy, hasTrace, copperNeed, atCenter, vr, vdr) {
     var pNet = p.net;
     var ok = true;
     // 孔、线 vs 其它焊盘（自己的焊盘与同网络的焊盘不算）
-    var reach = Math.max(viaR, hasTrace ? halfTrack : 0) + maxPadR + Math.max(clearance, R.bridge);
+    var reach = Math.max(vr, hasTrace ? halfTrack : 0) + maxPadR + Math.max(clearance, R.bridge);
     each(padGrid, Math.min(p.x, vx) - reach, Math.min(p.y, vy) - reach,
       Math.max(p.x, vx) + reach, Math.max(p.y, vy) + reach, function (idx) {
       if (!ok) { return; }
@@ -784,7 +772,7 @@ function geoPlanLoosePass(pads, opts, vipFirst) {
       var opR = geoRadiusOf(op, 0.195);
       var dx = vx - op.x;
       var dy = vy - op.y;
-      if (Math.sqrt(dx * dx + dy * dy) - viaR - opR < copperNeed) { ok = false; return; }
+      if (Math.sqrt(dx * dx + dy * dy) - vr - opR < copperNeed) { ok = false; return; }
       if (hasTrace && geoDistancePointSegment(op.x, op.y, p.x, p.y, vx, vy) - opR - halfTrack < need) { ok = false; }
     });
     if (!ok) { return false; }
@@ -792,22 +780,22 @@ function geoPlanLoosePass(pads, opts, vipFirst) {
       // 孔不能压在自己这颗焊盘上（孔环与焊盘之间留出间距）
       var ox = vx - p.x;
       var oy = vy - p.y;
-      if (Math.sqrt(ox * ox + oy * oy) - viaR - geoRadiusOf(p, 0.195) < need) { return false; }
+      if (Math.sqrt(ox * ox + oy * oy) - vr - geoRadiusOf(p, 0.195) < need) { return false; }
     }
     // 孔 vs 已放的孔：铜皮间隙 + 孔边到孔边
-    var rv = Math.max(viaDia + Math.max(clearance, R.bridge), viaDrill + R.minHoleGap) + 0.01;
+    var rv = Math.max(2 * vr + Math.max(clearance, R.bridge), vdr + R.minHoleGap) + 0.01;
     each(viaGrid, vx - rv, vy - rv, vx + rv, vy + rv, function (ov) {
       if (!ok || sameNet(ov.net, pNet)) { return; }
       var dx = vx - ov.x;
       var dy = vy - ov.y;
       var d = Math.sqrt(dx * dx + dy * dy);
       var nd = ov.vip ? Math.max(copperNeed, needVip) : copperNeed;
-      if (d - viaR - ov.r < nd) { ok = false; return; }
-      if (d - viaDrill < holeNeed) { ok = false; }
+      if (d - vr - ov.r < nd) { ok = false; return; }
+      if (d - vdr < holeNeed) { ok = false; }
     });
     if (!ok) { return false; }
     if (!hasTrace) { return true; }
-    var rt = viaR + halfTrack + clearance;
+    var rt = vr + halfTrack + clearance;
     // 线 vs 已放的孔
     each(viaGrid, Math.min(p.x, vx) - rt, Math.min(p.y, vy) - rt,
       Math.max(p.x, vx) + rt, Math.max(p.y, vy) + rt, function (ov) {
@@ -819,7 +807,7 @@ function geoPlanLoosePass(pads, opts, vipFirst) {
     // 孔 vs 已放的线
     each(trackGrid, vx - rt, vy - rt, vx + rt, vy + rt, function (ot) {
       if (!ok || sameNet(ot.net, pNet)) { return; }
-      if (geoDistancePointSegment(vx, vy, ot.x1, ot.y1, ot.x2, ot.y2) - viaR - ot.width / 2 < need) { ok = false; }
+      if (geoDistancePointSegment(vx, vy, ot.x1, ot.y1, ot.x2, ot.y2) - vr - ot.width / 2 < need) { ok = false; }
     });
     if (!ok) { return false; }
     // 线 vs 已放的线
@@ -832,29 +820,19 @@ function geoPlanLoosePass(pads, opts, vipFirst) {
     return ok;
   }
 
-  var dirNames = [pref];
-  for (var dn = 0; dn < GEO_LOOSE_DIRS.length; dn++) {
-    if (GEO_LOOSE_DIRS[dn] !== pref) { dirNames.push(GEO_LOOSE_DIRS[dn]); }
-  }
-
+  // 所选方向上的狗骨候选：标准长度 → 逐档缩短（到孔盘刚好离开自己的焊盘）→ 加长。
   function dogBoneSpot(p) {
-    for (var di = 0; di < dirNames.length; di++) {
-      var dv = GEO_DIRS[dirNames[di]];
-      for (var mi = 0; mi < GEO_LOOSE_MAGS.length; mi++) {
-        var a = step * GEO_LOOSE_MAGS[mi];
-        var cx = p.x + dv.x * a;
-        var cy = p.y + dv.y * a;
-        if (spotOk(p, cx, cy, true, need, false)) { return { x: cx, y: cy }; }
-      }
+    var mags = [1];
+    var am = (geoRadiusOf(p, 0.195) + viaR + clearance) / Math.SQRT2;
+    for (var m = 0.95; m * step >= am - 1e-9 && m > 0.05; m = Math.round((m - 0.05) * 100) / 100) { mags.push(m); }
+    mags = mags.concat([1.15, 1.3, 1.5, 1.8]);
+    for (var mi = 0; mi < mags.length; mi++) {
+      var a = step * mags[mi];
+      var cx = p.x + dv.x * a;
+      var cy = p.y + dv.y * a;
+      if (spotOk(p, cx, cy, true, need, false, viaR, viaDrill)) { return { x: cx, y: cy }; }
     }
     return null;
-  }
-
-  // 盘中孔：孔在焊盘中心。焊盘小于板厂 BGA 下限的球不兜底。
-  function vipSpot(p) {
-    if (!vipFallback) { return null; }
-    if (geoLoosePadDia(p) < R.minPad - GEO_GAP_EPS) { return null; }
-    return spotOk(p, p.x, p.y, false, needVip, true) ? { x: p.x, y: p.y } : null;
   }
 
   for (i = 0; i < pads.length; i++) {
@@ -877,36 +855,49 @@ function geoPlanLoosePass(pads, opts, vipFirst) {
       continue;
     }
 
-    var found = null;
+    var tf = tightFlags[i];
+    var via;
+    var trace = null;
     var asVip = false;
-    if (isCenter) {
-      if (spotOk(p, p.x, p.y, false, need, true)) { found = { x: p.x, y: p.y }; asVip = true; }
-    } else if (vipFirst) {
-      found = vipSpot(p);
-      asVip = !!found;
-      if (!found) { found = dogBoneSpot(p); }
+    var sel = null;
+    if (isCenter || tf.tight) {
+      // 盘中孔：紧焊盘按板厂规则定尺寸；其余（方向选了「盘中孔」）用当前尺寸。
+      sel = tf.tight ? geoTightVia(tf.pitch, geoLoosePadDia(p), viaDia, viaDrill, opts.rules, clearance)
+        : { status: 'ok', diameter: viaDia, drill: viaDrill, reason: '', overflow: false };
+      var vr = sel.diameter / 2;
+      if (!spotOk(p, p.x, p.y, false, tf.tight ? needVip : need, true, vr, sel.drill)) {
+        conflicts.push({
+          number: p.number, kind: 'no-spot', gap: null, required: clearance,
+          detail: '焊盘中心放不下盘中孔（被相邻的孔或线挡住）'
+        });
+        continue;
+      }
+      via = { x: p.x, y: p.y, r: vr, net: p.net, vip: true };
+      asVip = true;
     } else {
-      found = dogBoneSpot(p);
-      if (!found) { found = vipSpot(p); asVip = !!found; }
-    }
-    if (!found) {
-      conflicts.push({
-        number: p.number, kind: 'no-spot', gap: null, required: clearance,
-        detail: vipBlocked ? '找不到不冲突的位置（盘中孔也不满足板厂规则：' + vipBlocked + '）' : '找不到不冲突的位置'
-      });
-      continue;
+      var found = dogBoneSpot(p);
+      if (!found) {
+        conflicts.push({
+          number: p.number, kind: 'no-spot', gap: null, required: clearance,
+          detail: '所选方向放不下狗骨孔'
+        });
+        continue;
+      }
+      via = { x: found.x, y: found.y, r: viaR, net: p.net };
+      trace = { x1: p.x, y1: p.y, x2: via.x, y2: via.y, width: opts.trackWidth || 0.15, net: p.net };
     }
 
-    var via = { x: found.x, y: found.y, r: viaR, net: p.net };
-    var trace = asVip ? null : {
-      x1: p.x, y1: p.y, x2: via.x, y2: via.y, width: opts.trackWidth || 0.15, net: p.net
-    };
     var item = { number: p.number, net: p.net, pad: { x: p.x, y: p.y }, via: via, trace: trace };
-    if (asVip) {
-      via.vip = true;
-      item.vip = true;
-      vipCount++;
-      if (viaDia > geoLoosePadDia(p) + GEO_GAP_EPS) { vipOverflow = true; }
+    if (asVip) { item.vip = true; }
+    if (tf.tight) {
+      item.tight = true;
+      item.tightPitch = tf.pitch;
+      item.tightVia = { diameter: sel.diameter, drill: sel.drill };
+      item.tightStatus = sel.status;
+      item.tightReason = sel.reason;
+      item.tightOverflow = sel.overflow;
+      tightCount++;
+      if (sel.status === 'over') { tightOver++; }
     }
     items.push(item);
     var vk = key(Math.floor(via.x / cell), Math.floor(via.y / cell));
@@ -927,12 +918,52 @@ function geoPlanLoosePass(pads, opts, vipFirst) {
 
   return {
     items: items, conflicts: conflicts, skipped: skipped, mode: 'loose',
-    vipCount: vipCount, vipOverflow: vipOverflow, vipBlocked: vipBlocked, vipFallback: vipFallback
+    tightCount: tightCount, tightOver: tightOver
   };
 }
 
-function geoPlanLoose(pads, opts) {
-  return geoPlanLoosePass(pads, opts, false);
+// 规则阵列的紧焊盘计划（间距 ≤0.4 mm）：整片只做盘中孔，尺寸与状态由 geoTightVia 定。
+function geoPlanTightArray(pads, opts, pitch) {
+  var viaDia = opts.viaDiameter || 0.4;
+  var viaDrill = (typeof opts.viaDrill === 'number' && isFinite(opts.viaDrill) && opts.viaDrill > 0) ? opts.viaDrill : 0.15;
+  var clearance = opts.clearance || 0.15;
+  var skipPower = opts.skipPower !== false;
+  var skipNC = opts.skipNC !== false;
+  var items = [];
+  var skipped = { power: 0, none: 0, deselected: 0 };
+  var tightCount = 0;
+  var tightOver = 0;
+  for (var i = 0; i < pads.length; i++) {
+    var p = pads[i];
+    var cls = geoClassifyNet(p.net);
+    var take;
+    if (opts.allowedNets) {
+      take = Object.prototype.hasOwnProperty.call(opts.allowedNets, p.net) && !!opts.allowedNets[p.net];
+    } else if (cls === 'none') {
+      take = !skipNC;
+    } else if (cls === 'power' || cls === 'ground') {
+      take = !skipPower;
+    } else {
+      take = true;
+    }
+    if (!take) {
+      if (opts.allowedNets) { skipped.deselected++; }
+      else if (cls === 'none') { skipped.none++; }
+      else { skipped.power++; }
+      continue;
+    }
+    var sel = geoTightVia(pitch, geoLoosePadDia(p), viaDia, viaDrill, opts.rules, clearance);
+    items.push({
+      number: p.number, net: p.net, pad: { x: p.x, y: p.y },
+      via: { x: p.x, y: p.y, r: sel.diameter / 2, net: p.net, vip: true },
+      trace: null, vip: true,
+      tight: true, tightPitch: pitch, tightVia: { diameter: sel.diameter, drill: sel.drill },
+      tightStatus: sel.status, tightReason: sel.reason, tightOverflow: sel.overflow
+    });
+    tightCount++;
+    if (sel.status === 'over') { tightOver++; }
+  }
+  return { items: items, conflicts: [], skipped: skipped, mode: 'array', tightCount: tightCount, tightOver: tightOver };
 }
 
 function geoPlan(pads, opts) {
@@ -945,6 +976,10 @@ function geoPlan(pads, opts) {
   var pitchY = (typeof opts.pitchY === 'number' && opts.pitchY > 0) ? opts.pitchY : (opts.pitch || 0.8);
   var halfX = pitchX / 2;
   var halfY = pitchY / 2;
+  // 间距 ≤0.4 mm：整片按紧焊盘处理（只做盘中孔）。
+  var tightLimit = (typeof opts.tightLimit === 'number' && opts.tightLimit > 0) ? opts.tightLimit : GEO_TIGHT_PITCH;
+  var pitchMin = Math.min(pitchX, pitchY);
+  if (pitchMin <= tightLimit + GEO_TIGHT_TOL) { return geoPlanTightArray(pads, opts, pitchMin); }
   var viaR = (opts.viaDiameter || 0.4) / 2;
   var halfTrack = (opts.trackWidth || 0.15) / 2;
   var clearance = opts.clearance || 0.15;
@@ -1085,7 +1120,7 @@ function geoPlan(pads, opts) {
     conflicts = planConflicts.concat(conflicts);
   }
 
-  return { items: items, conflicts: conflicts, skipped: skipped };
+  return { items: items, conflicts: conflicts, skipped: skipped, tightCount: 0, tightOver: 0 };
 }
 
 if (typeof module !== 'undefined' && module.exports) {

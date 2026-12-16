@@ -861,12 +861,15 @@ test('geoPlan：0.4mm 阵列 + 盘中孔 0.15 / 0.25 + 间距 0.15（孔盘到�
   assert.strictEqual(r.conflicts.length, 0, JSON.stringify(r.conflicts.slice(0, 3)));
 });
 
-test('geoPlan：0.4mm 阵列 + 盘中孔 0.15 / 0.25 + 间距 0.16 -> 相邻孔盘 plan-gap 与逐球 via-pad 都有', () => {
+test('geoPlan：0.4mm 阵列（紧焊盘）+ 间距 0.16 -> 孔盘间隙不够，状态 over 并写原因，不再报 plan-gap', () => {
   const pads = makeGrid(8, 8, 0.4).map((p, i) => ({ x: p.x, y: p.y, net: 'SIG' + i, number: 'A' + i, r: 0.125 }));
   const r = g.geoPlan(pads, { pitch: 0.4, direction: 'center', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.16 });
-  assert.ok(r.conflicts.some((c) => c.kind === 'plan-gap' && c.detail === '相邻孔盘'),
-    JSON.stringify(r.conflicts.slice(0, 3)));
-  assert.ok(r.conflicts.some((c) => c.kind === 'via-pad'), JSON.stringify(r.conflicts.slice(0, 3)));
+  assert.strictEqual(r.items.length, 64);
+  assert.strictEqual(r.conflicts.length, 0);
+  assert.strictEqual(r.tightCount, 64);
+  assert.strictEqual(r.tightOver, 64);
+  assert.ok(r.items.every((it) => it.tight && it.tightStatus === 'over' && it.tightReason.indexOf('间隙') >= 0),
+    JSON.stringify(r.items[0]));
 });
 
 test('geoVipEscapeNote：0.4 / 孔 0.15 -> 孔边到孔边 0.25，提示内层会被堵死', () => {
@@ -1061,31 +1064,27 @@ test('geoPlanLoose：放进去的图元逐对复核零冲突；放不下的记 n
   assert.deepStrictEqual(problems, [], JSON.stringify(problems.slice(0, 5)));
 });
 
-test('geoPlanLoose：孔都在对角线候选位置上（距离是参考半间距的某一档），短线从焊盘连到孔', () => {
+test('geoPlanLoose：孔都在所选方向的对角线上，短线从焊盘连到孔；同样的输入再算一次结果相同', () => {
   const pads = makeShiftedLattice(10, 10, 0.8, 0.106, 0.025);
   const step = g.geoLooseStep(pads);
-  const plan = g.geoPlanLoose(pads, {
-    step: step, direction: 'ne', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10
-  });
-  const mags = [1, 1.15, 0.85, 1.3, 0.7, 1.5, 1.8];
+  const o = { step: step, direction: 'ne', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10 };
+  const plan = g.geoPlanLoose(pads, o);
   plan.items.forEach((it) => {
     const dx = it.via.x - it.pad.x;
     const dy = it.via.y - it.pad.y;
-    assert.ok(Math.abs(Math.abs(dx) - Math.abs(dy)) < 1e-9, '孔应在对角线上：' + JSON.stringify(it.via));
-    assert.ok(mags.some((m) => Math.abs(Math.abs(dx) - step * m) < 1e-9), '距离不在候选档里：' + Math.abs(dx));
+    assert.ok(dx > 0 && dy > 0, '孔必须在右上：' + JSON.stringify(it.via));
+    assert.ok(Math.abs(dx - dy) < 1e-9, '孔应在 45° 对角线上：' + JSON.stringify(it.via));
+    assert.ok(dx <= step * 1.8 + 1e-9, '不会比 1.8 倍半间距更远：' + dx);
     assert.strictEqual(it.trace.x1, it.pad.x);
     assert.strictEqual(it.trace.x2, it.via.x);
   });
-  // 同样的输入再算一次，结果必须完全一样
-  const again = g.geoPlanLoose(pads, {
-    step: step, direction: 'ne', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10
-  });
+  const again = g.geoPlanLoose(pads, o);
   assert.strictEqual(JSON.stringify(again), JSON.stringify(plan));
 });
 
-test('geoPlanLoose：太挤时绝大多数球找不到位置 -> 记 no-spot；放进去的（朝阵列外）仍然零冲突', () => {
+test('geoPlanLoose：太挤时绝大多数球找不到位置 -> 记 no-spot；放进去的仍然零冲突', () => {
   // 0.5mm 间距、0.41mm 焊盘、0.3mm 孔：阵列内部任何对角位置都会压到相邻焊盘，
-  // 只有四角的球能朝阵列外面放。
+  // 只有边缘的少数球能朝阵列外面放。
   const pads = makeShiftedLattice(10, 10, 0.5, 0, 0);
   const plan = g.geoPlanLoose(pads, {
     step: g.geoLooseStep(pads), direction: 'ne', viaDiameter: 0.3, trackWidth: 0.15, clearance: 0.15
@@ -1125,7 +1124,7 @@ test('geoPlanLoose：跳过电源/地、无网络球；allowedNets 以清单为�
   assert.strictEqual(b.skipped.deselected, 63);
 });
 
-console.log('\ngeoPlanLoose（0.4 mm：逐球兜底盘中孔）');
+console.log('\ngeoPlanLoose（只按所选方向；紧焊盘只做盘中孔）');
 
 // 两套网格错开：下面三成的行整体平移 13% / 3% 的间距（每颗球最近的邻居仍在 pitch 外）。
 function makeTightLattice(rows, cols, pitch, padDia) {
@@ -1144,20 +1143,56 @@ function makeTightLattice(rows, cols, pitch, padDia) {
 }
 const LOOSE04 = { step: 0.2, direction: 'se', viaDiameter: 0.25, viaDrill: 0.15, trackWidth: 0.15, clearance: 0.10 };
 
-test('0.4 mm 不规则排布：全部球都有位置；放不下的改用盘中孔；逐对复核零冲突（含孔边到孔边 ≥0.20）', () => {
+test('逐球避让：只出现所选方向；放不下的记 no-spot', () => {
+  // 0.5 mm 间距、0.41 mm 焊盘：阵列内部的球在任何长度下都放不下，只有边缘的球能朝右上放。
+  const pads = makeShiftedLattice(10, 10, 0.5, 0.065, 0.015);
+  const plan = g.geoPlanLoose(pads, {
+    step: g.geoLooseStep(pads), direction: 'ne', viaDiameter: 0.25, viaDrill: 0.15, trackWidth: 0.15, clearance: 0.10
+  });
+  assert.strictEqual(plan.items.length + plan.conflicts.length, 100);
+  assert.ok(plan.conflicts.length > 0 && plan.conflicts.every((c) => c.kind === 'no-spot'));
+  assert.ok(plan.items.length > 0 && plan.items.length < 30, '只有边缘的球放得下：' + plan.items.length);
+  assert.strictEqual(plan.tightCount, 0);
+  plan.items.forEach((it) => {
+    assert.ok(it.via.x > it.pad.x && it.via.y > it.pad.y, '孔必须在右上：' + JSON.stringify(it));
+    assert.strictEqual(it.tight, undefined);
+  });
+  assert.deepStrictEqual(auditLoose(pads, plan, 0.15, 0.10), []);
+});
+
+test('逐球避让：标准长度放不下时先缩短（同方向），不换方向', () => {
+  // 右上方向的标准位置被另一颗焊盘占着：缩短后放得下，方向不变。
+  const step = 0.4;
+  const pads = [
+    { x: 0, y: 0, net: 'A', number: 'A1', r: 0.1, width: 0.2, height: 0.2 },
+    { x: step, y: step, net: 'B', number: 'B1', r: 0.1, width: 0.2, height: 0.2 }
+  ];
+  const plan = g.geoPlanLoose(pads, {
+    step: step, direction: 'ne', viaDiameter: 0.2, viaDrill: 0.1, trackWidth: 0.1, clearance: 0.05
+  });
+  const a = plan.items.filter((it) => it.number === 'A1')[0];
+  assert.ok(a, 'A1 应有位置');
+  assert.ok(a.via.x > a.pad.x && a.via.y > a.pad.y, '仍在右上');
+  assert.ok(Math.abs(a.via.x - a.pad.x) < step - 1e-9, '比标准长度短：' + (a.via.x - a.pad.x));
+});
+
+test('0.4 mm 不规则排布：全部是紧焊盘、只做盘中孔；逐对复核零冲突（含孔边到孔边 ≥0.20）', () => {
   const pads = makeTightLattice(10, 10, 0.4, 0.2);
   const plan = g.geoPlanLoose(pads, LOOSE04);
   assert.strictEqual(plan.conflicts.length, 0, JSON.stringify(plan.conflicts.slice(0, 3)));
   assert.strictEqual(plan.items.length, 100);
-  assert.strictEqual(plan.vipBlocked, null);
-  assert.ok(plan.vipCount > 0, '应有球改用盘中孔');
-  assert.strictEqual(plan.vipOverflow, true, '孔盘 0.25 大于焊盘 0.2');
-  const vip = plan.items.filter((it) => it.vip);
-  assert.strictEqual(vip.length, plan.vipCount);
-  vip.forEach((it) => {
+  assert.strictEqual(plan.tightCount, 100);
+  assert.strictEqual(plan.tightOver, 0);
+  plan.items.forEach((it) => {
+    assert.strictEqual(it.tight, true);
     assert.strictEqual(it.trace, null);
     assert.strictEqual(it.via.x, it.pad.x);
     assert.strictEqual(it.via.y, it.pad.y);
+    assert.strictEqual(it.tightStatus, 'ok');
+    assert.strictEqual(it.tightVia.diameter, 0.25);
+    assert.strictEqual(it.tightVia.drill, 0.15);
+    assert.strictEqual(it.tightOverflow, true, '孔盘 0.25 大于焊盘 0.2');
+    assert.ok(Math.abs(it.tightPitch - 0.4) < 1e-9, 'tightPitch=' + it.tightPitch);
   });
   assert.deepStrictEqual(auditLoose(pads, plan, 0.15, 0.10), []);
   // 孔边到孔边 ≥ 0.20；盘中孔的铜皮间隙 ≥ 0.10
@@ -1168,7 +1203,6 @@ test('0.4 mm 不规则排布：全部球都有位置；放不下的改用盘中�
       const d = Math.hypot(a.via.x - b.via.x, a.via.y - b.via.y);
       assert.ok(d - 0.15 >= 0.20 - E, '孔边到孔边 ' + (d - 0.15) + '：' + a.number + ' / ' + b.number);
     });
-    if (!a.vip) { return; }
     pads.forEach((op) => {
       if (op.net === a.net) { return; }
       assert.ok(Math.hypot(a.via.x - op.x, a.via.y - op.y) - a.via.r - op.r >= 0.10 - E, '盘中孔到焊盘 ' + a.number + ' / ' + op.number);
@@ -1176,51 +1210,80 @@ test('0.4 mm 不规则排布：全部球都有位置；放不下的改用盘中�
   });
 });
 
-test('0.8 mm 不规则排布：没有球改用盘中孔（行为不变）', () => {
+test('0.8 mm 不规则排布：没有紧焊盘，全是所选方向的狗骨', () => {
   const pads = makeShiftedLattice(10, 10, 0.8, 0.106, 0.025);
-  const plan = g.geoPlanLoose(pads, { step: g.geoLooseStep(pads), direction: 'ne', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10 });
-  assert.strictEqual(plan.items.length, 100);
-  assert.strictEqual(plan.conflicts.length, 0);
-  assert.strictEqual(plan.vipCount, 0);
+  const plan = g.geoPlanLoose(pads, {
+    step: g.geoLooseStep(pads), direction: 'ne', viaDiameter: 0.25, viaDrill: 0.15, trackWidth: 0.15, clearance: 0.10
+  });
+  assert.strictEqual(plan.tightCount, 0);
+  assert.strictEqual(plan.items.length + plan.conflicts.length, 100);
+  assert.ok(plan.conflicts.every((c) => c.kind === 'no-spot'));
+  plan.items.forEach((it) => {
+    assert.strictEqual(it.tight, undefined);
+    assert.ok(it.trace, '不是盘中孔');
+    assert.ok(it.via.x > it.pad.x && it.via.y > it.pad.y, '孔在右上');
+  });
 });
 
-test('孔边到孔边：中心距 0.31（孔径 0.15）时第二颗球记 no-spot，0.36 时放下', () => {
-  const mk = (d) => [
+test('孔边到孔边（中心模式）：中心距 0.41、孔盘 0.2 时，孔径 0.15 放下，孔径 0.22 记 no-spot', () => {
+  const mk = () => [
     { x: 0, y: 0, net: 'A', number: 'A1', r: 0.1, width: 0.2, height: 0.2 },
-    { x: d, y: 0, net: 'B', number: 'A2', r: 0.1, width: 0.2, height: 0.2 }
+    { x: 0.41, y: 0, net: 'B', number: 'A2', r: 0.1, width: 0.2, height: 0.2 }
   ];
-  const o = { step: 0.15, direction: 'center', viaDiameter: 0.2, viaDrill: 0.15, trackWidth: 0.15, clearance: 0.10 };
-  const tight = g.geoPlanLoose(mk(0.31), o);
-  assert.strictEqual(tight.items.length, 1);
-  assert.deepStrictEqual(Array.from(tight.conflicts.map((c) => [c.number, c.kind])), [['A2', 'no-spot']]);
-  const loose = g.geoPlanLoose(mk(0.36), o);
-  assert.strictEqual(loose.items.length, 2);
-  assert.strictEqual(loose.conflicts.length, 0);
+  const base = { step: 0.2, direction: 'center', viaDiameter: 0.2, trackWidth: 0.15, clearance: 0.10 };
+  const ok = g.geoPlanLoose(mk(), Object.assign({}, base, { viaDrill: 0.15 }));
+  assert.strictEqual(ok.items.length, 2);
+  assert.strictEqual(ok.conflicts.length, 0);
+  const bad = g.geoPlanLoose(mk(), Object.assign({}, base, { viaDrill: 0.22 }));
+  assert.strictEqual(bad.items.length, 1);
+  assert.deepStrictEqual(Array.from(bad.conflicts.map((c) => [c.number, c.kind])), [['A2', 'no-spot']]);
 });
 
-test('过孔尺寸不满足板厂盘中孔规则（孔盘 0.2）：不兜底，no-spot 的原因写明', () => {
+test('紧焊盘：当前孔盘 0.2 低于板厂最小孔盘 -> 状态 min，改用 0.25 / 0.15', () => {
   const pads = makeTightLattice(10, 10, 0.4, 0.2);
   const plan = g.geoPlanLoose(pads, Object.assign({}, LOOSE04, { viaDiameter: 0.2 }));
-  assert.ok(plan.vipBlocked && plan.vipBlocked.indexOf('孔盘') >= 0, String(plan.vipBlocked));
-  assert.strictEqual(plan.vipCount, 0);
-  assert.strictEqual(plan.items.length + plan.conflicts.length, 100);
-  assert.ok(plan.conflicts.length > 0 && plan.conflicts.every((c) => c.kind === 'no-spot' && c.detail.indexOf('孔盘') >= 0));
+  assert.strictEqual(plan.items.length, 100);
+  assert.strictEqual(plan.conflicts.length, 0);
+  assert.strictEqual(plan.tightOver, 0);
+  plan.items.forEach((it) => {
+    assert.strictEqual(it.tightStatus, 'min');
+    assert.strictEqual(it.tightVia.diameter, 0.25);
+    assert.strictEqual(it.tightVia.drill, 0.15);
+  });
 });
 
-test('焊盘小于板厂下限 0.20 的球不兜底', () => {
+test('紧焊盘：焊盘 0.18 低于板厂下限 -> 状态 over 并写原因，项仍然列出', () => {
   const pads = makeTightLattice(10, 10, 0.4, 0.18);
   const plan = g.geoPlanLoose(pads, LOOSE04);
-  assert.strictEqual(plan.vipBlocked, null);
-  assert.strictEqual(plan.vipCount, 0);
-  assert.ok(plan.conflicts.length > 0 && plan.conflicts.every((c) => c.kind === 'no-spot'));
+  assert.strictEqual(plan.items.length, 100);
+  assert.strictEqual(plan.tightCount, 100);
+  assert.strictEqual(plan.tightOver, 100);
+  plan.items.forEach((it) => {
+    assert.strictEqual(it.tightStatus, 'over');
+    assert.ok(it.tightReason.indexOf('焊盘') >= 0, it.tightReason);
+  });
 });
 
-test('vipFallback: false：不兜底', () => {
-  const pads = makeTightLattice(10, 10, 0.4, 0.2);
-  const plan = g.geoPlanLoose(pads, Object.assign({}, LOOSE04, { vipFallback: false }));
-  assert.strictEqual(plan.vipCount, 0);
-  assert.strictEqual(plan.items.length + plan.conflicts.length, 100);
-  assert.ok(plan.conflicts.length > 0);
+test('规则阵列 0.4 mm：全部盘中孔并带紧焊盘信息', () => {
+  const pads = [];
+  for (let r = 0; r < 10; r++) {
+    for (let c = 0; c < 10; c++) {
+      pads.push({ x: c * 0.4, y: r * 0.4, net: 'S' + r + '_' + c, number: 'A' + r + c, r: 0.1, width: 0.2, height: 0.2 });
+    }
+  }
+  const plan = g.geoPlan(pads, {
+    pitchX: 0.4, pitchY: 0.4, direction: 'ne', viaDiameter: 0.25, viaDrill: 0.15, trackWidth: 0.15, clearance: 0.10
+  });
+  assert.strictEqual(plan.items.length, 100);
+  assert.strictEqual(plan.conflicts.length, 0);
+  assert.strictEqual(plan.tightCount, 100);
+  assert.strictEqual(plan.tightOver, 0);
+  plan.items.forEach((it) => {
+    assert.strictEqual(it.tight, true);
+    assert.strictEqual(it.trace, null);
+    assert.strictEqual(it.via.x, it.pad.x);
+    assert.strictEqual(it.tightStatus, 'ok');
+  });
 });
 
 console.log('\ngeoTightFlags / geoTightVia（紧焊盘）');
