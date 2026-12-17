@@ -678,14 +678,16 @@
     el.blindGenBtn.disabled = !(st.actions && typeof st.actions.generateBlindRules === 'function');
 
     var groups = groupNets(st);
-    if (hlNet !== null) {
-      // 换器件 / 这个网络不在了：高亮跟着失效。
-      var hlExists = false;
+    // 换器件 / 这个网络不在了：高亮跟着失效。
+    var netExists = function (n) {
+      var found = false;
       CLASS_ORDER.forEach(function (cls) {
-        groups[cls].forEach(function (g) { if (g.net === hlNet) { hlExists = true; } });
+        groups[cls].forEach(function (g) { if (g.net === n) { found = true; } });
       });
-      if (!hlExists) { hlNet = null; }
-    }
+      return found;
+    };
+    if (hlNet !== null && !netExists(hlNet)) { hlNet = null; }
+    if (rowNet !== null && !netExists(rowNet)) { rowNet = null; }
     var allowed = st.allowedNets || {};
     var types = st.netViaType || {};
     var perNet = st.netBlindRule || {};
@@ -715,7 +717,7 @@
           optHtml += '<option value="' + esc(rules[oi].name) + '"' + (rules[oi].name === cur ? ' selected' : '') + '>' +
             esc(ruleOptionText(rules[oi])) + '</option>';
         }
-        html += '<div class="netRow' + (g.net === hlNet ? ' on' : '') + '" data-net="' + encodeURIComponent(g.net) + '">' +
+        html += '<div class="netRow' + (g.net === rowNet ? ' on' : '') + '" data-net="' + encodeURIComponent(g.net) + '">' +
                 '<input type="checkbox" data-net="' + encodeURIComponent(g.net) + '" title="勾选 / 取消这个网络"' +
                 (allowed[g.net] === true ? ' checked' : '') + '>' +
                 '<span class="pn" title="' + esc(nums) + '">' + esc(nums) + '</span>' +
@@ -750,7 +752,9 @@
     if (!row || typeof row.getAttribute !== 'function') { return; }
     var raw = row.getAttribute('data-net');
     if (raw === null) { return; }
-    hlNet = (hlNet === decodeURIComponent(raw)) ? null : decodeURIComponent(raw);
+    var net = decodeURIComponent(raw);
+    hlNet = (hlNet === net) ? null : net;   // 再点同一行取消
+    rowNet = hlNet;
     lastRev = -1;   // 本地状态变了：强制重画（行与画布一起）
     render();
   });
@@ -1432,8 +1436,19 @@
   var drag = null;            // 拖动平移中（左键或右键）：{ x, y, moved }
   var suppressClick = false;  // 刚拖动完：吞掉随后的那次 click
   function resetView() { view.zoom = 1; view.panX = 0; view.panY = 0; }
-  var selectedPad = null;   // 选中的焊盘号（字符串）；点空白 / 换器件就清掉
-  var hlNet = null;         // 点网络行高亮的网络；再点同一行 / 点画布空白就取消
+  var selectedPad = null;   // 选中的焊盘对象（按身份选，不按编号：同名焊盘不会被一起选中）；点空白 / 换器件就清掉
+  var hlNet = null;         // 预览里点亮哪个网络的焊盘：只有「点网络行」会设；再点同一行 / 点焊盘 / 点空白就取消
+  var rowNet = null;        // 左边哪一行高亮：点网络行或点焊盘都会设；点空白清掉
+  // 换了器件（或器件没了）：视图复位，选中的焊盘与网络高亮都作废。
+  function syncComponent(st) {
+    var compId = (st && st.component) ? st.component.primitiveId : null;
+    if (compId === viewCompId) { return; }
+    viewCompId = compId;
+    resetView();
+    selectedPad = null;
+    hlNet = null;
+    rowNet = null;
+  }
   // 高亮光晕的颜色（测试里按这个像素值取样）。
   var NET_HL_FILL = '#bfd4ff';
   var NET_HL_EDGE = '#1f6feb';
@@ -1537,8 +1552,7 @@
     ctx.clearRect(0, 0, w, h);
     lastView = null;   // 没有可点的视图时，冲突球也点不中
     if (!st || !st.pads || !st.pads.length) { return; }
-    var compId = st.component ? st.component.primitiveId : null;
-    if (compId !== viewCompId) { viewCompId = compId; resetView(); }
+    syncComponent(st);
     // 读封装外框期间不画任何东西（没显示全就不显示）：加载完（成功或失败）才一次性画出整个预览。
     if (st.outlineLoading) { return; }
 
@@ -1703,7 +1717,7 @@
       }
 
       // 选中的焊盘描一圈蓝框。
-      if (selectedPad !== null && String(p.number) === selectedPad) {
+      if (selectedPad !== null && p === selectedPad) {
         padPath(6);
         ctx.strokeStyle = '#1f6feb';
         ctx.lineWidth = 2;
@@ -1818,18 +1832,16 @@
     return items;
   }
 
-  function findPad(st, number) {
-    if (!st || !st.pads || number === null) { return null; }
-    for (var i = 0; i < st.pads.length; i++) {
-      if (String(st.pads[i].number) === number) { return st.pads[i]; }
-    }
-    return null;
+  // 选中的焊盘（按对象身份）：不在当前焊盘表里（换了器件 / 重新读过）就当没选中。
+  function selectedPadIn(st) {
+    if (!st || !st.pads || !selectedPad) { return null; }
+    return st.pads.indexOf(selectedPad) >= 0 ? selectedPad : null;
   }
 
   function renderPadInfo(st) {
     var box = el.padInfo;
     box.innerHTML = '';
-    var p = (st && st.component) ? findPad(st, selectedPad) : null;
+    var p = (st && st.component) ? selectedPadIn(st) : null;
     if (!p) {
       selectedPad = null;
       box.style.display = 'none';
@@ -1941,13 +1953,15 @@
     var pos = canvasEventPos(ev);
     var st = state();
     var p = padAt(st, pos.x, pos.y);
-    selectedPad = p ? String(p.number) : null;
-    // 点焊盘：左边它所属的网络行也高亮（与"点网络行高亮焊盘"是同一份状态）；点空白则一起清掉。
-    hlNet = p ? netOf(p) : null;
+    selectedPad = p || null;
+    // 点焊盘：只选中这一颗（按身份，不按编号），左边它所属的网络行高亮；
+    // 不点亮同网络的其他焊盘 —— 那是「点网络行」才做的。点空白则全部清掉。
+    hlNet = null;
+    rowNet = p ? netOf(p) : null;
     // 整份重画：属性行、画布、网络行的「高亮」样式必须一起变（只重画画布会留下过期的行样式）。
     lastRev = -1;
     render();
-    if (p) { revealNetRow(hlNet); }
+    if (p) { revealNetRow(rowNet); }
   });
   el.cv.addEventListener('dblclick', function (ev) {
     var pos = canvasEventPos(ev);
@@ -2042,6 +2056,7 @@
     // 折叠状态先按实际窗口高度自愈（沙箱重开时会把窗口改回全尺寸），再走常规重绘。
     syncCollapsedWithHeight();
     var st = state(); // 心跳就在这里
+    syncComponent(st);
     if (!st) {
       el.empty.style.display = 'flex';
       el.empty.textContent = '正在连接设计编辑器…';

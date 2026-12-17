@@ -7,7 +7,8 @@
  *   D. 一键生成盲埋孔规则：弹出对话框、列表可滚动、可切换分组、写入 / 取消
  *   E. 网络清单的表头、焊盘编号列、每行的盲埋孔层下拉、网络选择列宽度
  *   F. 点网络行：预览里这个网络的焊盘高亮，不影响勾选框；勾选框变大
- *   G. 点预览里的焊盘：左边对应的网络行高亮，靠后的行自动滚进可视区
+ *   G. 点预览里的焊盘：左边对应的网络行高亮，靠后的行自动滚进可视区；其他焊盘不亮
+ *   O. 同名焊盘：只选中被点的那一颗
  *   H. 网络行按焊盘编号排序（打乱焊盘顺序也不变）
  *   I. 「按焊盘编号排序」「按网络名称排序」两个按钮
  *   J. 参数列与网络列各自滚动（互不影响）
@@ -554,9 +555,30 @@ function check(label, ok, detail) {
   var gh0 = await haloAt(0);
   // 被点的那颗焊盘同时带着「选中」的蓝色描边（3px），正好在取样点上：
   // 那里是不透明的蓝色就算高亮（光晕填充色或描边色）。
-  function isBlue(px) { return px[3] === 255 && px[0] < 200 && px[2] >= 235; }
-  allOk = check('点焊盘：左边对应的网络行高亮，预览里这个网络的焊盘亮起',
+  // 描边只有 2px 宽，取样点落在它的抗锯齿边上时 alpha 不到 255：容差放宽到 150。
+  function isBlue(px) { return px[3] >= 150 && px[0] < 200 && px[2] >= 225; }
+  allOk = check('点焊盘：左边对应的网络行高亮，被点的那颗有选中描边，其他焊盘不亮',
     g1.on === true && isBlue(gh1) && isClear(gh0), JSON.stringify(g1) + ' A2=' + gh1.join(',') + ' A1=' + gh0.join(',')) && allOk;
+  // 同网络的其他焊盘不该亮：点 A4（GND），A8（也是 GND）必须没有光晕
+  await page.mouse.click(pos(3).x, pos(3).y);
+  await page.waitForTimeout(400);
+  var g4 = await rowState('GND');
+  var gA4 = await haloAt(3);
+  var gA8 = await haloAt(7);
+  allOk = check('点 GND 的一颗焊盘：左边的 GND 行高亮，同网络的其他焊盘不亮',
+    g4.on === true && isBlue(gA4) && isClear(gA8), JSON.stringify(g4) + ' A4=' + gA4.join(',') + ' A8=' + gA8.join(',')) && allOk;
+  // 点网络行才点亮这个网络的焊盘
+  await page.mouse.click((pos(0).x + pos(1).x) / 2, pos(0).y);   // 先清掉选中
+  await page.waitForTimeout(300);
+  await page.click('#netList .netRow[data-net="GND"] .nm');
+  await page.waitForTimeout(400);
+  var g5 = await rowState('GND');
+  var hA4 = await haloAt(3);
+  var hA8 = await haloAt(7);
+  allOk = check('点 GND 那一行：GND 的两颗焊盘都亮起',
+    g5.on === true && isHalo(hA4) && isHalo(hA8), JSON.stringify(g5) + ' A4=' + hA4.join(',') + ' A8=' + hA8.join(',')) && allOk;
+  await page.mouse.click((pos(0).x + pos(1).x) / 2, pos(0).y);
+  await page.waitForTimeout(300);
   allOk = check('点焊盘不影响勾选框', g1.checked === beforeG.checked, 'before=' + beforeG.checked + ' after=' + g1.checked) && allOk;
 
   // 点最后一颗焊盘（它的网络行在列表很下面）：要高亮并滚进可视区，且不藏在吸顶表头下面
@@ -1162,6 +1184,40 @@ function check(label, ok, detail) {
   allOk = check('滚轮仍然缩放（放大后 0.4 mm 外的点落进焊盘）', isPadFill(rn4), rn4.join(',')) && allOk;
   await page.mouse.dblclick(box.left + 8, box.top + 8);
   await page.waitForTimeout(300);
+
+  console.log('\n=== O. 同名焊盘：只选中被点的那一颗 ===');
+  // 把 A5 的编号改成和 A2 一样，再点 A5
+  var oSaved = await page.evaluate(function () {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    var old = st.pads[4].number;
+    st.pads[4].number = st.pads[1].number;
+    st.revision++;
+    return old;
+  });
+  st.pads[4].number = st.pads[1].number;
+  await page.waitForTimeout(400);
+  var fo = fitNow();
+  var o1 = at(fo, st.pads[1].x, st.pads[1].y);
+  var o4 = at(fo, st.pads[4].x, st.pads[4].y);
+  await page.mouse.click(box.left + 6, box.top + 6);   // 清掉选中
+  await page.waitForTimeout(250);
+  await page.mouse.click(o4.x, o4.y);
+  await page.waitForTimeout(400);
+  var oInfo = await info();
+  allOk = check('两颗焊盘同名时点第二颗：属性行显示被点的那一颗（网络 NET_1_0），不是第一颗（N2）',
+    oInfo.display !== 'none' && oInfo.items[0] === '焊盘|A2' && oInfo.items[2] === '网络|NET_(NET_1_0)', oInfo.items.join(',')) && allOk;
+  var edge4 = await canvasPx({ x: o4.x, y: o4.y - (st.pads[4].height / 2) * fo.s - 3 });
+  var edge1 = await canvasPx({ x: o1.x, y: o1.y - (st.pads[1].height / 2) * fo.s - 3 });
+  allOk = check('被点的那颗有蓝色选中描边，同名的另一颗没有',
+    isBlue(edge4) && edge1[3] === 0, 'A5=' + edge4.join(',') + ' A2=' + edge1.join(',')) && allOk;
+  await page.evaluate(function (old) {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    st.pads[4].number = old;
+    st.revision++;
+  }, oSaved);
+  st.pads[4].number = oSaved;
+  await page.mouse.click(box.left + 6, box.top + 6);
+  await page.waitForTimeout(250);
 
   await browser.close();
   console.log('\n' + (allOk ? 'ALL PASS' : 'SOME CHECKS FAILED'));
