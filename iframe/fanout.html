@@ -1410,6 +1410,12 @@
   /* ---------------- 预览画布 ---------------- */
 
   var lastView = null;   // draw() 最近一次的坐标变换，点击命中要用
+  // 视图：叠在"适应窗口"上的缩放与平移。滚轮缩放、拖动平移、双击空白复位；换器件也复位。
+  var view = { zoom: 1, panX: 0, panY: 0 };
+  var viewCompId = null;
+  var drag = null;            // 拖动中：{ x, y, moved }
+  var suppressClick = false;  // 刚拖动完：吞掉随后的那次 click
+  function resetView() { view.zoom = 1; view.panX = 0; view.panY = 0; }
   var selectedPad = null;   // 选中的焊盘号（字符串）；点空白 / 换器件就清掉
   var hlNet = null;         // 点网络行高亮的网络；再点同一行 / 点画布空白就取消
   // 高亮光晕的颜色（测试里按这个像素值取样）。
@@ -1428,6 +1434,13 @@
   var VIA_BLIND_COLOR = '#d97706';
   // 紧焊盘（间距 ≤0.4 mm）的盘中孔：橙色、加粗，和通孔 / 盲埋孔的狗骨区分开。
   var VIA_TIGHT_COLOR = '#ea580c';
+  // 封装的丝印 / 装配层外框（画在焊盘下面）与通孔焊盘的孔。
+  var OUTLINE_SILK = '#b59a00';
+  var OUTLINE_ASSY = '#9aa0a6';
+  var OUTLINE_SILK_FILL = 'rgba(181,154,0,0.35)';
+  var OUTLINE_ASSY_FILL = 'rgba(154,160,166,0.45)';
+  var HOLE_FILL = '#ffffff';
+  var HOLE_EDGE = '#8c959f';
 
   // 焊盘宽高（mm）：真机投影里有 width / height，老状态退回直径。
   function padSize(p) {
@@ -1508,6 +1521,8 @@
     ctx.clearRect(0, 0, w, h);
     lastView = null;   // 没有可点的视图时，冲突球也点不中
     if (!st || !st.pads || !st.pads.length) { return; }
+    var compId = st.component ? st.component.primitiveId : null;
+    if (compId !== viewCompId) { viewCompId = compId; resetView(); }
 
     // 取景按"焊盘与过孔的外接范围"算：焊盘取外接圆（旋转过的也不会被裁），计划里的过孔也算进去。
     // 只按焊盘中心取景时，大焊盘会有一半在画布外，最上面一排的孔也会被边缘切掉。
@@ -1519,19 +1534,29 @@
       if (y + r > maxY) { maxY = y + r; }
     }
     st.pads.forEach(function (p) {
+      if (p.poly && p.poly.length) {
+        // 多边形焊盘按点取范围（板上坐标，不旋转）。
+        p.poly.forEach(function (q) { grow(p.x + q[0], p.y + q[1], 0); });
+        return;
+      }
       var z = padSize(p);
       grow(p.x, p.y, Math.max(z.w, z.h, (p.r || 0) * 2) / 2);
     });
     ((st.plan && st.plan.items) || []).forEach(function (it) {
       if (it && it.via) { grow(it.via.x, it.via.y, it.via.r || 0.2); }
     });
+    // 封装的丝印 / 装配层外框也算进取景范围。
+    (st.outline || []).forEach(function (sh) {
+      (sh.pts || []).forEach(function (q) { grow(q[0], q[1], 0); });
+    });
     var margin = 26;
     var spanX = Math.max(maxX - minX, 1e-6);
     var spanY = Math.max(maxY - minY, 1e-6);
-    var s = Math.min((w - margin * 2) / spanX, (h - margin * 2) / spanY);
-    if (!isFinite(s) || s <= 0) { return; }
-    var ox = (w - spanX * s) / 2;
-    var oy = (h - spanY * s) / 2;
+    var s0 = Math.min((w - margin * 2) / spanX, (h - margin * 2) / spanY);
+    if (!isFinite(s0) || s0 <= 0) { return; }
+    var s = s0 * view.zoom;
+    var ox = (w - spanX * s0) / 2 + view.panX;
+    var oy = (h - spanY * s0) / 2 + view.panY;
 
     function tx(x) { return ox + (x - minX) * s; }
     function ty(y) { return h - (oy + (y - minY) * s); }
@@ -1539,36 +1564,75 @@
     var badge = Math.max(1.1, (st.pads[0].r || 0.195) * s);
     lastView = { s: s, ox: ox, oy: oy, minX: minX, minY: minY, h: h, badge: badge };
 
+    // 封装的丝印 / 装配层外框：画在最下面。
+    (st.outline || []).forEach(function (sh) {
+      var pts = sh.pts || [];
+      if (pts.length < 2) { return; }
+      var silk = (sh.layer === 3 || sh.layer === 4);
+      ctx.beginPath();
+      ctx.moveTo(tx(pts[0][0]), ty(pts[0][1]));
+      for (var oi = 1; oi < pts.length; oi++) { ctx.lineTo(tx(pts[oi][0]), ty(pts[oi][1])); }
+      if (sh.kind === 'fill') {
+        ctx.closePath();
+        ctx.fillStyle = silk ? OUTLINE_SILK_FILL : OUTLINE_ASSY_FILL;
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = silk ? OUTLINE_SILK : OUTLINE_ASSY;
+        ctx.lineWidth = Math.max(1, (sh.width || 0) * s);
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+      }
+    });
+
     st.pads.forEach(function (p) {
       var cx = tx(p.x);
       var cy = ty(p.y);
       var size = padSize(p);
-      var w = Math.max(size.w * s, 2);
-      var h = Math.max(size.h * s, 2);
+      var isPoly = !!(p.poly && p.poly.length >= 3);
+      // 真实尺寸（mm → px），不再为了"看得见"把焊盘撑大；读不到尺寸的焊盘不画。
+      var w = size.w * s;
+      var h = size.h * s;
+      if (!isPoly && (w <= 0 || h <= 0)) { return; }
       var bottom = p.layer === 2;
-      // 点网络行高亮：这个网络的焊盘外面垫一圈浅蓝光晕（画在焊盘下面，编号仍看得清）。
-      if (hlNet !== null && netOf(p) === hlNet) {
+      // 外形路径：多边形按点（板上坐标，不旋转）；其余按外形 + 旋转。grow 是外扩像素（高亮 / 选中描边用）。
+      function padPath(grow) {
+        if (isPoly) {
+          ctx.beginPath();
+          for (var pi = 0; pi < p.poly.length; pi++) {
+            var qx = cx + p.poly[pi][0] * s;
+            var qy = cy - p.poly[pi][1] * s;
+            if (pi) { ctx.lineTo(qx, qy); } else { ctx.moveTo(qx, qy); }
+          }
+          ctx.closePath();
+          return;
+        }
         ctx.save();
         ctx.translate(cx, cy);
         if (p.rotation) { ctx.rotate(-p.rotation * Math.PI / 180); }
-        tracePadPath(ctx, p.shape, w + 12, h + 12, p.corner);
+        tracePadPath(ctx, p.shape, w + grow, h + grow, p.corner);
+        ctx.restore();
+      }
+      // 点网络行高亮：这个网络的焊盘外面垫一圈浅蓝光晕（画在焊盘下面，编号仍看得清）。
+      if (hlNet !== null && netOf(p) === hlNet) {
+        padPath(12);
         ctx.fillStyle = NET_HL_FILL;
         ctx.fill();
+        if (isPoly) {
+          // 多边形没有"外扩路径"：用加粗的浅蓝描边当光晕。
+          ctx.strokeStyle = NET_HL_FILL;
+          ctx.lineWidth = 12;
+          ctx.stroke();
+        }
         ctx.strokeStyle = NET_HL_EDGE;
         ctx.lineWidth = 1.5;
         ctx.stroke();
-        ctx.restore();
       }
-      ctx.save();
-      ctx.translate(cx, cy);
-      if (p.rotation) { ctx.rotate(-p.rotation * Math.PI / 180); }
-      tracePadPath(ctx, p.shape, w, h, p.corner);
+      padPath(0);
       ctx.fillStyle = bottom ? PAD_FILL_BOTTOM : PAD_FILL;
       ctx.fill();
       ctx.strokeStyle = bottom ? PAD_EDGE_BOTTOM : PAD_EDGE;
       ctx.lineWidth = 1;
       ctx.stroke();
-      ctx.restore();
 
       // 编号（白字居中，照 PCB 画布）+ 网络（焊盘够大才画在编号下面）。
       var minSide = Math.min(w, h);
@@ -1592,16 +1656,23 @@
         }
       }
 
+      // 孔：通孔焊盘画出孔（白底灰边）。
+      if (p.holeDiameter > 0) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, p.holeDiameter / 2 * s, 0, Math.PI * 2);
+        ctx.fillStyle = HOLE_FILL;
+        ctx.fill();
+        ctx.strokeStyle = HOLE_EDGE;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
       // 选中的焊盘描一圈蓝框。
       if (selectedPad !== null && String(p.number) === selectedPad) {
-        ctx.save();
-        ctx.translate(cx, cy);
-        if (p.rotation) { ctx.rotate(-p.rotation * Math.PI / 180); }
-        tracePadPath(ctx, p.shape, w + 6, h + 6, p.corner);
+        padPath(6);
         ctx.strokeStyle = '#1f6feb';
         ctx.lineWidth = 2;
         ctx.stroke();
-        ctx.restore();
       }
     });
 
@@ -1784,7 +1855,50 @@
     }
   }
 
+  // 缩放与平移：滚轮以光标为中心缩放（0.5–40 倍），拖动平移，双击空白处复位。
+  function zoomAt(mx, my, factor) {
+    if (!lastView) { return; }
+    var z = Math.max(0.5, Math.min(40, view.zoom * factor));
+    if (z === view.zoom) { return; }
+    // 光标下的点不动：平移量按比例跟着变。
+    var k = (z - view.zoom) / view.zoom;
+    view.panX -= (mx - lastView.ox) * k;
+    view.panY -= (lastView.h - my - lastView.oy) * k;
+    view.zoom = z;
+    draw(state());
+  }
+  el.cv.addEventListener('wheel', function (ev) {
+    ev.preventDefault();
+    var pos = canvasEventPos(ev);
+    zoomAt(pos.x, pos.y, Math.exp(-(ev.deltaY || 0) * 0.0015));
+  }, { passive: false });
+  el.cv.addEventListener('mousedown', function (ev) {
+    if (ev.button !== 0) { return; }
+    drag = { x: ev.clientX, y: ev.clientY, moved: false };
+    suppressClick = false;
+  });
+  el.cv.addEventListener('mousemove', function (ev) {
+    if (!drag) { return; }
+    var dx = ev.clientX - drag.x;
+    var dy = ev.clientY - drag.y;
+    if (!drag.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) { return; }
+    drag.moved = true;
+    drag.x = ev.clientX;
+    drag.y = ev.clientY;
+    view.panX += dx;
+    view.panY += dy;
+    draw(state());
+  });
+  function endDrag() {
+    if (!drag) { return; }
+    suppressClick = drag.moved;
+    drag = null;
+  }
+  el.cv.addEventListener('mouseup', endDrag);
+  window.addEventListener('mouseup', endDrag);
+
   el.cv.addEventListener('click', function (ev) {
+    if (suppressClick) { suppressClick = false; return; }   // 刚拖动完，不算点选
     var pos = canvasEventPos(ev);
     var st = state();
     var p = padAt(st, pos.x, pos.y);
@@ -1799,7 +1913,10 @@
   el.cv.addEventListener('dblclick', function (ev) {
     var pos = canvasEventPos(ev);
     var num = conflictBallAt(state(), pos.x, pos.y);
-    if (num) { locateConflict(num); }
+    if (num) { locateConflict(num); return; }
+    // 双击的不是冲突球：视图复位到适应窗口。
+    resetView();
+    draw(state());
   });
   el.cv.addEventListener('mousemove', function (ev) {
     var pos = canvasEventPos(ev);

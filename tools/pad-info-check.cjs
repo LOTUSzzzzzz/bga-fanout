@@ -12,6 +12,7 @@
  *   I. 「按焊盘编号排序」「按网络名称排序」两个按钮
  *   J. 参数列与网络列各自滚动（互不影响）
  *   K. 紧焊盘确认对话框（应用先问沙箱）；预览里紧焊盘的孔为橙色
+ *   M. 真实外形（多边形焊盘、孔、丝印外框）与缩放（滚轮 / 拖动 / 双击复位）
  * 任一断言失败 exitCode = 1；PADINFO_SHOT=1 时把截图存到系统临时目录。
  *
  * 运行：node tools\pad-info-check.cjs
@@ -850,6 +851,138 @@ function check(label, ok, detail) {
   await page.waitForTimeout(400);
   var k5 = await tightDlg();
   allOk = check('没有紧焊盘：不弹对话框', k5.display === 'none', k5.display) && allOk;
+
+  console.log('\n=== M. 真实外形与缩放 ===');
+  // A1 改成多边形焊盘（0.5 x 0.2 mm 的长方形），A2 带孔，加一条丝印线和一个丝印填充；
+  // A1 的计划项换回普通狗骨（K 段把它改成了紧焊盘）。
+  var mPoly = [[-0.25, -0.1], [0.25, -0.1], [0.25, 0.1], [-0.25, 0.1]];
+  var mOutline = [
+    { kind: 'line', layer: 3, width: 0.15, pts: [[-0.6, 0.9], [0.6, 0.9]] },
+    { kind: 'fill', layer: 3, width: 0, pts: [[-0.4, 1.0], [0.4, 1.0], [0, 1.3]] }
+  ];
+  function mPatch(p, poly, outline) {
+    p.shape = 'POLYGON'; p.poly = poly; p.width = 0.5; p.height = 0.2; p.r = 0.25;
+    return {
+      number: p.number, net: p.net, pad: { x: p.x, y: p.y },
+      via: { x: p.x + 0.4, y: p.y + 0.4, r: 0.2, net: p.net },
+      trace: { x1: p.x, y1: p.y, x2: p.x + 0.4, y2: p.y + 0.4, width: 0.15, net: p.net }
+    };
+  }
+  await page.evaluate(function (patch) {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    var p = st.pads[0];
+    p.shape = 'POLYGON'; p.poly = patch.poly; p.width = 0.5; p.height = 0.2; p.r = 0.25;
+    st.pads[1].holeDiameter = 0.2;
+    st.plan.items[0] = patch.item;
+    st.outline = patch.outline;
+    st.revision++;
+  }, { poly: mPoly, outline: mOutline, item: mPatch(st.pads[0], mPoly, mOutline) });
+  st.pads[1].holeDiameter = 0.2;
+  st.outline = mOutline;
+  await page.waitForTimeout(500);
+  await page.mouse.click(box.left + 6, box.top + 6);   // 先取消选中，免得蓝色描边影响取样
+  await page.waitForTimeout(250);
+
+  // 与 draw() 同一套取景算法（多边形按点、其余按外接圆；外框点也算进去）
+  function fitNow() {
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    function grow(x, y, r) {
+      if (x - r < minX) { minX = x - r; }
+      if (x + r > maxX) { maxX = x + r; }
+      if (y - r < minY) { minY = y - r; }
+      if (y + r > maxY) { maxY = y + r; }
+    }
+    st.pads.forEach(function (p) {
+      if (p.poly && p.poly.length) { p.poly.forEach(function (q) { grow(p.x + q[0], p.y + q[1], 0); }); return; }
+      var w = (typeof p.width === 'number' && p.width > 0) ? p.width : ((p.r > 0) ? p.r * 2 : 0);
+      var h = (typeof p.height === 'number' && p.height > 0) ? p.height : ((p.r > 0) ? p.r * 2 : 0);
+      grow(p.x, p.y, Math.max(w, h, (p.r || 0) * 2) / 2);
+    });
+    ((st.plan && st.plan.items) || []).forEach(function (it) { if (it && it.via) { grow(it.via.x, it.via.y, it.via.r || 0.2); } });
+    (st.outline || []).forEach(function (sh) { (sh.pts || []).forEach(function (q) { grow(q[0], q[1], 0); }); });
+    var margin = 26;
+    var spanX = Math.max(maxX - minX, 1e-6);
+    var spanY = Math.max(maxY - minY, 1e-6);
+    var s = Math.min((box.w - margin * 2) / spanX, (box.h - margin * 2) / spanY);
+    return { s: s, minX: minX, minY: minY, ox: (box.w - spanX * s) / 2, oy: (box.h - spanY * s) / 2, h: box.h };
+  }
+  function at(f, x, y) {
+    return { x: box.left + f.ox + (x - f.minX) * f.s, y: box.top + f.h - (f.oy + (y - f.minY) * f.s) };
+  }
+  function canvasPx(pt) {
+    return page.evaluate(function (q) {
+      var cv = document.querySelector('#cv');
+      var rect = cv.getBoundingClientRect();
+      var x = Math.round((q.x - rect.left) * cv.width / rect.width);
+      var y = Math.round((q.y - rect.top) * cv.height / rect.height);
+      var d = cv.getContext('2d').getImageData(x, y, 1, 1).data;
+      return [d[0], d[1], d[2], d[3]];
+    }, pt);
+  }
+  function isPadFill(px) { return px[0] === 255 && px[1] === 236 && px[2] === 236 && px[3] === 255; }
+
+  var f = fitNow();
+  var a1 = at(f, st.pads[0].x, st.pads[0].y);
+  var a2 = at(f, st.pads[1].x, st.pads[1].y);
+  var corner = await canvasPx({ x: a1.x + 0.22 * f.s, y: a1.y - 0.05 * f.s });
+  allOk = check('多边形焊盘按路径画：包围盒角上的点是焊盘色（按椭圆画的话这里是空的）',
+    isPadFill(corner), corner.join(',')) && allOk;
+  var holeIn = await canvasPx({ x: a2.x + 0.06 * f.s, y: a2.y + 0.06 * f.s });
+  var holeOut = await canvasPx({ x: a2.x + 0.15 * f.s, y: a2.y });
+  allOk = check('通孔焊盘画出孔：孔内是白的，孔外仍是焊盘色',
+    holeIn[0] === 255 && holeIn[1] === 255 && holeIn[2] === 255 && holeIn[3] === 255 && isPadFill(holeOut),
+    holeIn.join(',') + ' / ' + holeOut.join(',')) && allOk;
+  var silk = await canvasPx(at(f, 0, 0.9));
+  allOk = check('丝印线画出来了（181,154,0）',
+    Math.abs(silk[0] - 181) <= 12 && Math.abs(silk[1] - 154) <= 12 && silk[2] <= 12 && silk[3] === 255, silk.join(',')) && allOk;
+  var fillPx = await canvasPx(at(f, 0, 1.05));
+  allOk = check('丝印填充画出来了（半透明）',
+    Math.abs(fillPx[0] - 181) <= 12 && Math.abs(fillPx[1] - 154) <= 12 && fillPx[2] <= 12 && fillPx[3] > 60 && fillPx[3] < 120,
+    fillPx.join(',')) && allOk;
+
+  // 滚轮：以光标为中心放大
+  await page.mouse.move(a1.x, a1.y);
+  await page.mouse.wheel(0, -600);
+  await page.waitForTimeout(350);
+  var zoomed = await canvasPx({ x: a1.x - 0.4 * f.s, y: a1.y });
+  allOk = check('滚轮放大：光标下的焊盘不动，原来在焊盘外的点现在落在焊盘里',
+    isPadFill(zoomed), zoomed.join(',')) && allOk;
+  await page.mouse.click(a1.x, a1.y);
+  await page.waitForTimeout(250);
+  var zInfo = await info();
+  allOk = check('放大后点选仍然命中光标下的焊盘',
+    zInfo.display !== 'none' && zInfo.items[0] === '焊盘|A1', zInfo.items.join(',')) && allOk;
+
+  // 拖动平移
+  await page.mouse.move(a1.x, a1.y);
+  await page.mouse.down();
+  await page.mouse.move(a1.x + 80, a1.y, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(250);
+  await page.mouse.click(a1.x + 80, a1.y);
+  await page.waitForTimeout(250);
+  var dInfo = await info();
+  allOk = check('拖动平移：焊盘跟着挪了 80px，点新位置命中',
+    dInfo.display !== 'none' && dInfo.items[0] === '焊盘|A1', dInfo.items.join(',')) && allOk;
+  await page.mouse.click(a1.x, a1.y);
+  await page.waitForTimeout(250);
+  var oldInfo = await info();
+  allOk = check('拖动后旧位置不再是那颗焊盘',
+    oldInfo.display === 'none' || oldInfo.items[0] !== '焊盘|A1', oldInfo.items.join(',')) && allOk;
+
+  // 双击空白处复位
+  await page.mouse.dblclick(box.left + 8, box.top + 8);
+  await page.waitForTimeout(350);
+  await page.mouse.click(a1.x, a1.y);
+  await page.waitForTimeout(250);
+  var rInfo = await info();
+  allOk = check('双击空白处复位：焊盘回到原来的位置',
+    rInfo.display !== 'none' && rInfo.items[0] === '焊盘|A1', rInfo.items.join(',')) && allOk;
+  if (process.env.PADINFO_SHOT === '1') {
+    var shotZoom = path.join(os.tmpdir(), 'preview-zoom.png');
+    await page.screenshot({ path: shotZoom });
+    console.log('  screenshot: ' + shotZoom);
+  }
 
   await browser.close();
   console.log('\n' + (allOk ? 'ALL PASS' : 'SOME CHECKS FAILED'));
