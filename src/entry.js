@@ -72,7 +72,10 @@ function bgaState() {
       planMode: 'array',
       // 封装的丝印 / 装配层外框（已换算到板坐标，mm）：[{ kind: 'line'|'fill', layer, width, pts }]。
       outline: [],
+      outlineTexts: [],
       outlineInfo: null,
+      // 正在读封装外框：弹窗据此显示转圈。
+      outlineLoading: false,
       // 最近一次 apply 写出的图元 id（自建撤销用）。null = 没有可撤销的扇出。
       lastApply: null,
       // 更早几次 apply 的清单（新的在最后）；lastApply 撤完就露出最后一条。
@@ -700,19 +703,39 @@ function bgaPickComponent(prims) {
 function bgaReadOutline(full, component) {
   var st = bgaState();
   st.outline = [];
+  st.outlineTexts = [];
   st.outlineInfo = null;
+  st.outlineLoading = false;
+  var token = st.component ? st.component.primitiveId : null;
+  function current() { return !!st.component && st.component.primitiveId === token; }
+  function finish() {
+    if (!current()) { return; }
+    st.outlineLoading = false;
+    bgaBump();
+  }
   try {
     var fp = full && full.footprint;
     var lib = (typeof eda === 'undefined') ? null : eda.lib_Footprint;
     if (!fp || !fp.uuid || !lib || typeof lib.getDocumentSource !== 'function') { return Promise.resolve(null); }
+    st.outlineLoading = true;   // 弹窗据此显示转圈
+    bgaBump();
     return Promise.resolve(lib.getDocumentSource(fp.uuid, fp.libraryUuid)).then(function (src) {
       var res = geoParseFootprintSource(src, component.xMil, component.yMil, component.rotation, 0.0254);
-      st.outline = res.shapes;
-      st.outlineInfo = { records: res.records, bad: res.bad, shapes: res.shapes.length, truncated: res.truncated };
-      bgaBump();
+      if (current()) {
+        st.outline = res.shapes;
+        st.outlineTexts = res.texts;
+        st.outlineInfo = {
+          records: res.records, bad: res.bad, shapes: res.shapes.length, texts: res.texts.length, truncated: res.truncated
+        };
+      }
+      finish();
       return st.outline;
-    }, function () { return null; });
+    }, function () {
+      finish();   // 读失败也要结束转圈
+      return null;
+    });
   } catch (e) {
+    finish();
     return Promise.resolve(null);
   }
 }
@@ -820,7 +843,9 @@ function bgaLoadComponent(comp) {
       st.component = component;
       st.pads = pads;
       st.outline = [];
+      st.outlineTexts = [];
       st.outlineInfo = null;
+      st.outlineLoading = false;
       st.array = array;
       // 焊盘不在规则网格上（两套网格错开之类）：不拒绝，改逐球避让。
       st.planMode = (array && array.reason === 'ragged-grid') ? 'loose' : 'array';

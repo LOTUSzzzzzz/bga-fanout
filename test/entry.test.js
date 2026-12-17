@@ -246,6 +246,13 @@ function newEda(cfg) {
       getDocumentSource: function (uuid, libUuid) {
         calls.footprintSource = { uuid: uuid, libUuid: libUuid };
         if (cfg.footprintSourceReject) { return Promise.reject(new Error('footprint source read failed')); }
+        if (cfg.footprintSourceDeferred) {
+          // 读的过程由用例控制：先挂着，用例调 calls.resolveFootprintSource / rejectFootprintSource 才落定。
+          return new Promise(function (resolve, reject) {
+            calls.resolveFootprintSource = resolve;
+            calls.rejectFootprintSource = reject;
+          });
+        }
         return Promise.resolve(cfg.footprintSource === undefined ? '' : cfg.footprintSource);
       }
     }
@@ -2885,6 +2892,42 @@ async function main() {
     await reject.ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
     await settle();
     assert.strictEqual(reject.fake.eda.__bgaFanout.outline.length, 0, '读失败不影响扇出');
+  });
+
+  await test('读封装外框：读的过程中 outlineLoading 为 true，读完变 false；文字进 st.outlineTexts', async function () {
+    const src = '{"type":"POLY","ticket":1,"id":"a"}||{"layerId":3,"width":6,"path":[0,0,"L",100,0]}|\n' +
+      '{"type":"STRING","ticket":2,"id":"t"}||{"layerId":3,"x":10,"y":20,"text":"BD","fontSize":30,"angle":0,"origin":"LEFT_BOTTOM"}|\n';
+    const { ctx, fake } = load({ frame: 'show', pins: makeGridPins(3), footprint: { libraryUuid: 'L', uuid: 'F' },
+      footprintSource: src, footprintSourceDeferred: true });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const st = fake.eda.__bgaFanout;
+    assert.strictEqual(st.outlineLoading, true, '读的时候要显示转圈');
+    assert.strictEqual(st.outline.length, 0, '读完之前不画外框');
+    fake.calls.resolveFootprintSource(src);
+    await settle();
+    assert.strictEqual(st.outlineLoading, false);
+    assert.strictEqual(st.outline.length, 1);
+    assert.strictEqual(st.outlineTexts.length, 1);
+    assert.strictEqual(st.outlineTexts[0].text, 'BD');
+  });
+
+  await test('读封装外框失败：转圈也要结束', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeGridPins(3), footprint: { libraryUuid: 'L', uuid: 'F' },
+      footprintSourceDeferred: true });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    assert.strictEqual(fake.eda.__bgaFanout.outlineLoading, true);
+    fake.calls.rejectFootprintSource(new Error('read failed'));
+    await settle();
+    assert.strictEqual(fake.eda.__bgaFanout.outlineLoading, false, '读失败也要结束转圈');
+    assert.strictEqual(fake.eda.__bgaFanout.outline.length, 0);
+  });
+
+  await test('没有封装的器件：不读，也不显示转圈', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: makeGridPins(3) });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    await settle();
+    assert.strictEqual(fake.eda.__bgaFanout.outlineLoading, false);
+    assert.strictEqual(fake.calls.footprintSource, undefined);
   });
 
   await test('bgaRuleCeiling：给了 Y 间距就按矩形阵算（对角线与较窄方向取小）', function () {
