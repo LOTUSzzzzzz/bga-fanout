@@ -1364,4 +1364,23 @@ test('geoParseFootprintSource：取丝印 / 装配层的线条与填充，并换
   assert.deepStrictEqual(g.geoParseFootprintSource('', 0, 0, 0, 0.0254).shapes, []);
 });
 
+test('geoParseFootprintSource：文字项也解析出来（位置换算到板坐标，角度加器件旋转）', () => {
+  const src = [
+    '{"type":"STRING","ticket":1,"id":"t"}||{"layerId":3,"x":-962.6,"y":-599.7,"text":"BD","fontFamily":"得意黑","fontSize":30,"strokeWidth":8,"bold":false,"italic":false,"origin":"LEFT_BOTTOM","angle":270,"reverse":false,"mirror":false}|',
+    '{"type":"STRING","ticket":2,"id":"u"}||{"layerId":1,"x":0,"y":0,"text":"铜层不要"}|'
+  ].join('\n');
+  const r = g.geoParseFootprintSource(src, 1245, 60, 90, 0.0254);
+  assert.strictEqual(r.texts.length, 1);
+  const t = r.texts[0];
+  assert.strictEqual(t.text, 'BD');
+  assert.strictEqual(t.layer, 3);
+  assert.strictEqual(t.angle, 360);
+  assert.ok(Math.abs(t.x - (599.7 + 1245) * 0.0254) < 1e-9 && Math.abs(t.y - (-962.6 + 60) * 0.0254) < 1e-9, JSON.stringify(t));
+  assert.ok(Math.abs(t.size - 30 * 0.0254) < 1e-12);
+  assert.strictEqual(t.origin, 'LEFT_BOTTOM');
+  assert.strictEqual(t.reverse, false);
+  assert.strictEqual(t.mirror, false);
+  assert.strictEqual(t.family, '得意黑');
+});
+
 console.log('\n' + passed + ' passed');

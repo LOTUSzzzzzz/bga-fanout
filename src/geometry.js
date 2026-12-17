@@ -1207,7 +1207,7 @@ function geoPolyBBox(pts) {
  * 只取顶层 / 底层丝印（层 3 / 4）与装配层（层 9 / 10）的 POLY（线条 / 圆弧）与 FILL（填充）。
  * 换算：板坐标 = 旋转(rotDeg)·封装坐标 + (cx, cy)，再乘 mmPerUnit。 */
 function geoParseFootprintSource(src, cx, cy, rotDeg, mmPerUnit) {
-  var out = { shapes: [], records: 0, bad: 0, truncated: false };
+  var out = { shapes: [], texts: [], records: 0, bad: 0, truncated: false };
   if (typeof src !== 'string' || !src) { return out; }
   var rad = (typeof rotDeg === 'number' && isFinite(rotDeg) ? rotDeg : 0) * Math.PI / 180;
   var cos = Math.cos(rad);
@@ -1245,6 +1245,23 @@ function geoParseFootprintSource(src, cx, cy, rotDeg, mmPerUnit) {
         var cp = geoPolyPoints(contours[c]).map(tf);
         if (cp.length >= 3) { out.shapes.push({ kind: 'fill', layer: layer, width: 0, pts: cp }); }
       }
+    } else if (head.type === 'STRING' && out.texts.length < 500) {
+      // 丝印 / 装配层的文字：锚点换算到板坐标，角度 = 封装里的角度 + 器件旋转。
+      var tp = tf([typeof body.x === 'number' ? body.x : 0, typeof body.y === 'number' ? body.y : 0]);
+      out.texts.push({
+        layer: layer,
+        x: tp[0],
+        y: tp[1],
+        angle: (typeof body.angle === 'number' ? body.angle : 0) + (typeof rotDeg === 'number' && isFinite(rotDeg) ? rotDeg : 0),
+        text: String(body.text === undefined || body.text === null ? '' : body.text),
+        size: (typeof body.fontSize === 'number' ? body.fontSize : 0) * k,
+        bold: !!body.bold,
+        italic: !!body.italic,
+        origin: body.origin || 'LEFT_BOTTOM',
+        reverse: !!body.reverse,
+        mirror: !!body.mirror,
+        family: body.fontFamily || ''
+      });
     }
     if (out.shapes.length >= 2000) { out.truncated = true; break; }
   }
