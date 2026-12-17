@@ -4,7 +4,7 @@
 
 **Goal:** 画布支持按住右键拖动平移（和 PCB 画布一样）；预览画出丝印文字；读封装外框期间显示转圈。
 
-> 执行中的修正（2026-12-17）：本计划原本写的是"右键拖动缩放"，用户指出理解错了——右键拖动是平移，缩放只靠滚轮。Task 3 按修正后的行为实现。
+> 执行中的修正（2026-12-17）：本计划原本写的是"右键拖动缩放"，用户指出理解错了——右键拖动是平移，缩放只靠滚轮。另一处修正：加载转圈不是右上角的小图标，而是盖住整个预览区、居中的大 loading，加载期间不画焊盘。Task 3 按修正后的行为实现。
 
 **Architecture:** `src/geometry.js` 的 `geoParseFootprintSource` 多返回文字项；`src/entry.js` 的 `bgaReadOutline` 维护 `outlineLoading` / `outlineTexts` 并丢弃过期结果；`iframe/fanout.html` 画文字、显示转圈、处理右键拖动。
 

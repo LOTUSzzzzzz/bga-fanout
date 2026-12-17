@@ -71,10 +71,10 @@
   /* 搜索框那一栏固定在冲突列表上方：列表自己滚动，栏不动。有冲突才显示。 */
   #conflictBar { display: none; align-items: center; gap: 8px; padding: 4px 12px; border-top: 1px solid #d0d7de; background: #ffffff; font-size: 12px; color: #57606a; }
   #conflictBar.on { display: flex; }
-  /* 读封装外框时的转圈：浮在画布右上角，不挡焊盘。 */
-  #cvLoading { position: absolute; top: 8px; right: 8px; display: none; align-items: center; gap: 6px; padding: 4px 8px; font-size: 12px; color: #57606a; background: rgba(255, 255, 255, .92); border: 1px solid #d0d7de; border-radius: 4px; z-index: 5; }
+  /* 读封装外框时：整个预览区盖住，正中间显示大转圈；加载完才画焊盘。 */
+  #cvLoading { position: absolute; left: 0; top: 0; right: 0; bottom: 0; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 14px; font-size: 14px; color: #57606a; background: #ffffff; z-index: 5; }
   #cvLoading.on { display: flex; }
-  #cvLoading .spin { width: 12px; height: 12px; border: 2px solid #d0d7de; border-top-color: #1f6feb; border-radius: 50%; animation: bgaSpin .8s linear infinite; }
+  #cvLoading .spin { width: 40px; height: 40px; border: 4px solid #d0d7de; border-top-color: #1f6feb; border-radius: 50%; animation: bgaSpin .8s linear infinite; }
   @keyframes bgaSpin { to { transform: rotate(360deg); } }
   #conflictSearch { flex: 0 1 320px; height: 22px; font-size: 12px; padding: 1px 6px; }
   #conflicts { max-height: 120px; overflow-y: auto; border-top: 1px solid #d0d7de; padding: 6px 12px; font-size: 12px; color: #b42318; background: #ffffff; }
@@ -1539,6 +1539,8 @@
     if (!st || !st.pads || !st.pads.length) { return; }
     var compId = st.component ? st.component.primitiveId : null;
     if (compId !== viewCompId) { viewCompId = compId; resetView(); }
+    // 读封装外框期间不画任何东西（没显示全就不显示）：加载完（成功或失败）才一次性画出整个预览。
+    if (st.outlineLoading) { return; }
 
     // 取景按"焊盘与过孔的外接范围"算：焊盘取外接圆（旋转过的也不会被裁），计划里的过孔也算进去。
     // 只按焊盘中心取景时，大焊盘会有一半在画布外，最上面一排的孔也会被边缘切掉。

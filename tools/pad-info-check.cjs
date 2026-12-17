@@ -1038,7 +1038,7 @@ function check(label, ok, detail) {
     st.revision++;
   });
 
-  console.log('\n=== N. 丝印文字、加载转圈、右键拖动缩放 ===');
+  console.log('\n=== N. 丝印文字、加载遮罩、右键拖动平移 ===');
   // 文字锚点放在第一排焊盘上面（y=0.42），字高 0.3 mm，往上画到 0.72 mm：这块区域里不该有别的丝印色像素
   var nText = { layer: 3, x: -0.2, y: 0.42, angle: 0, text: 'MMMMMMMM', size: 0.3, bold: true, italic: false,
     origin: 'LEFT_BOTTOM', reverse: false, mirror: false, family: '' };
@@ -1046,7 +1046,7 @@ function check(label, ok, detail) {
     await page.evaluate(function (t) {
       var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
       st.outlineTexts = t;
-      st.outlineLoading = true;
+      st.outlineLoading = false;
       st.revision++;
     }, texts);
     await page.waitForTimeout(400);
@@ -1072,16 +1072,51 @@ function check(label, ok, detail) {
   var silkText = await silkPixels([nText]);
   allOk = check('丝印文字画出来了（这块区域没有文字时是 0 个丝印色像素，有文字时明显多于 0）',
     silkNone === 0 && silkText > 100, 'none=' + silkNone + ' text=' + silkText) && allOk;
-  var spinOn = await page.evaluate(function () { return getComputedStyle(document.querySelector('#cvLoading')).display; });
+  // 加载中：画布上什么都不画，预览区正中间是覆盖整个区域的大转圈；点画布选不中焊盘。
+  async function loadingState() {
+    return page.evaluate(function () {
+      var cv = document.querySelector('#cv');
+      var l = document.querySelector('#cvLoading');
+      var cr = cv.getBoundingClientRect();
+      var lr = l.getBoundingClientRect();
+      var sp = l.querySelector('.spin').getBoundingClientRect();
+      var d = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data;
+      var drawn = 0;
+      for (var i = 3; i < d.length; i += 4) { if (d[i] !== 0) { drawn++; } }
+      return {
+        drawn: drawn, display: getComputedStyle(l).display,
+        dx: Math.abs((lr.left + lr.right) / 2 - (cr.left + cr.right) / 2),
+        dy: Math.abs((lr.top + lr.bottom) / 2 - (cr.top + cr.bottom) / 2),
+        covers: lr.width >= cr.width - 1 && lr.height >= cr.height - 1,
+        spin: sp.width
+      };
+    });
+  }
+  await page.mouse.click(box.left + 6, box.top + 6);   // 先清掉选中
+  await page.waitForTimeout(250);
   await page.evaluate(function () {
     var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
     st.outlineTexts = [];
+    st.outlineLoading = true;
+    st.revision++;
+  });
+  await page.waitForTimeout(400);
+  var ldOn = await loadingState();
+  allOk = check('加载中：画布上不画焊盘，预览区正中间是覆盖整个区域的大转圈',
+    ldOn.drawn === 0 && ldOn.display === 'flex' && ldOn.dx <= 2 && ldOn.dy <= 2 && ldOn.covers && ldOn.spin >= 30,
+    JSON.stringify(ldOn)) && allOk;
+  await page.mouse.click(pos(0).x, pos(0).y);
+  await page.waitForTimeout(250);
+  var ldInfo = await info();
+  allOk = check('加载中：点画布选不中焊盘', ldInfo.display === 'none', ldInfo.items.join(',')) && allOk;
+  await page.evaluate(function () {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
     st.outlineLoading = false;
     st.revision++;
   });
   await page.waitForTimeout(400);
-  var spinOff = await page.evaluate(function () { return getComputedStyle(document.querySelector('#cvLoading')).display; });
-  allOk = check('读外框时显示转圈，读完隐藏', spinOn === 'flex' && spinOff === 'none', 'on=' + spinOn + ' off=' + spinOff) && allOk;
+  var ldOff = await loadingState();
+  allOk = check('加载完成：转圈消失，焊盘画出来', ldOff.drawn > 1000 && ldOff.display === 'none', JSON.stringify(ldOff)) && allOk;
   var ctxMenu = await page.evaluate(function () {
     var cv = document.querySelector('#cv');
     return cv.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
