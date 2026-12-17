@@ -1,16 +1,16 @@
-/* 两列布局检查：参数列在左、网络选择列在右，两列各自一个滚动条。
+/* 两列布局检查：参数列在左、网络选择列在右；滚动条只管网络树（#netList）。
  *
  * 在 Edge 里用假 state 渲染 iframe/fanout.html（视口 = 弹窗真实宽度 1250x660），断言：
  *   A（9 个网络，两列都不出现滚动条）
- *     1. #side 不滚动；#sideParams / #sideNets 各自是纵向滚动容器
+ *     1. #side 与 #sideNets 不滚动；#sideParams 与 #netList（网络树）各自是纵向滚动容器
  *     2. 两列并排、顶对齐：网络选择顶到侧栏最上面
  *     3. 两列内容宽约 244 / 405px，#side 没有横向溢出
  *     4. 画布宽仍是 552px（加宽都加在侧栏上）
- *   B（300 个网络，网络列出现滚动条）
- *     5. #sideNets 可纵向滚动、#side 不可滚动、仍无横向溢出，#netList 自己不再有滚动条
- *     6. 滚动 #sideNets 时参数列不动
- *     7. 滚到底时表头完整吸在网络列顶部
- * 每条打印 PASS/FAIL；任一失败 exitCode = 1。
+ *   B（300 个网络，网络树出现滚动条）
+ *     5. #netList 可纵向滚动、#side 与 #sideNets 不滚动、仍无横向溢出
+ *     6. 滚动网络树时参数列与树上面的搜索框 / 按钮都不动
+ *     7. 滚到底时表头完整吸在网络树顶部
+ *     8. 分组标题紧贴表头下面
  *
  * 运行：node tools\two-col-check.cjs        （TWOCOL_SHOT=1 时把两张截图存到系统临时目录）
  */
@@ -95,18 +95,24 @@ function measure(page) {
       side: info('#side'), params: info('#sideParams'), nets: info('#sideNets'),
       netList: info('#netList'), canvas: info('#canvasWrap')
     };
-    var nets = document.querySelector('#sideNets');
-    if (nets && out.params) {
+    var list = document.querySelector('#netList');
+    if (list && out.params) {
       var row = document.querySelector('#netList .netRow');
-      out.before = { rowTop: row ? row.getBoundingClientRect().top : null, paramsTop: info('#sideParams').top };
-      nets.scrollTop = nets.scrollHeight;
-      out.after = {
-        scrollTop: nets.scrollTop, rowTop: row ? row.getBoundingClientRect().top : null,
+      var ctl = document.querySelector('#netSearch');
+      out.before = {
+        rowTop: row ? row.getBoundingClientRect().top : null,
         paramsTop: info('#sideParams').top,
+        ctlTop: ctl ? ctl.getBoundingClientRect().top : null
+      };
+      list.scrollTop = list.scrollHeight;
+      out.after = {
+        scrollTop: list.scrollTop, rowTop: row ? row.getBoundingClientRect().top : null,
+        paramsTop: info('#sideParams').top,
+        ctlTop: ctl ? ctl.getBoundingClientRect().top : null,
         headTop: document.querySelector('#netList .netHead').getBoundingClientRect().top,
         headBottom: document.querySelector('#netList .netHead').getBoundingClientRect().bottom,
         grpTop: document.querySelector('#netList .grp').getBoundingClientRect().top,
-        colTop: nets.getBoundingClientRect().top
+        listTop: list.getBoundingClientRect().top
       };
     }
     return out;
@@ -154,9 +160,9 @@ function round(v) { return Math.round(v * 10) / 10; }
       'params=' + (a.params ? 'yes' : 'no') + ' nets=' + (a.nets ? 'yes' : 'no'));
   } else {
     allOk = check('A1 #sideParams / #sideNets 存在', true) && allOk;
-    allOk = check('A1 #side 不滚动，两列各自滚动',
-      a.side.overflowY === 'hidden' && a.params.overflowY === 'auto' && a.nets.overflowY === 'auto' &&
-      a.netList.overflowY === 'visible',
+    allOk = check('A1 #side 与 #sideNets 不滚动；参数列与网络树（#netList）各自滚动',
+      a.side.overflowY === 'hidden' && a.params.overflowY === 'auto' && a.nets.overflowY === 'hidden' &&
+      a.netList.overflowY === 'auto',
       'side=' + a.side.overflowY + ' params=' + a.params.overflowY + ' nets=' + a.nets.overflowY +
       ' netList=' + a.netList.overflowY) && allOk;
     allOk = check('A2 两列并排且顶对齐（网络选择顶到侧栏最上面）',
@@ -184,24 +190,27 @@ function round(v) { return Math.round(v * 10) / 10; }
   if (!b.params || !b.nets) {
     allOk = check('B1 #side 可纵向滚动', false, '两列不存在') && allOk;
   } else {
-    allOk = check('B1 网络列可纵向滚动、#side 不滚动、仍无横向溢出，#netList 自己不滚动',
-      b.nets.scrollHeight > b.nets.clientHeight + 1 && b.side.scrollHeight <= b.side.clientHeight + 1 &&
-      b.side.scrollWidth <= b.side.clientWidth + 1 && b.netList.scrollHeight <= b.netList.clientHeight + 1,
-      'nets.scrollHeight=' + b.nets.scrollHeight + ' clientHeight=' + b.nets.clientHeight +
+    allOk = check('B1 网络树可纵向滚动、#side 与 #sideNets 不滚动、仍无横向溢出',
+      b.netList.scrollHeight > b.netList.clientHeight + 1 && b.side.scrollHeight <= b.side.clientHeight + 1 &&
+      b.nets.scrollHeight <= b.nets.clientHeight + 1 &&
+      b.side.scrollWidth <= b.side.clientWidth + 1,
+      'netList.scrollHeight=' + b.netList.scrollHeight + ' clientHeight=' + b.netList.clientHeight +
+      ' nets.scrollHeight=' + b.nets.scrollHeight + ' clientHeight=' + b.nets.clientHeight +
       ' side.scrollHeight=' + b.side.scrollHeight + ' clientHeight=' + b.side.clientHeight +
-      ' side.scrollWidth=' + b.side.scrollWidth + ' clientWidth=' + b.side.clientWidth +
-      ' netList.scrollHeight=' + b.netList.scrollHeight + ' clientHeight=' + b.netList.clientHeight) && allOk;
+      ' side.scrollWidth=' + b.side.scrollWidth + ' clientWidth=' + b.side.clientWidth) && allOk;
     var movedRow = b.before.rowTop - b.after.rowTop;
-    allOk = check('B2 滚动网络列时参数列不动',
-      b.after.scrollTop > 0 && movedRow > 150 && near(b.before.paramsTop, b.after.paramsTop, 0.5),
+    allOk = check('B2 滚动网络树时参数列与树上面的搜索框都不动',
+      b.after.scrollTop > 0 && movedRow > 150 && near(b.before.paramsTop, b.after.paramsTop, 0.5) &&
+      near(b.before.ctlTop, b.after.ctlTop, 0.5),
       'scrollTop=' + round(b.after.scrollTop) + ' 网络行移动 ' + round(movedRow) + 'px，params.top ' +
-      round(b.before.paramsTop) + ' → ' + round(b.after.paramsTop)) && allOk;
+      round(b.before.paramsTop) + ' → ' + round(b.after.paramsTop) + '，搜索框 top ' +
+      round(b.before.ctlTop) + ' → ' + round(b.after.ctlTop)) && allOk;
     allOk = check('B3 出现滚动条后两列仍并排、无横向溢出',
       b.params.right <= b.nets.left + 0.5 && b.side.scrollWidth <= b.side.clientWidth + 1,
       'params.content=' + round(b.params.content) + ' nets.content=' + round(b.nets.content)) && allOk;
-    allOk = check('B4 网络列滚到底：表头完整吸在网络列顶部（不被裁掉）',
-      near(b.after.headTop, b.after.colTop, 1),
-      'head.top=' + round(b.after.headTop) + ' col.top=' + round(b.after.colTop)) && allOk;
+    allOk = check('B4 网络树滚到底：表头完整吸在树顶部（不被裁掉）',
+      near(b.after.headTop, b.after.listTop, 1),
+      'head.top=' + round(b.after.headTop) + ' list.top=' + round(b.after.listTop)) && allOk;
     allOk = check('B5 分组标题紧贴表头下面（中间不留会透出行的缝）',
       near(b.after.grpTop, b.after.headBottom, 1),
       'grp.top=' + round(b.after.grpTop) + ' head.bottom=' + round(b.after.headBottom)) && allOk;

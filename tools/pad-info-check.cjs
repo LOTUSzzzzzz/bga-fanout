@@ -11,7 +11,7 @@
  *   O. 同名焊盘：只选中被点的那一颗
  *   H. 网络行按焊盘编号排序（打乱焊盘顺序也不变）
  *   I. 「按焊盘编号排序」「按网络名称排序」两个按钮
- *   J. 参数列与网络列各自滚动（互不影响）
+ *   J. 参数列与网络树各自滚动；树上面的按钮 / 搜索框不随树滚动
  *   K. 紧焊盘确认对话框（应用先问沙箱）；预览里紧焊盘的孔为橙色
  *   M. 真实外形（多边形焊盘、孔、丝印外框）与缩放（滚轮 / 拖动 / 双击复位）
  *   L. 冲突列表全部列出；固定在列表上方的搜索框（编号 / 网络 / 原因）
@@ -394,6 +394,10 @@ function check(label, ok, detail) {
 
   // 真鼠标点击（不是 selectOption 那种直接设值）：点得中、不会误触勾选框
   async function realClick(sel) {
+    // 先把网络树滚到顶：这里测的是"点得中、不会误触勾选框"。网络树比原来矮了，Playwright 的
+    // 自动滚动（selectOption）会把行滚到吸顶的分组标题下面，真鼠标就点到了标题上。
+    await page.evaluate(function () { document.querySelector('#netList').scrollTop = 0; });
+    await page.waitForTimeout(150);
     var box = await page.locator(sel).boundingBox();
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
     await page.waitForTimeout(250);
@@ -582,24 +586,35 @@ function check(label, ok, detail) {
   allOk = check('点焊盘不影响勾选框', g1.checked === beforeG.checked, 'before=' + beforeG.checked + ' after=' + g1.checked) && allOk;
 
   // 点最后一颗焊盘（它的网络行在列表很下面）：要高亮并滚进可视区，且不藏在吸顶表头下面
+  var gBefore = await page.evaluate(function () {
+    return {
+      searchTop: document.querySelector('#netSearch').getBoundingClientRect().top,
+      sortTop: document.querySelector('#netSortPad').getBoundingClientRect().top,
+      listTop: document.querySelector('#netList').getBoundingClientRect().top
+    };
+  });
   await page.mouse.click(pos(15).x, pos(15).y);   // A16 -> NET_3_3
   await page.waitForTimeout(500);
   var g2 = await page.evaluate(function () {
-    var nets = document.querySelector('#sideNets');
-    var nRect = nets.getBoundingClientRect();
+    var list = document.querySelector('#netList');
+    var lRect = list.getBoundingClientRect();
     var row = document.querySelector('#netList .netRow[data-net="NET_3_3"]');
     var r = row.getBoundingClientRect();
     var head = document.querySelector('#netList .netHead').getBoundingClientRect();
     return {
       on: row.className.indexOf('on') >= 0, top: r.top, bottom: r.bottom,
-      colTop: nRect.top, colBottom: nRect.bottom, headTop: head.top, headBottom: head.bottom,
-      scrollTop: nets.scrollTop, paramsScrollTop: document.querySelector('#sideParams').scrollTop
+      listTop: lRect.top, listBottom: lRect.bottom, headTop: head.top, headBottom: head.bottom,
+      scrollTop: list.scrollTop, paramsScrollTop: document.querySelector('#sideParams').scrollTop,
+      searchTop: document.querySelector('#netSearch').getBoundingClientRect().top,
+      sortTop: document.querySelector('#netSortPad').getBoundingClientRect().top
     };
   });
-  allOk = check('点靠后的焊盘：对应网络行高亮并滚进可视区（不藏在吸顶表头下面），参数列不跟着滚，表头完整可见',
-    g2.on === true && g2.scrollTop > 0 && g2.top >= g2.headBottom - 1 && g2.bottom <= g2.colBottom + 1 &&
-    g2.paramsScrollTop === 0 && g2.headTop >= g2.colTop - 1,
-    JSON.stringify(g2)) && allOk;
+  allOk = check('点靠后的焊盘：对应网络行高亮并滚进可视区（不藏在吸顶表头下面）；参数列与树上面的按钮 / 搜索框都不动',
+    g2.on === true && g2.scrollTop > 0 && g2.top >= g2.headBottom - 1 && g2.bottom <= g2.listBottom + 1 &&
+    g2.paramsScrollTop === 0 && g2.headTop >= g2.listTop - 1 &&
+    Math.abs(g2.searchTop - gBefore.searchTop) < 0.5 && Math.abs(g2.sortTop - gBefore.sortTop) < 0.5 &&
+    Math.abs(g2.listTop - gBefore.listTop) < 0.5,
+    JSON.stringify(gBefore) + ' -> ' + JSON.stringify(g2)) && allOk;
   var g2b = await rowState('N2');
   allOk = check('换成这颗焊盘后，之前那行不再高亮', g2b.on === false, JSON.stringify(g2b)) && allOk;
 
@@ -668,33 +683,37 @@ function check(label, ok, detail) {
   allOk = check('点「按焊盘编号排序」：换回按编号排',
     colPad.join('|') === want && b2.padOn && !b2.netOn, colPad.join('|') + ' ' + JSON.stringify(b2)) && allOk;
 
-  console.log('\n=== J. 两列各自滚动 ===');
+  console.log('\n=== J. 参数列与网络树各自滚动 ===');
   var ov = await page.evaluate(function () {
     function cs(id) { return getComputedStyle(document.querySelector(id)).overflowY; }
-    return { side: cs('#side'), params: cs('#sideParams'), nets: cs('#sideNets') };
+    return { side: cs('#side'), params: cs('#sideParams'), nets: cs('#sideNets'), list: cs('#netList') };
   });
-  allOk = check('#side 不滚动，两列各自滚动', ov.side === 'hidden' && ov.params === 'auto' && ov.nets === 'auto', JSON.stringify(ov)) && allOk;
+  allOk = check('#side 与 #sideNets 不滚动；参数列与网络树各自滚动',
+    ov.side === 'hidden' && ov.params === 'auto' && ov.nets === 'hidden' && ov.list === 'auto', JSON.stringify(ov)) && allOk;
   var j1 = await page.evaluate(function () {
-    var nets = document.querySelector('#sideNets');
+    var list = document.querySelector('#netList');
     var params = document.querySelector('#sideParams');
-    nets.scrollTop = nets.scrollHeight;
-    return { nets: nets.scrollTop, params: params.scrollTop,
+    var search = document.querySelector('#netSearch');
+    var searchBefore = search.getBoundingClientRect().top;
+    list.scrollTop = list.scrollHeight;
+    return { list: list.scrollTop, params: params.scrollTop,
+      searchMoved: Math.abs(search.getBoundingClientRect().top - searchBefore),
       headTop: document.querySelector('#netList .netHead').getBoundingClientRect().top,
-      colTop: nets.getBoundingClientRect().top };
+      listTop: list.getBoundingClientRect().top };
   });
   // 这个用例里列表很短：滚到底表头也没到顶部，吸顶交给 two-col-check 的 300 网络用例去验证。
-  allOk = check('网络列滚到底：参数列不动',
-    j1.nets > 0 && j1.params === 0, JSON.stringify(j1)) && allOk;
+  allOk = check('网络树滚到底：参数列不动，树上面的搜索框不动',
+    j1.list > 0 && j1.params === 0 && j1.searchMoved < 0.5 && j1.headTop >= j1.listTop - 1, JSON.stringify(j1)) && allOk;
   await page.setViewportSize({ width: WIDTH, height: 360 });
   await page.waitForTimeout(400);
   var j2 = await page.evaluate(function () {
-    var nets = document.querySelector('#sideNets');
+    var list = document.querySelector('#netList');
     var params = document.querySelector('#sideParams');
-    var netsBefore = nets.scrollTop;
+    var listBefore = list.scrollTop;
     params.scrollTop = params.scrollHeight;
-    return { netsBefore: netsBefore, nets: nets.scrollTop, params: params.scrollTop };
+    return { listBefore: listBefore, list: list.scrollTop, params: params.scrollTop };
   });
-  allOk = check('参数列滚到底：网络列不动', j2.params > 0 && j2.nets === j2.netsBefore, JSON.stringify(j2)) && allOk;
+  allOk = check('参数列滚到底：网络树不动', j2.params > 0 && j2.list === j2.listBefore, JSON.stringify(j2)) && allOk;
   await page.setViewportSize({ width: WIDTH, height: HEIGHT });
   await page.waitForTimeout(400);
 
