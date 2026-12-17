@@ -32,7 +32,7 @@
   /* 收起 = 只藏内容，顶栏（含常驻的「撤销」）永远在。!important 盖掉各区块自己的
      inline display，让"收起/展开"完全由 body class 决定 —— render() 不参与，
      所以 250ms 轮询永远不可能把藏起来的区块放回来。 */
-  body.collapsed #main, body.collapsed #conflicts, body.collapsed #err, body.collapsed #stats { display: none !important; }
+  body.collapsed #main, body.collapsed #conflicts, body.collapsed #conflictBar, body.collapsed #err, body.collapsed #stats { display: none !important; }
   #main { flex: 1; display: flex; min-height: 0; }
   /* 两列侧栏（0.4.2）：参数列在左、网络选择列在右，两列共用 #side 的一个滚动条。
      列宽用 flex 摊平：滚动条出现时两列各让出几个像素，不会冒出横向滚动条。 */
@@ -68,6 +68,10 @@
   #applyBtn { background: #5588ff; border-color: #5588ff; color: #ffffff; }
   #applyBtn:hover { background: #4076f5; }
   #applyBtn:disabled { background: #f6f8fa; border-color: #d0d7de; color: #8c959f; }
+  /* 搜索框那一栏固定在冲突列表上方：列表自己滚动，栏不动。有冲突才显示。 */
+  #conflictBar { display: none; align-items: center; gap: 8px; padding: 4px 12px; border-top: 1px solid #d0d7de; background: #ffffff; font-size: 12px; color: #57606a; }
+  #conflictBar.on { display: flex; }
+  #conflictSearch { flex: 0 1 320px; height: 22px; font-size: 12px; padding: 1px 6px; }
   #conflicts { max-height: 120px; overflow-y: auto; border-top: 1px solid #d0d7de; padding: 6px 12px; font-size: 12px; color: #b42318; background: #ffffff; }
   #conflicts div { padding: 2px 0; }
   /* 可点的冲突行：悬停整行浅红底，一眼看出鼠标落在哪一行。 */
@@ -339,6 +343,10 @@
       </div>
     </div>
   </div>
+  <div id="conflictBar">
+    <input id="conflictSearch" type="search" placeholder="搜索焊盘编号 / 网络 / 原因" autocomplete="off">
+    <span id="conflictCount"></span>
+  </div>
   <div id="conflicts"></div>
 <script>
 /* 弹窗只做预览与调参。它不碰 eda 的图元接口，也不引用沙箱里的任何顶层函数：
@@ -406,7 +414,8 @@
    'ruleTbl', 'rdDiMin', 'rdDiDef', 'rdDiMax', 'rdHoMin', 'rdHoDef', 'rdHoMax',
    'ruleCeil', 'ruleBtn', 'ruleUndo', 'ruleWarn', 'ruleErr', 'ruleHint', 'planWarn',
    'ruleBox', 'recBtn', 'stats',
-   'cv', 'empty', 'conflicts', 'netBox', 'netSearch', 'netList', 'netAll', 'netNone',
+   'cv', 'empty', 'conflicts', 'conflictBar', 'conflictSearch', 'conflictCount',
+   'netBox', 'netSearch', 'netList', 'netAll', 'netNone',
    'padInfo', 'viaRuleBox', 'blindRule', 'blindHint', 'viaTypeBtns', 'viaAllThrough', 'viaAllBlind',
    'blindGenBtn', 'blindDlg', 'blindDlgSub', 'blindDlgList', 'blindDlgCancel', 'blindDlgWrite',
    'netSortPad', 'netSortNet',
@@ -1927,6 +1936,19 @@
 
   /* ---------------- 统计条 / 冲突列表 / 主渲染 ---------------- */
 
+  // 一条冲突的显示文字（搜索也按它匹配）：球号、网络、类型、实测 / 要求、原因。
+  function conflictRowText(st, c, netOfNum) {
+    var who = c.number === '*' ? '全部' : ('球 ' + c.number);
+    var net = (c.number !== '*' && netOfNum[String(c.number)]) ? '（' + netOfNum[String(c.number)] + '）' : '';
+    if (c.kind === 'no-spot') {
+      // 逐球避让里放不下的球：没有"实测间隙"这回事（gap 为空），直接说原因。
+      return who + net + ' · ' + (c.detail || '找不到不冲突的位置');
+    }
+    var kind = c.kind === 'plan-gap' ? '计划级' : c.kind;
+    return who + net + ' · ' + kind + ' · 实测 ' + unitFormatGap(c.gap, unit) +
+      ' / 要求 ' + unitFormat(c.required, unit) + (c.detail ? ' · ' + c.detail : '');
+  }
+
   function renderConflicts(st, plan) {
     el.conflicts.innerHTML = '';
     function line(text, cls) {
@@ -1939,6 +1961,15 @@
     if (st.error) {
       line(ERROR_TEXT[st.error] || ('无法生成扇出计划：' + st.error), 'warn');
     }
+    var netOfNum = {};
+    (st.pads || []).forEach(function (p) { netOfNum[String(p.number)] = p.net || ''; });
+    var all = (plan && plan.conflicts) ? plan.conflicts : [];
+    var q = String(el.conflictSearch.value || '').trim().toLowerCase();
+    var shown = q ? all.filter(function (c) {
+      return conflictRowText(st, c, netOfNum).toLowerCase().indexOf(q) >= 0;
+    }) : all;
+    el.conflictBar.className = all.length ? 'on' : '';
+    el.conflictCount.textContent = all.length ? ('显示 ' + shown.length + ' / 共 ' + all.length + ' 条') : '';
     if (!plan) {
       if (st.component && !st.error) { line('请检查网络选择', 'hint'); }
       return;
@@ -1947,33 +1978,31 @@
       line('当前没有勾选任何网络，或全部被跳过', 'hint');
       return;
     }
-    if (!plan.conflicts.length) {
+    if (!all.length) {
       line('未发现间距冲突', 'hint');
       return;
     }
-    plan.conflicts.slice(0, 40).forEach(function (c) {
-      // 计划级冲突没有球号：'*' 显示成"全部"，类型列显示"计划级"。
-      var who = c.number === '*' ? '全部' : ('球 ' + c.number);
-      var row;
-      if (c.kind === 'no-spot') {
-        // 逐球避让里放不下的球：没有"实测间隙"这回事（gap 为空），直接说原因。
-        row = line(who + ' · ' + (c.detail || '找不到不冲突的位置'));
-      } else {
-        var kind = c.kind === 'plan-gap' ? '计划级' : c.kind;
-        row = line(who + ' · ' + kind + ' · 实测 ' + unitFormatGap(c.gap, unit) +
-             ' / 要求 ' + unitFormat(c.required, unit) +
-             (c.detail ? ' · ' + c.detail : ''));
-      }
+    if (!shown.length) {
+      line('没有匹配的冲突', 'hint');
+      return;
+    }
+    // 全部列出（上限 5000 条，超过才截断）。
+    shown.slice(0, 5000).forEach(function (c) {
+      var row = line(conflictRowText(st, c, netOfNum));
       if (c.number !== '*') {
         row.className = 'rowItem';
         row.title = '点击在画布上定位并选中该焊盘';
         row.addEventListener('click', function () { locateConflict(String(c.number)); });
       }
     });
-    if (plan.conflicts.length > 40) {
-      line('…另有 ' + (plan.conflicts.length - 40) + ' 条冲突', 'hint');
+    if (shown.length > 5000) {
+      line('…另有 ' + (shown.length - 5000) + ' 条', 'hint');
     }
   }
+  el.conflictSearch.addEventListener('input', function () {
+    var st = state();
+    if (st) { renderConflicts(st, st.plan); }
+  });
 
   var lastRev = -1;
   var lastW = -1;

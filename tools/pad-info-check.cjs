@@ -13,6 +13,7 @@
  *   J. 参数列与网络列各自滚动（互不影响）
  *   K. 紧焊盘确认对话框（应用先问沙箱）；预览里紧焊盘的孔为橙色
  *   M. 真实外形（多边形焊盘、孔、丝印外框）与缩放（滚轮 / 拖动 / 双击复位）
+ *   L. 冲突列表全部列出；固定在列表上方的搜索框（编号 / 网络 / 原因）
  * 任一断言失败 exitCode = 1；PADINFO_SHOT=1 时把截图存到系统临时目录。
  *
  * 运行：node tools\pad-info-check.cjs
@@ -983,6 +984,58 @@ function check(label, ok, detail) {
     await page.screenshot({ path: shotZoom });
     console.log('  screenshot: ' + shotZoom);
   }
+
+  console.log('\n=== L. 冲突列表与搜索框 ===');
+  await page.evaluate(function () {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    var many = [];
+    for (var i = 1; i <= 60; i++) {
+      many.push({ number: 'A' + i, kind: 'via-pad', gap: 0.05, required: 0.10, detail: 'via vs pad B' + i });
+    }
+    st.plan.conflicts = many;
+    st.revision++;
+  });
+  await page.waitForTimeout(500);
+  function listState() {
+    return page.evaluate(function () {
+      var list = document.querySelector('#conflicts');
+      var b = document.querySelector('#conflictBar').getBoundingClientRect();
+      var l = list.getBoundingClientRect();
+      return {
+        rows: list.querySelectorAll('div').length,
+        count: document.querySelector('#conflictCount').textContent,
+        barTop: b.top, barBottom: b.bottom, listTop: l.top,
+        scrollTop: list.scrollTop, scrollable: list.scrollHeight > list.clientHeight + 1
+      };
+    });
+  }
+  var l0 = await listState();
+  allOk = check('60 条冲突全部列出（没有"另有"行），计数写"显示 60 / 共 60 条"',
+    l0.rows === 60 && l0.count.indexOf('60 / 共 60') >= 0 && l0.scrollable, JSON.stringify(l0)) && allOk;
+  await page.evaluate(function () { var l = document.querySelector('#conflicts'); l.scrollTop = l.scrollHeight; });
+  await page.waitForTimeout(250);
+  var l1 = await listState();
+  allOk = check('列表滚到底：搜索框固定在列表上方，位置不变',
+    l1.scrollTop > 0 && Math.abs(l1.barBottom - l1.listTop) <= 1 && l1.barTop < l1.listTop, JSON.stringify(l1)) && allOk;
+  await page.fill('#conflictSearch', 'A5');
+  await page.waitForTimeout(300);
+  var l2 = await listState();
+  allOk = check('搜索 A5：只剩匹配的 11 行（A5、A50–A59），计数"显示 11 / 共 60 条"',
+    l2.rows === 11 && l2.count.indexOf('11 / 共 60') >= 0, JSON.stringify(l2)) && allOk;
+  await page.fill('#conflictSearch', 'NET_1_0');
+  await page.waitForTimeout(300);
+  var l3 = await listState();
+  allOk = check('按网络搜 NET_1_0：只剩 A5 那一行',
+    l3.rows === 1 && l3.count.indexOf('1 / 共 60') >= 0, JSON.stringify(l3)) && allOk;
+  await page.fill('#conflictSearch', '');
+  await page.waitForTimeout(300);
+  var l4 = await listState();
+  allOk = check('清空搜索：60 行都回来', l4.rows === 60, JSON.stringify(l4)) && allOk;
+  await page.evaluate(function () {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    st.plan.conflicts = [];
+    st.revision++;
+  });
 
   await browser.close();
   console.log('\n' + (allOk ? 'ALL PASS' : 'SOME CHECKS FAILED'));
