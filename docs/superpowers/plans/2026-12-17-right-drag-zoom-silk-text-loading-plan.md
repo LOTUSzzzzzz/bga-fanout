@@ -2,7 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 画布支持按住右键拖动缩放；预览画出丝印文字；读封装外框期间显示转圈。
+**Goal:** 画布支持按住右键拖动平移（和 PCB 画布一样）；预览画出丝印文字；读封装外框期间显示转圈。
+
+> 执行中的修正（2026-12-17）：本计划原本写的是"右键拖动缩放"，用户指出理解错了——右键拖动是平移，缩放只靠滚轮。Task 3 按修正后的行为实现。
 
 **Architecture:** `src/geometry.js` 的 `geoParseFootprintSource` 多返回文字项；`src/entry.js` 的 `bgaReadOutline` 维护 `outlineLoading` / `outlineTexts` 并丢弃过期结果；`iframe/fanout.html` 画文字、显示转圈、处理右键拖动。
 

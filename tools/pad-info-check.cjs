@@ -14,7 +14,7 @@
  *   K. 紧焊盘确认对话框（应用先问沙箱）；预览里紧焊盘的孔为橙色
  *   M. 真实外形（多边形焊盘、孔、丝印外框）与缩放（滚轮 / 拖动 / 双击复位）
  *   L. 冲突列表全部列出；固定在列表上方的搜索框（编号 / 网络 / 原因）
- *   N. 丝印文字、读外框的转圈、右键拖动缩放、画布不弹右键菜单
+ *   N. 丝印文字、读外框的转圈、右键拖动平移、画布不弹右键菜单
  * 任一断言失败 exitCode = 1；PADINFO_SHOT=1 时把截图存到系统临时目录。
  *
  * 运行：node tools\pad-info-check.cjs
@@ -1088,7 +1088,7 @@ function check(label, ok, detail) {
   });
   allOk = check('画布上不弹右键菜单（contextmenu 被阻止）', ctxMenu === false, String(ctxMenu)) && allOk;
 
-  // 右键拖动缩放：先复位视图
+  // 右键拖动平移（和 PCB 画布一样）；缩放只靠滚轮。先复位视图。
   await page.mouse.dblclick(box.left + 8, box.top + 8);
   await page.waitForTimeout(350);
   var fn0 = fitNow();
@@ -1099,18 +1099,32 @@ function check(label, ok, detail) {
     await page.mouse.move(p1.x + dx, p1.y + dy, { steps: 6 });
     await page.mouse.up({ button: 'right' });
     await page.waitForTimeout(300);
-    return canvasPx({ x: p1.x - 0.4 * fn0.s, y: p1.y });
   }
-  var rz1 = await rightDrag(0, -120);
-  allOk = check('按住右键向上拖 120px：放大（原来在焊盘外的点落进焊盘）', isPadFill(rz1), rz1.join(',')) && allOk;
+  await rightDrag(80, 0);
+  await page.mouse.click(p1.x + 80, p1.y);
+  await page.waitForTimeout(250);
+  var rn1 = await info();
+  allOk = check('按住右键向右拖 80px：画布跟着移动，点新位置命中那颗焊盘',
+    rn1.display !== 'none' && rn1.items[0] === '焊盘|A1', rn1.items.join(',')) && allOk;
+  var noZoom = await canvasPx({ x: p1.x + 80 - 0.3 * fn0.s, y: p1.y });
+  allOk = check('右键拖动不缩放（焊盘大小不变：0.3 mm 外的点仍在焊盘外）', noZoom[3] === 0, noZoom.join(',')) && allOk;
   await page.mouse.click(p1.x, p1.y);
   await page.waitForTimeout(250);
-  var rn = await info();
-  allOk = check('放大后按下点的位置仍然是那颗焊盘', rn.display !== 'none' && rn.items[0] === '焊盘|A1', rn.items.join(',')) && allOk;
-  var rz2 = await rightDrag(0, 120);
-  allOk = check('按住右键向下拖 120px：缩小回去（那个点又回到焊盘外）', rz2[3] === 0, rz2.join(',')) && allOk;
-  var rz3 = await rightDrag(120, 0);
-  allOk = check('按住右键向右拖 120px：放大', isPadFill(rz3), rz3.join(',')) && allOk;
+  var rn2 = await info();
+  allOk = check('右键拖动后旧位置不再是那颗焊盘',
+    rn2.display === 'none' || rn2.items[0] !== '焊盘|A1', rn2.items.join(',')) && allOk;
+  await rightDrag(0, -80);
+  await page.mouse.click(p1.x + 80, p1.y - 80);
+  await page.waitForTimeout(250);
+  var rn3 = await info();
+  allOk = check('按住右键向上拖 80px：画布跟着移动',
+    rn3.display !== 'none' && rn3.items[0] === '焊盘|A1', rn3.items.join(',')) && allOk;
+  // 滚轮仍然缩放
+  await page.mouse.move(p1.x + 80, p1.y - 80);
+  await page.mouse.wheel(0, -600);
+  await page.waitForTimeout(300);
+  var rn4 = await canvasPx({ x: p1.x + 80 - 0.4 * fn0.s, y: p1.y - 80 });
+  allOk = check('滚轮仍然缩放（放大后 0.4 mm 外的点落进焊盘）', isPadFill(rn4), rn4.join(',')) && allOk;
   await page.mouse.dblclick(box.left + 8, box.top + 8);
   await page.waitForTimeout(300);
 
