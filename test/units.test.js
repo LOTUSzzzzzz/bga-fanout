@@ -159,7 +159,9 @@ test('编辑输入时先把显示值换回 mm 再 setParams；没动过的格子
 });
 
 test('冲突列表：实测 gap 走 unitFormatGap（向下取整），要求走 unitFormat', () => {
-  const body = html.slice(html.indexOf('function renderConflicts'), html.indexOf('function renderConflicts') + 1400);
+  // 行文字现在由 conflictRowText 拼（renderConflicts 只负责列出来），格式化仍必须走这两个函数。
+  const body = html.slice(html.indexOf('function conflictRowText'), html.indexOf('function renderConflicts'));
+  assert.ok(body.length > 0, '找不到 conflictRowText');
   assert.ok(/unitFormatGap\(c\.gap,\s*unit\)/.test(body), 'gap 没有走 unitFormatGap');
   assert.ok(/unitFormat\(c\.required,\s*unit\)/.test(body), 'required 没有走 unitFormat');
 });
