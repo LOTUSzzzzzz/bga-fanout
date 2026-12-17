@@ -70,6 +70,9 @@ function bgaState() {
       plan: null,
       // 计划怎么来的：'array'（规则阵列）/ 'loose'（焊盘不在规则网格上，逐球避让）。
       planMode: 'array',
+      // 封装的丝印 / 装配层外框（已换算到板坐标，mm）：[{ kind: 'line'|'fill', layer, width, pts }]。
+      outline: [],
+      outlineInfo: null,
       // 最近一次 apply 写出的图元 id（自建撤销用）。null = 没有可撤销的扇出。
       lastApply: null,
       // 更早几次 apply 的清单（新的在最后）；lastApply 撤完就露出最后一条。
@@ -692,6 +695,28 @@ function bgaPickComponent(prims) {
 // 读器件 -> 读焊盘 -> 识别阵列，三步全部成功后才一次性写 st。
 // 任何一步失败都必须保持旧状态原封不动：半提交会让新器件名字配上上一颗的
 // pads / array，Task 6 再据此重算、Task 7 就会把上一颗的几何写到新名字下。
+/* 读封装的丝印 / 装配层外框（只读）：封装源文件 -> 线条、圆弧、填充，换算到板坐标。
+ * 读不到 / 解析失败都只留空数组：外框只是预览用的，不影响扇出。 */
+function bgaReadOutline(full, component) {
+  var st = bgaState();
+  st.outline = [];
+  st.outlineInfo = null;
+  try {
+    var fp = full && full.footprint;
+    var lib = (typeof eda === 'undefined') ? null : eda.lib_Footprint;
+    if (!fp || !fp.uuid || !lib || typeof lib.getDocumentSource !== 'function') { return Promise.resolve(null); }
+    return Promise.resolve(lib.getDocumentSource(fp.uuid, fp.libraryUuid)).then(function (src) {
+      var res = geoParseFootprintSource(src, component.xMil, component.yMil, component.rotation, 0.0254);
+      st.outline = res.shapes;
+      st.outlineInfo = { records: res.records, bad: res.bad, shapes: res.shapes.length, truncated: res.truncated };
+      bgaBump();
+      return st.outline;
+    }, function () { return null; });
+  } catch (e) {
+    return Promise.resolve(null);
+  }
+}
+
 function bgaLoadComponent(comp) {
   var st = bgaState();
   return bgaAsPromise(function () {
@@ -729,7 +754,9 @@ function bgaLoadComponent(comp) {
       var pads = pins.map(function (pin) {
         // 焊盘外形：["ELLIPSE" | "OVAL" | "NGON", 宽, 高]、["RECT", 宽, 高, 圆角比例]（mil）。
         var shape = isArr(pin.pad) ? pin.pad : gs(pin, 'Pad');
-        var hasShape = isArr(shape) && shape.length >= 3;
+        // POLYGON 的外形数组是 ["POLYGON", [路径]]，只有两项：单独认。
+        var isPolyShape = isArr(shape) && String(shape[0]) === 'POLYGON';
+        var hasShape = isArr(shape) && (isPolyShape || shape.length >= 3);
         var w = pin.width || pin.padWidth || 0;
         var h = pin.height || pin.padHeight || 0;
         var dia = pin.diameter || pin.padSize || pin.size || 0;
@@ -752,17 +779,34 @@ function bgaLoadComponent(comp) {
         // 宽高按外形数组投影（真机的平铺字段里没有 width / height）：
         // geoRadiusOf 的 width/2、height/2 回退否则永远打不到，
         // 矩形无 diameter 的焊盘会静默 r:0，从而跳过该盘的间距校验。
-        var sw = hasShape ? shape[1] : (w || dia);
-        var sh = hasShape ? shape[2] : (h || dia);
+        var isPoly = hasShape && String(shape[0]) === 'POLYGON';
+        var poly = null;
+        var polyW = 0;
+        var polyH = 0;
+        if (isPoly) {
+          // POLYGON：路径是板上绝对坐标（mil）。换成相对焊盘中心的点（mm），宽高取包围盒。
+          poly = geoPolyPoints(shape).map(function (q) { return [mm(q[0] - x), mm(q[1] - y)]; });
+          var pbox = poly.length ? geoPolyBBox(poly) : null;
+          polyW = pbox ? pbox.maxX - pbox.minX : 0;
+          polyH = pbox ? pbox.maxY - pbox.minY : 0;
+        }
+        var sw = isPoly ? polyW : (hasShape ? shape[1] : (w || dia));
+        var sh = isPoly ? polyH : (hasShape ? shape[2] : (h || dia));
+        // 孔：["ROUND", 直径]（mil）。没有孔就是 0。
+        var hole = pin.hole;
+        var holeDiameter = (isArr(hole) && hole.length >= 2 && typeof hole[1] === 'number') ? mm(hole[1]) : 0;
         return {
           number: String(num),
           primitiveId: (pid === undefined || pid === null) ? '' : String(pid),
           x: mm(x),
           y: mm(y),
           net: (net === undefined || net === null) ? '' : String(net),
-          width: mm(sw || w || dia),
-          height: mm(sh || h || dia),
-          r: mm(dia || w || h) / 2,
+          width: isPoly ? polyW : mm(sw || w || dia),
+          height: isPoly ? polyH : mm(sh || h || dia),
+          r: isPoly ? Math.max(polyW, polyH) / 2 : mm(dia || w || h) / 2,
+          // 多边形点（相对焊盘中心，mm；仅 POLYGON）与孔径（mm）。
+          poly: poly,
+          holeDiameter: holeDiameter,
           // 预览与顶部属性行要用的：层（1 顶层 / 2 底层 / 12 多层）、外形、圆角比例（仅矩形）、旋转角度。
           layer: (typeof layer === 'number' && isFinite(layer)) ? layer : null,
           shape: hasShape ? String(shape[0]) : '',
@@ -775,6 +819,8 @@ function bgaLoadComponent(comp) {
       // 全部成功后才提交：失败时旧 component/pads/array/netClasses 保持同源。
       st.component = component;
       st.pads = pads;
+      st.outline = [];
+      st.outlineInfo = null;
       st.array = array;
       // 焊盘不在规则网格上（两套网格错开之类）：不拒绝，改逐球避让。
       st.planMode = (array && array.reason === 'ragged-grid') ? 'loose' : 'array';
@@ -809,6 +855,7 @@ function bgaLoadComponent(comp) {
       // 几何上限也才有 pitch/padR 可算。写规则永远只由用户点按钮触发。
       bgaReadViaRule();
       try { bgaReadLayerCount().then(function () { bgaBump(); }); } catch (e) { /* 读不到层数不影响扇出 */ }
+      bgaReadOutline(full, component);
       bgaComputePlan();
       return st;
     });

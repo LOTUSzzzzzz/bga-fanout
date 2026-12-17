@@ -217,7 +217,8 @@ function newEda(cfg) {
             getState_Designator: function () { return spec.designator || ''; },
             getState_X: function () { return spec.xMil; },
             getState_Y: function () { return spec.yMil; },
-            getState_Rotation: function () { return spec.rotation; }
+            getState_Rotation: function () { return spec.rotation; },
+            footprint: spec.footprint || null
           });
         }
         if (cfg.component === null) { return Promise.resolve(null); }
@@ -225,7 +226,8 @@ function newEda(cfg) {
           getState_Designator: function () { return 'U1'; },
           getState_X: function () { return 5000; },
           getState_Y: function () { return 6000; },
-          getState_Rotation: function () { return 0; }
+          getState_Rotation: function () { return 0; },
+          footprint: cfg.footprint || null
         });
       },
       getAllPinsByPrimitiveId: function (id) {
@@ -237,6 +239,14 @@ function newEda(cfg) {
         }
         if (cfg.pinsReject) { return Promise.reject(new Error('pins read failed')); }
         return Promise.resolve(cfg.pins === undefined ? makePins() : cfg.pins);
+      }
+    },
+    // 封装源文件（丝印外框）：cfg.footprintSource 给字符串；cfg.footprintSourceReject 模拟读失败。
+    lib_Footprint: {
+      getDocumentSource: function (uuid, libUuid) {
+        calls.footprintSource = { uuid: uuid, libUuid: libUuid };
+        if (cfg.footprintSourceReject) { return Promise.reject(new Error('footprint source read failed')); }
+        return Promise.resolve(cfg.footprintSource === undefined ? '' : cfg.footprintSource);
       }
     }
   };
@@ -2830,6 +2840,51 @@ async function main() {
     await settle();
     assert.strictEqual(fake.calls.vias.length, 200);
     assert.deepStrictEqual(fake.calls.vias.slice(100).map(function (v) { return JSON.stringify(v); }), before);
+  });
+
+  await test('POLYGON 焊盘：带多边形点，宽高取包围盒；通孔焊盘带孔径', async function () {
+    const { ctx, fake } = load({ frame: 'show', pins: [
+      { padNumber: 'A3', x: 550, y: -712.1, layer: 1, net: 'N1',
+        pad: ['POLYGON', [541.5181, -709.2682, 'L', 544.35, -706.44, 541.52, -709.27, 544.3481, -706.4381,
+          'ARC', -179.9841, 555.6618, -717.7518, 'L', 555.66, -717.75, 552.83, -720.58, 552.8318, -720.5818,
+          'ARC', -179.9841, 541.5181, -709.2682]] },
+      { padNumber: 'A4', x: 0, y: 0, layer: 12, net: '', pad: ['ELLIPSE', 159, 159], hole: ['ROUND', 159] },
+      { padNumber: 'A5', x: 100, y: 0, layer: 1, net: 'N2', pad: ['OVAL', 12, 18] }
+    ] });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    const pads = fake.eda.__bgaFanout.pads;
+    const a3 = pads.filter(function (p) { return p.number === 'A3'; })[0];
+    assert.strictEqual(a3.shape, 'POLYGON');
+    assert.ok(a3.poly && a3.poly.length > 10, 'poly=' + (a3.poly ? a3.poly.length : null));
+    assert.ok(Math.abs(a3.poly[0][0] - (541.5181 - 550) * MIL2MM) < 1e-9, JSON.stringify(a3.poly[0]));
+    assert.ok(a3.width > 0.3 && a3.width < 0.6 && a3.height > 0.3 && a3.height < 0.6, a3.width + ' x ' + a3.height);
+    const a4 = pads.filter(function (p) { return p.number === 'A4'; })[0];
+    assert.ok(Math.abs(a4.holeDiameter - 159 * MIL2MM) < 1e-9, 'hole=' + a4.holeDiameter);
+    const a5 = pads.filter(function (p) { return p.number === 'A5'; })[0];
+    assert.strictEqual(a5.poly, null);
+    assert.strictEqual(a5.holeDiameter, 0);
+  });
+
+  await test('读封装外框：st.outline 是换算到板坐标的线条；读不到时为空数组', async function () {
+    const src = '{"type":"POLY","ticket":1,"id":"a"}||{"layerId":3,"width":6,"path":[0,0,"L",100,0]}|\n';
+    const withFp = load({ frame: 'show', pins: makeGridPins(3), footprint: { libraryUuid: 'L', uuid: 'F' }, footprintSource: src });
+    await withFp.ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    await settle();
+    const st = withFp.fake.eda.__bgaFanout;
+    assert.strictEqual(st.outline.length, 1, JSON.stringify(st.outlineInfo));
+    // 假器件在 (5000, 6000) mil、旋转 0
+    assert.ok(Math.abs(st.outline[0].pts[0][0] - 5000 * MIL2MM) < 1e-9 && Math.abs(st.outline[0].pts[0][1] - 6000 * MIL2MM) < 1e-9,
+      JSON.stringify(st.outline[0].pts[0]));
+    assert.strictEqual(withFp.fake.calls.footprintSource.uuid, 'F');
+    assert.strictEqual(withFp.fake.calls.footprintSource.libUuid, 'L');
+    const noFp = load({ frame: 'show', pins: makeGridPins(3) });
+    await noFp.ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    await settle();
+    assert.strictEqual(noFp.fake.eda.__bgaFanout.outline.length, 0);
+    const reject = load({ frame: 'show', pins: makeGridPins(3), footprint: { libraryUuid: 'L', uuid: 'F' }, footprintSourceReject: true });
+    await reject.ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    await settle();
+    assert.strictEqual(reject.fake.eda.__bgaFanout.outline.length, 0, '读失败不影响扇出');
   });
 
   await test('bgaRuleCeiling：给了 Y 间距就按矩形阵算（对角线与较窄方向取小）', function () {
