@@ -1314,4 +1314,54 @@ test('紧焊盘的孔尺寸：当前尺寸够用 -> ok；不够 -> 改用最小�
   assert.ok(clr.reason.indexOf('间隙') >= 0, clr.reason);
 });
 
+console.log('\ngeoPolyPoints / geoParseFootprintSource（真实外形）');
+
+// CPU1 板上 A3 焊盘的真实路径（mil，绝对坐标）：两端半圆的长圆形
+const BOARD_PATH = ["POLYGON", [541.5181, -709.2682, "L", 544.35, -706.44, 541.52, -709.27, 544.3481, -706.4381,
+  "ARC", -179.9841, 555.6618, -717.7518, "L", 555.66, -717.75, 552.83, -720.58, 552.8318, -720.5818,
+  "ARC", -179.9841, 541.5181, -709.2682]];
+
+test('geoPolyPoints：直线按点连，圆弧采样成折线，首尾闭合', () => {
+  const pts = g.geoPolyPoints(BOARD_PATH);
+  assert.deepStrictEqual(pts[0], [541.5181, -709.2682]);
+  assert.deepStrictEqual(pts[pts.length - 1], [541.5181, -709.2682]);
+  assert.strictEqual(pts.length, 1 + 3 + 18 + 3 + 18, 'pts=' + pts.length);
+  const bb = g.geoPolyBBox(pts);
+  assert.ok(bb.maxX - bb.minX > 13 && bb.maxX - bb.minX < 20 && bb.maxY - bb.minY > 13 && bb.maxY - bb.minY < 20, JSON.stringify(bb));
+  // 第一段半圆上的点（索引 4..21）到弦中点的距离都是 8 mil
+  const mx = (544.3481 + 555.6618) / 2;
+  const my = (-706.4381 - 717.7518) / 2;
+  for (let i = 4; i < 22; i++) {
+    assert.ok(Math.abs(Math.hypot(pts[i][0] - mx, pts[i][1] - my) - 8) < 0.01, 'i=' + i + ' ' + JSON.stringify(pts[i]));
+  }
+});
+
+test('geoPolyPoints：封装源文件里的 path（没有 POLYGON 前缀）与非法输入', () => {
+  assert.deepStrictEqual(g.geoPolyPoints([-1439.4, -1104.5, "L", -1870, -1535.1]), [[-1439.4, -1104.5], [-1870, -1535.1]]);
+  assert.deepStrictEqual(g.geoPolyPoints(null), []);
+  assert.deepStrictEqual(g.geoPolyPoints(["POLYGON", []]), []);
+});
+
+test('geoParseFootprintSource：取丝印 / 装配层的线条与填充，并换算到板坐标', () => {
+  const src = [
+    '{"type":"POLY","ticket":1,"id":"a"}||{"layerId":3,"width":6,"path":[-1439.4,-1104.5,"L",-1870,-1535.1]}|',
+    '{"type":"POLY","ticket":2,"id":"b"}||{"layerId":1,"width":6,"path":[0,0,"L",10,0]}|',
+    '{"type":"FILL","ticket":3,"id":"c"}||{"layerId":3,"width":0.2,"path":[[-1470,1035,"L",-1270,1035,-1470,835,-1470,1035]]}|',
+    '{"type":"STRING","ticket":4,"id":"d"}||{"layerId":3,"x":1,"y":2,"text":"BD"}|',
+    '坏记录||{'
+  ].join('\n');
+  // 器件在 (1245, 60) mil、旋转 90°：(x, y) -> (-y + 1245, x + 60)
+  const r = g.geoParseFootprintSource(src, 1245, 60, 90, 0.0254);
+  assert.strictEqual(r.bad, 1);
+  assert.strictEqual(r.shapes.length, 2, '铜层的线与文字都不取');
+  assert.strictEqual(r.shapes[0].kind, 'line');
+  assert.strictEqual(r.shapes[0].layer, 3);
+  assert.ok(Math.abs(r.shapes[0].width - 6 * 0.0254) < 1e-12);
+  assert.ok(Math.abs(r.shapes[0].pts[0][0] - (1104.5 + 1245) * 0.0254) < 1e-9, JSON.stringify(r.shapes[0].pts[0]));
+  assert.ok(Math.abs(r.shapes[0].pts[0][1] - (-1439.4 + 60) * 0.0254) < 1e-9);
+  assert.strictEqual(r.shapes[1].kind, 'fill');
+  assert.strictEqual(r.shapes[1].pts.length, 4);
+  assert.deepStrictEqual(g.geoParseFootprintSource('', 0, 0, 0, 0.0254).shapes, []);
+});
+
 console.log('\n' + passed + ' passed');

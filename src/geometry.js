@@ -1123,6 +1123,134 @@ function geoPlan(pads, opts) {
   return { items: items, conflicts: conflicts, skipped: skipped, tightCount: 0, tightOver: 0 };
 }
 
+/* ---------------- 真实外形：多边形路径与封装源文件 ---------------- */
+
+// 圆弧（起点、终点、扫掠角，度）上的点：不含起点、含终点。
+// 圆心在弦的中垂线上：d = (c/2) / tan(θ/2)，逆时针（θ > 0）时在弦的左侧。
+function geoArcPoints(sx, sy, ex, ey, sweepDeg) {
+  var th = sweepDeg * Math.PI / 180;
+  var dx = ex - sx;
+  var dy = ey - sy;
+  var c = Math.sqrt(dx * dx + dy * dy);
+  if (!(c > 0) || !isFinite(th) || Math.abs(Math.sin(th / 2)) < 1e-9) { return [[ex, ey]]; }
+  var r = c / (2 * Math.sin(Math.abs(th) / 2));
+  var d = (c / 2) / Math.tan(th / 2);
+  var cx = (sx + ex) / 2 - (dy / c) * d;
+  var cy = (sy + ey) / 2 + (dx / c) * d;
+  var a0 = Math.atan2(sy - cy, sx - cx);
+  var steps = Math.max(4, Math.ceil(Math.abs(th) / (Math.PI / 18)));   // 每 10° 一段
+  var out = [];
+  for (var k = 1; k < steps; k++) {
+    var a = a0 + th * k / steps;
+    out.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+  }
+  out.push([ex, ey]);   // 终点用原值，不带浮点误差
+  return out;
+}
+
+// 路径 -> 折线点。两种写法都认：板上焊盘的 ["POLYGON", [ … ]]，封装源文件里的 [x0, y0, "L", …]。
+// "L" 后面跟若干个点（直到下一个命令）；"ARC" 后面是 扫掠角、终点。
+function geoPolyPoints(path) {
+  var out = [];
+  if (!path || typeof path !== 'object') { return out; }
+  var t = (path[0] === 'POLYGON' && Array.isArray(path[1])) ? path[1] : path;
+  var n = t.length;
+  // 起点：多数写法是 [x0, y0, "L", …]；也容忍前面多一个命令字 [cmd, x0, y0, …]。
+  var cur;
+  var i;
+  if (typeof t[0] === 'number' && typeof t[1] === 'number') { cur = [t[0], t[1]]; i = 2; }
+  else if (typeof t[1] === 'number' && typeof t[2] === 'number') { cur = [t[1], t[2]]; i = 3; }
+  else { return out; }
+  out.push(cur);
+  while (i < n) {
+    var cmd = t[i];
+    if (cmd === 'L') {
+      i++;
+      while (i + 1 < n && typeof t[i] === 'number' && typeof t[i + 1] === 'number') {
+        cur = [t[i], t[i + 1]];
+        out.push(cur);
+        i += 2;
+      }
+    } else if (cmd === 'ARC') {
+      var ang = t[i + 1];
+      var ex = t[i + 2];
+      var ey = t[i + 3];
+      if (typeof ang === 'number' && typeof ex === 'number' && typeof ey === 'number') {
+        var arc = geoArcPoints(cur[0], cur[1], ex, ey, ang);
+        for (var k = 0; k < arc.length; k++) { out.push(arc[k]); }
+        cur = [ex, ey];
+      }
+      i += 4;
+    } else {
+      i++;
+    }
+  }
+  return out;
+}
+
+function geoPolyBBox(pts) {
+  var b = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity };
+  for (var i = 0; i < (pts ? pts.length : 0); i++) {
+    var x = pts[i][0];
+    var y = pts[i][1];
+    if (x < b.minX) { b.minX = x; }
+    if (x > b.maxX) { b.maxX = x; }
+    if (y < b.minY) { b.minY = y; }
+    if (y > b.maxY) { b.maxY = y; }
+  }
+  return b;
+}
+
+/* 封装源文件 -> 外框图形（已换算到板坐标，mm）。
+ * 记录格式：header||payload| ，记录之间是 "|" + 换行；payload 的字符串里可能有单个 "|"，
+ * 所以按 "|\n" 切记录、头与体按第一个 "||" 切。
+ * 只取顶层 / 底层丝印（层 3 / 4）与装配层（层 9 / 10）的 POLY（线条 / 圆弧）与 FILL（填充）。
+ * 换算：板坐标 = 旋转(rotDeg)·封装坐标 + (cx, cy)，再乘 mmPerUnit。 */
+function geoParseFootprintSource(src, cx, cy, rotDeg, mmPerUnit) {
+  var out = { shapes: [], records: 0, bad: 0, truncated: false };
+  if (typeof src !== 'string' || !src) { return out; }
+  var rad = (typeof rotDeg === 'number' && isFinite(rotDeg) ? rotDeg : 0) * Math.PI / 180;
+  var cos = Math.cos(rad);
+  var sin = Math.sin(rad);
+  var k = (typeof mmPerUnit === 'number' && mmPerUnit > 0) ? mmPerUnit : 0.0254;
+  var ox = (typeof cx === 'number' && isFinite(cx)) ? cx : 0;
+  var oy = (typeof cy === 'number' && isFinite(cy)) ? cy : 0;
+  function tf(p) { return [(p[0] * cos - p[1] * sin + ox) * k, (p[0] * sin + p[1] * cos + oy) * k]; }
+  var recs = src.split(/\|\r?\n/);
+  for (var i = 0; i < recs.length; i++) {
+    var rec = recs[i];
+    var j = rec.indexOf('||');
+    if (j < 0) { continue; }
+    var head;
+    var body;
+    try {
+      head = JSON.parse(rec.slice(0, j));
+      body = JSON.parse(rec.slice(j + 2).replace(/\|$/, ''));
+    } catch (e) {
+      out.bad++;
+      continue;
+    }
+    if (!head || !body) { continue; }
+    out.records++;
+    var layer = body.layerId;
+    if (layer !== 3 && layer !== 4 && layer !== 9 && layer !== 10) { continue; }
+    if (head.type === 'POLY') {
+      var pts = geoPolyPoints(body.path).map(tf);
+      if (pts.length >= 2) {
+        out.shapes.push({ kind: 'line', layer: layer, width: (typeof body.width === 'number' ? body.width : 0) * k, pts: pts });
+      }
+    } else if (head.type === 'FILL') {
+      var contours = Array.isArray(body.path) ? body.path : [];
+      for (var c = 0; c < contours.length; c++) {
+        var cp = geoPolyPoints(contours[c]).map(tf);
+        if (cp.length >= 3) { out.shapes.push({ kind: 'fill', layer: layer, width: 0, pts: cp }); }
+      }
+    }
+    if (out.shapes.length >= 2000) { out.truncated = true; break; }
+  }
+  return out;
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     GEO_DIRS: GEO_DIRS,
@@ -1156,6 +1284,10 @@ if (typeof module !== 'undefined' && module.exports) {
     geoTightFlags: geoTightFlags,
     geoTightVia: geoTightVia,
     geoDistanceSegmentSegment: geoDistanceSegmentSegment,
-    geoPlanLoose: geoPlanLoose
+    geoPlanLoose: geoPlanLoose,
+    geoArcPoints: geoArcPoints,
+    geoPolyPoints: geoPolyPoints,
+    geoPolyBBox: geoPolyBBox,
+    geoParseFootprintSource: geoParseFootprintSource
   };
 }
