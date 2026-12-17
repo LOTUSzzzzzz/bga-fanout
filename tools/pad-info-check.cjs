@@ -14,6 +14,7 @@
  *   K. 紧焊盘确认对话框（应用先问沙箱）；预览里紧焊盘的孔为橙色
  *   M. 真实外形（多边形焊盘、孔、丝印外框）与缩放（滚轮 / 拖动 / 双击复位）
  *   L. 冲突列表全部列出；固定在列表上方的搜索框（编号 / 网络 / 原因）
+ *   N. 丝印文字、读外框的转圈、右键拖动缩放、画布不弹右键菜单
  * 任一断言失败 exitCode = 1；PADINFO_SHOT=1 时把截图存到系统临时目录。
  *
  * 运行：node tools\pad-info-check.cjs
@@ -1036,6 +1037,82 @@ function check(label, ok, detail) {
     st.plan.conflicts = [];
     st.revision++;
   });
+
+  console.log('\n=== N. 丝印文字、加载转圈、右键拖动缩放 ===');
+  // 文字锚点放在第一排焊盘上面（y=0.42），字高 0.3 mm，往上画到 0.72 mm：这块区域里不该有别的丝印色像素
+  var nText = { layer: 3, x: -0.2, y: 0.42, angle: 0, text: 'MMMMMMMM', size: 0.3, bold: true, italic: false,
+    origin: 'LEFT_BOTTOM', reverse: false, mirror: false, family: '' };
+  async function silkPixels(texts) {
+    await page.evaluate(function (t) {
+      var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+      st.outlineTexts = t;
+      st.outlineLoading = true;
+      st.revision++;
+    }, texts);
+    await page.waitForTimeout(400);
+    var fn = fitNow();
+    var a = at(fn, -0.25, 0.74);
+    var b = at(fn, 1.6, 0.40);
+    return page.evaluate(function (r) {
+      var cv = document.querySelector('#cv');
+      var cr = cv.getBoundingClientRect();
+      var x0 = Math.max(0, Math.round(r.x - cr.left));
+      var y0 = Math.max(0, Math.round(r.y - cr.top));
+      var x1 = Math.min(cv.width, Math.round(r.x + r.w - cr.left));
+      var y1 = Math.min(cv.height, Math.round(r.y + r.h - cr.top));
+      var d = cv.getContext('2d').getImageData(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0)).data;
+      var n = 0;
+      for (var i = 0; i < d.length; i += 4) {
+        if (Math.abs(d[i] - 181) <= 12 && Math.abs(d[i + 1] - 154) <= 12 && d[i + 2] <= 12 && d[i + 3] === 255) { n++; }
+      }
+      return n;
+    }, { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y });
+  }
+  var silkNone = await silkPixels([]);
+  var silkText = await silkPixels([nText]);
+  allOk = check('丝印文字画出来了（这块区域没有文字时是 0 个丝印色像素，有文字时明显多于 0）',
+    silkNone === 0 && silkText > 100, 'none=' + silkNone + ' text=' + silkText) && allOk;
+  var spinOn = await page.evaluate(function () { return getComputedStyle(document.querySelector('#cvLoading')).display; });
+  await page.evaluate(function () {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    st.outlineTexts = [];
+    st.outlineLoading = false;
+    st.revision++;
+  });
+  await page.waitForTimeout(400);
+  var spinOff = await page.evaluate(function () { return getComputedStyle(document.querySelector('#cvLoading')).display; });
+  allOk = check('读外框时显示转圈，读完隐藏', spinOn === 'flex' && spinOff === 'none', 'on=' + spinOn + ' off=' + spinOff) && allOk;
+  var ctxMenu = await page.evaluate(function () {
+    var cv = document.querySelector('#cv');
+    return cv.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  });
+  allOk = check('画布上不弹右键菜单（contextmenu 被阻止）', ctxMenu === false, String(ctxMenu)) && allOk;
+
+  // 右键拖动缩放：先复位视图
+  await page.mouse.dblclick(box.left + 8, box.top + 8);
+  await page.waitForTimeout(350);
+  var fn0 = fitNow();
+  var p1 = at(fn0, st.pads[0].x, st.pads[0].y);
+  async function rightDrag(dx, dy) {
+    await page.mouse.move(p1.x, p1.y);
+    await page.mouse.down({ button: 'right' });
+    await page.mouse.move(p1.x + dx, p1.y + dy, { steps: 6 });
+    await page.mouse.up({ button: 'right' });
+    await page.waitForTimeout(300);
+    return canvasPx({ x: p1.x - 0.4 * fn0.s, y: p1.y });
+  }
+  var rz1 = await rightDrag(0, -120);
+  allOk = check('按住右键向上拖 120px：放大（原来在焊盘外的点落进焊盘）', isPadFill(rz1), rz1.join(',')) && allOk;
+  await page.mouse.click(p1.x, p1.y);
+  await page.waitForTimeout(250);
+  var rn = await info();
+  allOk = check('放大后按下点的位置仍然是那颗焊盘', rn.display !== 'none' && rn.items[0] === '焊盘|A1', rn.items.join(',')) && allOk;
+  var rz2 = await rightDrag(0, 120);
+  allOk = check('按住右键向下拖 120px：缩小回去（那个点又回到焊盘外）', rz2[3] === 0, rz2.join(',')) && allOk;
+  var rz3 = await rightDrag(120, 0);
+  allOk = check('按住右键向右拖 120px：放大', isPadFill(rz3), rz3.join(',')) && allOk;
+  await page.mouse.dblclick(box.left + 8, box.top + 8);
+  await page.waitForTimeout(300);
 
   await browser.close();
   console.log('\n' + (allOk ? 'ALL PASS' : 'SOME CHECKS FAILED'));

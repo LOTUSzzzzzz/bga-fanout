@@ -71,6 +71,11 @@
   /* 搜索框那一栏固定在冲突列表上方：列表自己滚动，栏不动。有冲突才显示。 */
   #conflictBar { display: none; align-items: center; gap: 8px; padding: 4px 12px; border-top: 1px solid #d0d7de; background: #ffffff; font-size: 12px; color: #57606a; }
   #conflictBar.on { display: flex; }
+  /* 读封装外框时的转圈：浮在画布右上角，不挡焊盘。 */
+  #cvLoading { position: absolute; top: 8px; right: 8px; display: none; align-items: center; gap: 6px; padding: 4px 8px; font-size: 12px; color: #57606a; background: rgba(255, 255, 255, .92); border: 1px solid #d0d7de; border-radius: 4px; z-index: 5; }
+  #cvLoading.on { display: flex; }
+  #cvLoading .spin { width: 12px; height: 12px; border: 2px solid #d0d7de; border-top-color: #1f6feb; border-radius: 50%; animation: bgaSpin .8s linear infinite; }
+  @keyframes bgaSpin { to { transform: rotate(360deg); } }
   #conflictSearch { flex: 0 1 320px; height: 22px; font-size: 12px; padding: 1px 6px; }
   #conflicts { max-height: 120px; overflow-y: auto; border-top: 1px solid #d0d7de; padding: 6px 12px; font-size: 12px; color: #b42318; background: #ffffff; }
   #conflicts div { padding: 2px 0; }
@@ -313,6 +318,7 @@
     <div id="canvasWrap">
       <canvas id="cv"></canvas>
       <div id="empty">请点「选择器件」，然后在画布上点击目标 BGA</div>
+      <div id="cvLoading"><span class="spin"></span>正在读取封装外框…</div>
     </div>
   </div>
   <div id="blindDlg" class="overlay" style="display:none">
@@ -420,6 +426,7 @@
    'blindGenBtn', 'blindDlg', 'blindDlgSub', 'blindDlgList', 'blindDlgCancel', 'blindDlgWrite',
    'netSortPad', 'netSortNet',
    'tightDlg', 'tightDlgTitle', 'tightDlgSub', 'tightDlgList', 'tightDlgRule', 'tightCancel', 'tightSkip', 'tightBlind',
+   'cvLoading',
    'blindModeAll', 'blindModeAdjacent'
   ].forEach(function (id) { el[id] = document.getElementById(id); });
 
@@ -1422,7 +1429,8 @@
   // 视图：叠在"适应窗口"上的缩放与平移。滚轮缩放、拖动平移、双击空白复位；换器件也复位。
   var view = { zoom: 1, panX: 0, panY: 0 };
   var viewCompId = null;
-  var drag = null;            // 拖动中：{ x, y, moved }
+  var drag = null;            // 左键拖动平移中：{ x, y, moved }
+  var rdrag = null;           // 右键拖动缩放中：{ x, y, cx, cy, cum }
   var suppressClick = false;  // 刚拖动完：吞掉随后的那次 click
   function resetView() { view.zoom = 1; view.panX = 0; view.panY = 0; }
   var selectedPad = null;   // 选中的焊盘号（字符串）；点空白 / 换器件就清掉
@@ -1591,6 +1599,23 @@
         ctx.lineJoin = 'round';
         ctx.stroke();
       }
+    });
+
+    // 丝印 / 装配层的文字：锚点 + 角度（已含器件旋转），reverse / mirror 按数据来。
+    (st.outlineTexts || []).forEach(function (t) {
+      if (!t.text) { return; }
+      ctx.save();
+      ctx.translate(tx(t.x), ty(t.y));
+      ctx.rotate(-(t.angle || 0) * Math.PI / 180);
+      if (t.reverse) { ctx.scale(-1, 1); }
+      if (t.mirror) { ctx.scale(1, -1); }
+      ctx.font = (t.bold ? 'bold ' : '') + (t.italic ? 'italic ' : '') + Math.max(4, (t.size || 0.5) * s) + 'px ' +
+        (t.family ? '"' + t.family + '", ' : '') + '"Microsoft YaHei", system-ui, sans-serif';
+      ctx.textAlign = (t.origin && t.origin.indexOf('RIGHT') >= 0) ? 'right' : 'left';
+      ctx.textBaseline = (t.origin && t.origin.indexOf('TOP') >= 0) ? 'top' : 'bottom';
+      ctx.fillStyle = (t.layer === 3 || t.layer === 4) ? OUTLINE_SILK : OUTLINE_ASSY;
+      ctx.fillText(t.text, 0, 0);
+      ctx.restore();
     });
 
     st.pads.forEach(function (p) {
@@ -1881,12 +1906,27 @@
     var pos = canvasEventPos(ev);
     zoomAt(pos.x, pos.y, Math.exp(-(ev.deltaY || 0) * 0.0015));
   }, { passive: false });
+  el.cv.addEventListener('contextmenu', function (ev) { ev.preventDefault(); });
   el.cv.addEventListener('mousedown', function (ev) {
+    if (ev.button === 2) {
+      // 右键按下：之后拖动就是缩放，中心固定在按下时的位置。
+      var rp = canvasEventPos(ev);
+      rdrag = { x: ev.clientX, y: ev.clientY, cx: rp.x, cy: rp.y, cum: 1 };
+      ev.preventDefault();
+      return;
+    }
     if (ev.button !== 0) { return; }
     drag = { x: ev.clientX, y: ev.clientY, moved: false };
     suppressClick = false;
   });
   el.cv.addEventListener('mousemove', function (ev) {
+    if (rdrag) {
+      // 向上 / 向右拖放大，向下 / 向左拖缩小；倍率按累计位移算。
+      var cum = Math.exp(((ev.clientX - rdrag.x) - (ev.clientY - rdrag.y)) * 0.005);
+      zoomAt(rdrag.cx, rdrag.cy, cum / rdrag.cum);
+      rdrag.cum = cum;
+      return;
+    }
     if (!drag) { return; }
     var dx = ev.clientX - drag.x;
     var dy = ev.clientY - drag.y;
@@ -1899,6 +1939,7 @@
     draw(state());
   });
   function endDrag() {
+    rdrag = null;
     if (!drag) { return; }
     suppressClick = drag.moved;
     drag = null;
@@ -2076,6 +2117,7 @@
     el.pSkipNC.checked = params.skipNC !== false;
     el.pAllowSkip.checked = !!params.allowSkipConflict;
 
+    el.cvLoading.className = (st && st.outlineLoading) ? 'on' : '';
     renderRule(st);
     renderPlanWarn(st);
 
