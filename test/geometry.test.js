@@ -116,6 +116,23 @@ test('电源网络（词在任意边界）', () => {
   });
 });
 
+test('带"+"前缀的电源轨 / 地（CPU1 的 +VCCCORE 这类网络名）', () => {
+  ['+VCC', '+VCCCORE', '+VCCGT', '+VCCIN_AUX_CPU', '+VCC1P05_PROC', '+VCC1P8_PROC',
+   '+VCCIN_AUX_FLTR', '+VCCIN_AUX_EDGECAP', '+VDD2_EDGECAP', '++VCC', '+3V3'].forEach((n) => {
+    assert.strictEqual(g.geoClassifyNet(n), 'power', n);
+  });
+  ['+GND', '+GND_CORE', '+VSS'].forEach((n) => {
+    assert.strictEqual(g.geoClassifyNet(n), 'ground', n);
+  });
+  // 带"+"的信号提示词仍然优先：引用电源名的信号不能判成电源。
+  ['+VCC_EN2', '+GND_SENSE', '+VDD_PG', '+VCC_MON'].forEach((n) => {
+    assert.strictEqual(g.geoClassifyNet(n), 'signal', n);
+  });
+  // 只有"+"或"+ 空格"：没有可判的词，按信号处理，不算空网络。
+  assert.strictEqual(g.geoClassifyNet('+'), 'signal');
+  assert.strictEqual(g.geoClassifyNet('++'), 'signal');
+});
+
 test('信号提示词优先（前缀、后缀、带数字都算）', () => {
   ['VBUS_DET_P', 'GND_SENSE_MON', '1V8_EN', 'EN_VDD', 'PG_VDD', 'INT_VDD',
    'VCC_EN2', 'P3V3_EN2', 'VDD_MON', 'VCC_PG'].forEach((n) => {

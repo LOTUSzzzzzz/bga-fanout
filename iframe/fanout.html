@@ -102,7 +102,7 @@
   #netList .grp { position: sticky; top: 0; background: #ffffff; color: #57606a; margin-top: 6px; padding: 2px 0; display: flex; gap: 6px; border-bottom: 1px solid #eaeef2; }
   #netList .grp .grp-sel { margin-left: auto; color: #8c959f; }
   /* 网络清单是一张表：勾选 | 焊盘编号 | 网络 | 过孔 | 盲埋孔层。表头与行用同一套列宽。 */
-  #netList .netHead, #netList .netRow { display: grid; grid-template-columns: 20px 70px minmax(0, 1fr) 64px 120px; gap: 4px; align-items: center; }
+  #netList .netHead, #netList .netRow, #netList .padRow { display: grid; grid-template-columns: 20px 70px minmax(0, 1fr) 64px 120px; gap: 4px; align-items: center; }
   #netList .netHead { position: sticky; top: 0; z-index: 2; background: #ffffff; color: #57606a; font-size: 11px; padding: 2px 0; border-bottom: 1px solid #d0d7de; }
   /* 行是 div 不是 label：点行只高亮这个网络的焊盘，不会顺手把勾选框切换掉。 */
   /* scroll-margin：点焊盘后把对应行滚进可视区时，留出吸顶表头与分组标题的位置，行不会藏在它们下面。 */
@@ -111,6 +111,9 @@
   #netList .netRow input { width: 16px; height: 16px; margin: 0; }
   #netList .netRow .pn { color: #57606a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #netList .netRow .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* 电源 / 地 / 无网络：网络行下面每颗焊盘一行，只显示信息（焊盘编号、网络），列宽与网络行对齐。 */
+  #netList .padRow { padding: 1px 0; color: #8c959f; font-size: 12px; }
+  #netList .padRow .pn, #netList .padRow .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #side .netRow select { width: 100%; padding: 1px 2px; font-size: 11px; height: 20px; }
   #netList .emptyList { color: #8c959f; padding: 6px 2px; }
   /* 按网络选过孔类型：盲埋孔规则下拉、批量按钮、每行的类型下拉。 */
@@ -608,6 +611,11 @@
     return sa < sb ? -1 : (sa > sb ? 1 : 0);
   }
 
+  /* 焊盘编号（空值归一成空串）。 */
+  function padNumberOf(p) {
+    return (p.number === undefined || p.number === null) ? '' : String(p.number);
+  }
+
   function groupNets(st) {
     var groups = { signal: [], power: [], ground: [], none: [] };
     var byNet = {};
@@ -616,18 +624,20 @@
       var net = netOf(p);
       if (!Object.prototype.hasOwnProperty.call(byNet, net)) {
         var cls = (st.netClasses && st.netClasses[net]) ? st.netClasses[net] : 'signal';
-        var g = { net: net, count: 0, numbers: [], idx: order++ };
+        var g = { net: net, count: 0, numbers: [], pads: [], idx: order++ };
         byNet[net] = g;
         (groups[cls] || groups.signal).push(g);
       }
       byNet[net].count++;
-      var num = (p.number === undefined || p.number === null) ? '' : String(p.number);
+      byNet[net].pads.push(p);
+      var num = padNumberOf(p);
       if (num) { byNet[net].numbers.push(num); }
     });
     // 每组内按焊盘编号排（自然序）：行的位置取这个网络最小的编号；同一网络的编号也排好。
     for (var k in byNet) {
       if (!Object.prototype.hasOwnProperty.call(byNet, k)) { continue; }
       byNet[k].numbers.sort(padNumCmp);
+      byNet[k].pads.sort(function (a, b) { return padNumCmp(padNumberOf(a), padNumberOf(b)); });
       byNet[k].sortKey = byNet[k].numbers.length ? byNet[k].numbers[0] : '';
     }
     CLASS_ORDER.forEach(function (cls) {
@@ -710,9 +720,15 @@
       });
       html += '<div class="grp">' + CLASS_LABEL[cls] + ' · ' + all.length + ' 网 / ' + balls + ' 球' +
               '<span class="grp-sel">已选 ' + picked + '</span></div>';
+      var expand = cls !== 'signal';   // 电源 / 地 / 无网络：网络行下面每颗焊盘一行
       list.forEach(function (g) {
         var isBlind = types[g.net] === 'blind';
         var nums = g.numbers.join(', ');
+        var netAttr = encodeURIComponent(g.net);
+        var netText = esc(g.net || '(未连接)');
+        // 展开的组：焊盘编号列只写颗数（每颗焊盘在下面各占一行）；信号网络照旧列出编号。
+        var pnText = expand ? (g.count + ' 颗') : esc(nums);
+        var pnTitle = expand ? '这一组的每颗焊盘都列在下面' : esc(nums);
         // 盲埋孔层：自己选过的那条优先，否则默认规则；通孔行停在「通孔」。
         // 这一栏在通孔行也能点：选一层就把这个网络改成盲埋孔并用那条规则。
         var cur = isBlind ? (perNet[g.net] || st.blindRuleName || '') : '';
@@ -721,16 +737,26 @@
           optHtml += '<option value="' + esc(rules[oi].name) + '"' + (rules[oi].name === cur ? ' selected' : '') + '>' +
             esc(ruleOptionText(rules[oi])) + '</option>';
         }
-        html += '<div class="netRow' + (g.net === rowNet ? ' on' : '') + '" data-net="' + encodeURIComponent(g.net) + '">' +
-                '<input type="checkbox" data-net="' + encodeURIComponent(g.net) + '" title="勾选 / 取消这个网络"' +
+        html += '<div class="netRow' + (g.net === rowNet ? ' on' : '') + '" data-net="' + netAttr + '">' +
+                '<input type="checkbox" data-net="' + netAttr + '" title="勾选 / 取消这个网络"' +
                 (allowed[g.net] === true ? ' checked' : '') + '>' +
-                '<span class="pn" title="' + esc(nums) + '">' + esc(nums) + '</span>' +
-                '<span class="nm" title="' + esc(g.net || '(未连接)') + '">' + esc(g.net || '(未连接)') + '</span>' +
-                '<select class="vt" data-net="' + encodeURIComponent(g.net) + '"' + (canAct ? '' : ' disabled') + '>' +
+                '<span class="pn" title="' + pnTitle + '">' + pnText + '</span>' +
+                '<span class="nm" title="' + netText + '">' + netText + '</span>' +
+                '<select class="vt" data-net="' + netAttr + '"' + (canAct ? '' : ' disabled') + '>' +
                 '<option value="through"' + (isBlind ? '' : ' selected') + '>通孔</option>' +
                 '<option value="blind"' + (isBlind ? ' selected' : '') + '>盲埋孔</option></select>' +
-                '<select class="vr" data-net="' + encodeURIComponent(g.net) + '"' +
+                '<select class="vr" data-net="' + netAttr + '"' +
                 ((rules.length && canSetRule) ? '' : ' disabled') + '>' + optHtml + '</select></div>';
+        if (expand) {
+          // 只显示信息：没有勾选框和下拉；有网络的显示网络名，没网络的只有焊盘编号。
+          for (var pi = 0; pi < g.pads.length; pi++) {
+            var pnum = padNumberOf(g.pads[pi]);
+            html += '<div class="padRow" data-net="' + netAttr + '"><span></span>' +
+                    '<span class="pn"' + (pnum ? '' : ' title="这个焊盘没有编号"') + '>' +
+                    esc(pnum || '（无编号）') + '</span>' +
+                    '<span class="nm">' + esc(g.net) + '</span></div>';
+          }
+        }
       });
     });
     el.netList.innerHTML = html || '<div class="emptyList">' + (st.pads && st.pads.length ? '无网络' : '等待读取器件…') + '</div>';

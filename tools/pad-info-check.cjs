@@ -10,6 +10,7 @@
  *   G. 点预览里的焊盘：左边对应的网络行高亮，靠后的行自动滚进可视区；其他焊盘不亮
  *   O. 同名焊盘：只选中被点的那一颗
  *   P. 点焊盘 / 点网络行不重建网络树与冲突列表（只切换行的高亮、属性行与画布）
+ *   Q. 电源 / 地 / 无网络的焊盘展开成每领一行（只显示信息）；信号网络不展开
  *   H. 网络行按焊盘编号排序（打乱焊盘顺序也不变）
  *   I. 「按焊盘编号排序」「按网络名称排序」两个按钮
  *   J. 参数列与网络树各自滚动；树上面的按钮 / 搜索框不随树滚动
@@ -108,8 +109,9 @@ function check(label, ok, detail) {
   return !!ok;
 }
 
+var browser = null;
 (async function () {
-  var browser = await chromium.launch({ channel: 'msedge' });
+  browser = await chromium.launch({ channel: 'msedge' });
   var page = await browser.newPage({ viewport: { width: WIDTH, height: HEIGHT } });
   var calls = [];
   await page.addInitScript(function (st) {
@@ -381,8 +383,18 @@ function check(label, ok, detail) {
   function rowOf(rows, net) { return rows.filter(function (r) { return r.nm === net; })[0]; }
   var rows = await rowsInfo();
   var gnd = rowOf(rows, 'GND');
-  allOk = check('网络名前面列出焊盘编号（同一网络多颗焊盘都列出）',
-    !!gnd && gnd.pn === 'A4, A8' && gnd.pnTitle === 'A4, A8', JSON.stringify(gnd)) && allOk;
+  function padRowCol() {
+    return page.evaluate(function () {
+      return Array.prototype.map.call(document.querySelectorAll('#netList .padRow .pn'), function (s) { return s.textContent; });
+    });
+  }
+  var gndPads = await page.evaluate(function () {
+    return Array.prototype.map.call(document.querySelectorAll('#netList .padRow[data-net="GND"] .pn'), function (s) { return s.textContent; });
+  });
+  allOk = check('地网络：网络行的焊盘编号列显示颗数，下面每颗焊盘一行（A4、A8）；信号网络照旧列出编号',
+    !!gnd && gnd.pn === '2 颗' && gndPads.join('|') === 'A4|A8' &&
+    rowOf(rows, 'N2').pn === 'A2' && rowOf(rows, 'NET_LONG_NAME_01').pn === 'A1',
+    JSON.stringify(gnd) + ' padRows=' + gndPads.join('|')) && allOk;
   var longRow = rowOf(rows, 'NET_LONG_NAME_01');
   allOk = check('盲埋孔行：层下拉可选，选项 = 通孔 + 各条规则（带起止层）',
     !!longRow && longRow.vt === 'blind' && !longRow.vrDisabled && longRow.vrOptions.length === 3 &&
@@ -638,10 +650,14 @@ function check(label, ok, detail) {
   });
   await page.waitForTimeout(500);
   var colAfter = await padCol();
-  // 信号组 13 行按编号；地组一行（GND：A4、A8）；无网络组一行（A3 有编号、没有网络）
-  var want = 'A1|A2|A5|A6|A7|A9|A10|A11|A12|A13|A14|A15|A16|A4, A8|A3';
-  allOk = check('焊盘顺序打乱后，网络行仍按焊盘编号排（地、无网络各自成组排在后面）',
-    colAfter.join('|') === want && colBefore.join('|') === want, colAfter.join('|')) && allOk;
+  // 信号组 13 行按编号；地组一行（2 颗）、无网络组一行（1 颗）；焊盘行按组排，组内按编号
+  var want = 'A1|A2|A5|A6|A7|A9|A10|A11|A12|A13|A14|A15|A16|2 颗|1 颗';
+  var padBefore = await padRowCol();
+  var padAfter = await padRowCol();
+  allOk = check('焊盘顺序打乱后，网络行仍按焊盘编号排（地、无网络各自成组排在后面），焊盘行也按编号排',
+    colAfter.join('|') === want && colBefore.join('|') === want &&
+    padBefore.join('|') === 'A4|A8|A3' && padAfter.join('|') === 'A4|A8|A3',
+    colAfter.join('|') + ' padRows=' + padAfter.join('|')) && allOk;
   await page.evaluate(function () {
     var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
     st.pads.reverse(); st.revision++;
@@ -673,9 +689,11 @@ function check(label, ok, detail) {
   await page.waitForTimeout(400);
   var colNet = await padCol();
   var b1 = await sortBtns();
-  allOk = check('点「按网络名称排序」：网络行按名称排（N2、NET_1_0…、NET_LONG_NAME_01）',
-    colNet.join('|') === 'A2|A5|A6|A7|A9|A10|A11|A12|A13|A14|A15|A16|A1|A4, A8|A3' && b1.netOn && !b1.padOn,
-    colNet.join('|') + ' ' + JSON.stringify(b1)) && allOk;
+  var padNet = await padRowCol();
+  allOk = check('点「按网络名称排序」：网络行按名称排（N2、NET_1_0…、NET_LONG_NAME_01），焊盘行不变',
+    colNet.join('|') === 'A2|A5|A6|A7|A9|A10|A11|A12|A13|A14|A15|A16|A1|2 颗|1 颗' && b1.netOn && !b1.padOn &&
+    padNet.join('|') === 'A4|A8|A3',
+    colNet.join('|') + ' padRows=' + padNet.join('|') + ' ' + JSON.stringify(b1)) && allOk;
 
   await page.click('#netSortPad');
   await page.waitForTimeout(400);
@@ -1297,10 +1315,117 @@ function check(label, ok, detail) {
   await page.waitForTimeout(300);
   await page.evaluate(function () { window.__marked = null; });
 
+  console.log('\n=== Q. 电源 / 地 / 无网络的焊盘展开 ===');
+  // 往器件里加焊盘：GND 再加 G1..G12（原来有 A4、A8），无网络加 U1..U3（原来有 A3），电源 +VCCCORE 加 P1、P2。
+  var extraPads = [];
+  for (var qi = 1; qi <= 12; qi++) { extraPads.push({ number: 'G' + qi, x: 4 + qi * 0.8, y: 3, net: 'GND', r: 0.2, width: 0.4, height: 0.4, layer: 1, shape: 'ELLIPSE', corner: null, rotation: 0, poly: null, holeDiameter: 0 }); }
+  for (var qu = 1; qu <= 3; qu++) { extraPads.push({ number: 'U' + qu, x: 4 + qu * 0.8, y: 4, net: '', r: 0.2, width: 0.4, height: 0.4, layer: 1, shape: 'ELLIPSE', corner: null, rotation: 0, poly: null, holeDiameter: 0 }); }
+  extraPads.push({ number: 'P1', x: 4, y: 5, net: '+VCCCORE', r: 0.2, width: 0.4, height: 0.4, layer: 1, shape: 'ELLIPSE', corner: null, rotation: 0, poly: null, holeDiameter: 0 });
+  extraPads.push({ number: 'P2', x: 4.8, y: 5, net: '+VCCCORE', r: 0.2, width: 0.4, height: 0.4, layer: 1, shape: 'ELLIPSE', corner: null, rotation: 0, poly: null, holeDiameter: 0 });
+  extraPads.push({ number: '', x: 5.6, y: 5, net: '', r: 0.2, width: 0.4, height: 0.4, layer: 1, shape: 'ELLIPSE', corner: null, rotation: 0, poly: null, holeDiameter: 0 });
+  await page.evaluate(function (add) {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    st.pads = st.pads.concat(add);
+    st.netClasses['+VCCCORE'] = 'power';
+    st.revision++;
+  }, extraPads);
+  st.pads = st.pads.concat(extraPads);
+  await page.waitForTimeout(500);
+  var q = await page.evaluate(function () {
+    function cells(sel) {
+      return Array.prototype.map.call(document.querySelectorAll(sel), function (r) {
+        var pn = r.querySelector('.pn'), nm = r.querySelector('.nm');
+        return [(pn ? pn.textContent : null), (nm ? nm.textContent : null),
+          r.querySelectorAll('input').length + r.querySelectorAll('select').length, r.className,
+          decodeURIComponent(r.getAttribute('data-net') || '')];
+      });
+    }
+    function netRow(net) {
+      var r = document.querySelector('#netList .netRow[data-net="' + encodeURIComponent(net) + '"]');
+      return { pn: r.querySelector('.pn').textContent, on: r.className.indexOf('on') >= 0 };
+    }
+    var padRows = Array.prototype.slice.call(document.querySelectorAll('#netList .padRow'));
+    var firstOfNet = {};
+    padRows.forEach(function (r, i) {
+      var n = decodeURIComponent(r.getAttribute('data-net'));
+      if (!(n in firstOfNet)) { firstOfNet[n] = i; }
+    });
+    return {
+      padRows: cells('#netList .padRow'),
+      signalPadRows: document.querySelectorAll('#netList .padRow[data-net="N2"], #netList .padRow[data-net="NET_LONG_NAME_01"], #netList .padRow[data-net="NET_1_0"]').length,
+      gnd: netRow('GND'), none: netRow(''), pwr: netRow('+VCCCORE'), sig: netRow('NET_LONG_NAME_01'),
+      order: { gnd: firstOfNet.GND, pwr: firstOfNet['+VCCCORE'], none: firstOfNet[''] }
+    };
+  });
+  var gndCells = q.padRows.filter(function (c) { return c[4] === 'GND'; });
+  var pwrCells = q.padRows.filter(function (c) { return c[4] === '+VCCCORE'; });
+  var noneCells = q.padRows.filter(function (c) { return c[4] === ''; });
+  var wantGnd = ['A4', 'A8'].concat(Array.apply(null, { length: 12 }).map(function (_, i) { return 'G' + (i + 1); }));
+  allOk = check('地 / 电源 / 无网络的每颗焊盘各占一行：14 + 2 + 5 = 21 行，信号网络不展开',
+    q.padRows.length === 21 && q.signalPadRows === 0, 'rows=' + q.padRows.length + ' signalPadRows=' + q.signalPadRows) && allOk;
+  allOk = check('地网络的焊盘行：编号按自然序（A4, A8, G1 … G12），网络列显示 GND，没有勾选框 / 下拉',
+    JSON.stringify(gndCells.map(function (c) { return [c[0], c[1], c[2]]; })) ===
+    JSON.stringify(wantGnd.map(function (n) { return [n, 'GND', 0]; })), JSON.stringify(gndCells)) && allOk;
+  allOk = check('电源网络的焊盘行：P1、P2，网络列显示 +VCCCORE',
+    JSON.stringify(pwrCells.map(function (c) { return [c[0], c[1], c[2]]; })) === JSON.stringify([['P1', '+VCCCORE', 0], ['P2', '+VCCCORE', 0]]),
+    JSON.stringify(pwrCells)) && allOk;
+  allOk = check('无网络的焊盘行：只显示焊盘编号（网络列为空），没有编号的那颗显示「（无编号）」',
+    JSON.stringify(noneCells.map(function (c) { return [c[0], c[1], c[2]]; })) ===
+    JSON.stringify([['A3', '', 0], ['U1', '', 0], ['U2', '', 0], ['U3', '', 0], ['（无编号）', '', 0]]),
+    JSON.stringify(noneCells)) && allOk;
+  allOk = check('网络行：展开的组在焊盘编号列显示颗数；信号网络照旧显示编号',
+    q.gnd.pn === '14 颗' && q.pwr.pn === '2 颗' && q.none.pn === '5 颗' && q.sig.pn === 'A1',
+    JSON.stringify({ gnd: q.gnd, pwr: q.pwr, none: q.none, sig: q.sig })) && allOk;
+  // 点一颗 GND 焊盘：网络行高亮，焊盘行不高亮，列表不重建；点焊盘行什么都不做
+  var fq = fitNow();
+  var gPad = null;
+  st.pads.forEach(function (p) { if (p.number === 'G5') { gPad = p; } });
+  var gp = at(fq, gPad.x, gPad.y);
+  await page.evaluate(function () { window.__markedRow = document.querySelector('#netList .padRow'); });
+  await page.mouse.click(gp.x, gp.y);
+  await page.waitForTimeout(300);
+  var q2 = await page.evaluate(function () {
+    return {
+      gndOn: document.querySelector('#netList .netRow[data-net="GND"]').className.indexOf('on') >= 0,
+      anyPadRowOn: document.querySelectorAll('#netList .padRow.on').length,
+      same: document.contains(window.__markedRow),
+      padRows: document.querySelectorAll('#netList .padRow').length
+    };
+  });
+  allOk = check('点 GND 的焊盘：GND 网络行高亮，焊盘行不高亮，列表不重建',
+    q2.gndOn === true && q2.anyPadRowOn === 0 && q2.same === true && q2.padRows === 21, JSON.stringify(q2)) && allOk;
+  var padRowBox = await page.evaluate(function () {
+    var r = document.querySelector('#netList .padRow[data-net="GND"]');
+    if (!r) { return null; }
+    r.scrollIntoView({ block: 'center' });
+    var b = r.getBoundingClientRect();
+    return { x: b.left + 60, y: b.top + b.height / 2 };
+  });
+  allOk = check('找到 GND 的焊盘行', !!padRowBox, JSON.stringify(padRowBox)) && allOk;
+  if (padRowBox) {
+    await page.mouse.click(padRowBox.x, padRowBox.y);
+    await page.waitForTimeout(300);
+  }
+  var q3 = await page.evaluate(function () {
+    return {
+      gndOn: document.querySelector('#netList .netRow[data-net="GND"]').className.indexOf('on') >= 0,
+      anyOn: document.querySelectorAll('#netList .netRow.on').length,
+      same: document.contains(window.__markedRow),
+      info: getComputedStyle(document.querySelector('#padInfo')).display
+    };
+  });
+  allOk = check('点焊盘行：什么都不发生（不高亮、不选中、不重建）',
+    !!padRowBox && q3.gndOn === true && q3.anyOn === 1 && q3.same === true && q3.info !== 'none', JSON.stringify(q3)) && allOk;
+  await page.mouse.click((pos(0).x + pos(1).x) / 2, pos(0).y);
+  await page.waitForTimeout(300);
+  await page.evaluate(function () { window.__markedRow = null; });
+
   await browser.close();
   console.log('\n' + (allOk ? 'ALL PASS' : 'SOME CHECKS FAILED'));
   process.exitCode = allOk ? 0 : 1;
-})().catch(function (e) {
+})().catch(async function (e) {
   console.error('ERROR: ' + (e && e.stack ? e.stack : e));
   process.exitCode = 1;
+  // 出错也要关掉浏览器：否则 Node 被 Playwright 的连接吊住，表现为"卡住不退出"。
+  try { if (browser) { await browser.close(); } } catch (e2) { /* 已经关了 */ }
 });

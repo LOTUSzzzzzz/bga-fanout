@@ -99,12 +99,18 @@ var GEO_GROUND_RE = /(^|[_\-/])(GND|AGND|DGND|PGND|GNDA|GNDD|VSS|VSSA|VSSD)([_\-
 var GEO_ZERO_V_RE = /^0V([_\-/]|$)/i;
 var GEO_POWER_RE = /(^|[_\-/])(VCC|VDD|VDDA|VDDD|VDDQ|VDDIO|VCCIO|AVDD|DVDD|PVDD|VBAT|VIN|VBUS|VTT|VREF|PVIN|PVCC)([_\-/]|\d|$)/i;
 var GEO_VOLTAGE_RE = /^[+\-]?\d+(\.\d+)?V\d*([_\-/]|$)/i;
+// 电源轨常写成 +VCCCORE / +VCCGT / +VCCIN_AUX_CPU：开头带"+"就按电源轨处理，词后面不再要求分隔符
+// （VCCCORE、VCCIN 这种连写词用上面的边界规则判不出来）。信号提示词先判，所以 +VCC_EN2 仍是信号。
+var GEO_PLUS_GROUND_RE = /^\++(GND|AGND|DGND|PGND|GNDA|GNDD|VSS|VSSA|VSSD)/i;
+var GEO_PLUS_POWER_RE = /^\++(VCC|VDD|VDDA|VDDD|VDDQ|VDDIO|VCCIO|AVDD|DVDD|PVDD|VBAT|VIN|VBUS|VTT|VREF|PVIN|PVCC)/i;
 
 function geoClassifyNet(netName) {
   if (netName === null || netName === undefined) { return 'none'; }
   var n = String(netName).trim();
   if (!n) { return 'none'; }
   if (GEO_SIGNAL_HINT_RE.test(n)) { return 'signal'; }
+  if (GEO_PLUS_GROUND_RE.test(n)) { return 'ground'; }
+  if (GEO_PLUS_POWER_RE.test(n)) { return 'power'; }
   if (GEO_GROUND_RE.test(n) || GEO_ZERO_V_RE.test(n)) { return 'ground'; }
   if (GEO_POWER_RE.test(n) || GEO_VOLTAGE_RE.test(n)) { return 'power'; }
   return 'signal';
