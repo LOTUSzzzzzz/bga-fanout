@@ -759,8 +759,9 @@
     var net = decodeURIComponent(raw);
     hlNet = (hlNet === net) ? null : net;   // 再点同一行取消
     rowNet = hlNet;
-    lastRev = -1;   // 本地状态变了：强制重画（行与画布一起）
-    render();
+    // 轻量更新：只切换行的 on 类并重画画布，不重建网络树与冲突列表。
+    applyRowHighlight();
+    draw(state());
   });
 
   el.netList.addEventListener('change', function (ev) {
@@ -1894,7 +1895,20 @@
     return best;
   }
 
-  // 点焊盘后把对应的网络行滚进可视区（只滚到刚好露出）。列表与参数列共用一个滚动条。
+  // 原地切换网络行的高亮类（不重建列表）。
+  // 重建整个网络树（CPU1 有 377 行）要 100 多毫秒，点焊盘 / 点行不应该等它。
+  function applyRowHighlight() {
+    if (!el.netList.querySelectorAll) { return; }
+    var rows = el.netList.querySelectorAll('.netRow');
+    var want = rowNet === null ? null : encodeURIComponent(rowNet);
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      if (!r || typeof r.getAttribute !== 'function' || !r.classList) { continue; }
+      if (r.getAttribute('data-net') === want) { r.classList.add('on'); } else { r.classList.remove('on'); }
+    }
+  }
+
+  // 点焊盘后把对应的网络行滚进可视区（只滚到刚好露出）。
   function revealNetRow(net) {
     if (net === null || !el.netList.querySelectorAll) { return; }
     var rows = el.netList.querySelectorAll('.netRow');
@@ -1962,9 +1976,10 @@
     // 不点亮同网络的其他焊盘 —— 那是「点网络行」才做的。点空白则全部清掉。
     hlNet = null;
     rowNet = p ? netOf(p) : null;
-    // 整份重画：属性行、画布、网络行的「高亮」样式必须一起变（只重画画布会留下过期的行样式）。
-    lastRev = -1;
-    render();
+    // 轻量更新：属性行、行的 on 类、画布一起变；不重建网络树与冲突列表。
+    renderPadInfo(st);
+    applyRowHighlight();
+    draw(st);
     if (p) { revealNetRow(rowNet); }
   });
   el.cv.addEventListener('dblclick', function (ev) {

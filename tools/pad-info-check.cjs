@@ -9,6 +9,7 @@
  *   F. 点网络行：预览里这个网络的焊盘高亮，不影响勾选框；勾选框变大
  *   G. 点预览里的焊盘：左边对应的网络行高亮，靠后的行自动滚进可视区；其他焊盘不亮
  *   O. 同名焊盘：只选中被点的那一颗
+ *   P. 点焊盘 / 点网络行不重建网络树与冲突列表（只切换行的高亮、属性行与画布）
  *   H. 网络行按焊盘编号排序（打乱焊盘顺序也不变）
  *   I. 「按焊盘编号排序」「按网络名称排序」两个按钮
  *   J. 参数列与网络树各自滚动；树上面的按钮 / 搜索框不随树滚动
@@ -1237,6 +1238,64 @@ function check(label, ok, detail) {
   st.pads[4].number = oSaved;
   await page.mouse.click(box.left + 6, box.top + 6);
   await page.waitForTimeout(250);
+
+  console.log('\n=== P. 点焊盘不重建列表 ===');
+  // 给网络树的第一行和冲突列表的第一行打标记：重建（innerHTML）会把节点换成新的。
+  // 取景用 fitNow()：M 段加了外框，起步时算的 pos() 已经对不上了。
+  await page.mouse.dblclick(box.left + 8, box.top + 8);   // 复位视图
+  await page.waitForTimeout(350);
+  var fp = fitNow();
+  function pAt(i) { var p = st.pads[i]; return at(fp, p.x, p.y); }
+  function haloPxAt(i) {
+    var c = pAt(i);
+    var p = st.pads[i];
+    var rot = (p.rotation || 0) % 180;
+    var hh = (rot === 90) ? p.width / 2 : p.height / 2;
+    return canvasPx({ x: c.x, y: c.y - hh * fp.s - 3 });
+  }
+  await page.evaluate(function () {
+    var row = document.querySelector('#netList .netRow');
+    var c = document.querySelector('#conflicts div');
+    row.__mark = 'row'; if (c) { c.__mark = 'conflict'; }
+    window.__marked = { row: row, conflict: c };
+  });
+  function stillMarked() {
+    return page.evaluate(function () {
+      var m = window.__marked;
+      return {
+        row: !!m.row && m.row.__mark === 'row' && document.contains(m.row),
+        conflict: !m.conflict || (m.conflict.__mark === 'conflict' && document.contains(m.conflict))
+      };
+    });
+  }
+  await page.mouse.click(pAt(1).x, pAt(1).y);   // A2 -> N2
+  await page.waitForTimeout(300);
+  var p1 = await stillMarked();
+  var pn2 = await rowState('N2');
+  var pLong = await rowState('NET_LONG_NAME_01');
+  var pInfo = await info();
+  allOk = check('点焊盘：网络树与冲突列表没有重建（还是同一个 DOM 节点），只有对应行加上高亮',
+    p1.row && p1.conflict && pn2.on === true && pLong.on === false && pInfo.items[0] === '焊盘|A2',
+    JSON.stringify(p1) + ' ' + JSON.stringify(pn2) + ' ' + JSON.stringify(pLong) + ' ' + pInfo.items.join(',')) && allOk;
+  await page.mouse.click((pAt(0).x + pAt(1).x) / 2, pAt(0).y);   // 空白
+  await page.waitForTimeout(300);
+  var p2 = await stillMarked();
+  var pn2b = await rowState('N2');
+  var pInfo2 = await info();
+  allOk = check('点空白：高亮清掉，列表同样没有重建',
+    p2.row && p2.conflict && pn2b.on === false && pInfo2.display === 'none', JSON.stringify(p2) + ' ' + JSON.stringify(pn2b)) && allOk;
+  await page.click('#netList .netRow[data-net="GND"] .nm');
+  await page.waitForTimeout(300);
+  var p3 = await stillMarked();
+  var pGnd = await rowState('GND');
+  var hGnd4 = await haloPxAt(3);
+  var hGnd8 = await haloPxAt(7);
+  allOk = check('点网络行：这一行高亮、GND 的焊盘点亮，列表没有重建',
+    p3.row && p3.conflict && pGnd.on === true && isHalo(hGnd4) && isHalo(hGnd8),
+    JSON.stringify(p3) + ' ' + JSON.stringify(pGnd) + ' A4=' + hGnd4.join(',') + ' A8=' + hGnd8.join(',')) && allOk;
+  await page.mouse.click((pAt(0).x + pAt(1).x) / 2, pAt(0).y);
+  await page.waitForTimeout(300);
+  await page.evaluate(function () { window.__marked = null; });
 
   await browser.close();
   console.log('\n' + (allOk ? 'ALL PASS' : 'SOME CHECKS FAILED'));
