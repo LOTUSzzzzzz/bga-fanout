@@ -901,7 +901,7 @@ function geoPlanLoose(pads, opts) {
       trace = { x1: p.x, y1: p.y, x2: via.x, y2: via.y, width: opts.trackWidth || 0.15, net: p.net };
     }
 
-    var item = { number: p.number, net: p.net, pad: { x: p.x, y: p.y }, via: via, trace: trace, padIndex: i };
+    var item = { number: p.number, net: p.net, pad: { x: p.x, y: p.y }, via: via, trace: trace };
     if (asVip) { item.vip = true; }
     if (tf.tight) {
       item.tight = true;
@@ -956,7 +956,7 @@ function geoPlanTightArray(pads, opts, pitch) {
     }
     var sel = geoTightVia(pitch, geoLoosePadDia(p), viaDia, viaDrill, opts.rules, clearance);
     items.push({
-      number: p.number, net: p.net, pad: { x: p.x, y: p.y }, padIndex: i,
+      number: p.number, net: p.net, pad: { x: p.x, y: p.y },
       via: { x: p.x, y: p.y, r: sel.diameter / 2, net: p.net, vip: true },
       trace: null, vip: true,
       tight: true, tightPitch: pitch, tightVia: { diameter: sel.diameter, drill: sel.drill },
@@ -1031,8 +1031,7 @@ function geoPlan(pads, opts) {
       via = { x: p.x + dir.x * halfX, y: p.y + dir.y * halfY, r: viaR, net: p.net };
       trace = { x1: p.x, y1: p.y, x2: via.x, y2: via.y, width: opts.trackWidth || 0.15, net: p.net };
     }
-    // padIndex：这颗焊盘在 pads 数组里的位置，写板时按它找焊盘级的过孔类型 / 盲埋孔层。
-    var item = { number: p.number, net: p.net, pad: { x: p.x, y: p.y }, via: via, trace: trace, padIndex: i };
+    var item = { number: p.number, net: p.net, pad: { x: p.x, y: p.y }, via: via, trace: trace };
     items.push(item);
 
     var k;

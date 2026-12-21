@@ -783,13 +783,9 @@ async function main() {
     });
     ctx.bgaRequestPick();
     await tick();
-    // 读 957 个焊盘要花一两秒，心跳 TTL 只有 2 秒：真弹窗每 250ms 刷一次心跳。
-    // 测试里把心跳定义成"永远刚写过"的活值，不让机器快慢决定这条用例的结果。
-    Object.defineProperty(fake.eda, '__bgaFanoutAlive', {
-      configurable: true,
-      get: function () { return Date.now(); },
-      set: function () {}
-    });
+    // 读 957 个焊盘要花一两秒，心跳 TTL 只有 2 秒：真弹窗每 250ms 刷一次心跳，
+    // 测试里在重活前也刷一次，不让“机器快慢”决定这条用例的结果。
+    fake.eda.__bgaFanoutAlive = Date.now();
     await fake.firePick();
     await tick();
 
@@ -2365,79 +2361,6 @@ async function main() {
     const actions = ctx.bgaInstallActions();
     assert.strictEqual(actions.setNetViaType, ctx.bgaSetNetViaType);
     assert.strictEqual(actions.setBlindRule, ctx.bgaSetBlindRule);
-  });
-
-  // ============ 每颗焊盘自定义过孔类型 / 盲埋孔层（padViaType / padBlindRule，按焊盘序号） ============
-
-  await test('bgaInstallActions：安装 setPadViaType', function () {
-    const { ctx } = load({ frame: 'show' });
-    const actions = ctx.bgaInstallActions();
-    assert.strictEqual(actions.setPadViaType, ctx.bgaSetPadViaType);
-  });
-
-  await test('bgaSetPadViaType：单颗焊盘的过孔类型 / 盲埋孔规则，只记板子里有的规则名', async function () {
-    const { ctx, st } = await loadPlanned({ ruleConfig: makeBlindRules() });
-    await ctx.bgaSetPadViaType({ '0': 'blind', '1': 'through' }, { '0': 'L2-L3', '1': 'L1-L2', '2': '不存在' });
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(st.padViaType)), { '0': 'blind', '1': 'through' });
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(st.padBlindRule)), { '0': 'L2-L3', '1': 'L1-L2' },
-      '规则单独记（通孔时不用）；不存在的规则名丢掉');
-  });
-
-  await test('bgaSetPadViaType：没有盲埋孔规则时改成盲埋孔被拒、toast 说明；改成通孔照常接受', async function () {
-    const { ctx, fake, st } = await loadPlanned({});
-    await ctx.bgaSetPadViaType({ '0': 'blind' });
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(st.padViaType)), {});
-    const last = fake.calls.toasts[fake.calls.toasts.length - 1];
-    assert.ok(last && last.type === 'warn' && last.msg.indexOf('盲埋孔') >= 0, JSON.stringify(last));
-    await ctx.bgaSetPadViaType({ '0': 'through' });
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(st.padViaType)), { '0': 'through' });
-  });
-
-  await test('bgaSetPadViaType：越界 / 非数字的序号、非法类型一律丢掉', async function () {
-    const { ctx, st } = await loadPlanned({ ruleConfig: makeBlindRules() });
-    await ctx.bgaSetPadViaType({ '0': 'blind', '99': 'blind', 'x': 'blind', '1': 'weird' });
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(st.padViaType)), { '0': 'blind' });
-  });
-
-  await test('bgaApply：单颗焊盘的过孔类型 / 规则优先于网络（网络通孔、这颗盲埋孔；网络盲埋孔、这颗通孔）', async function () {
-    const { ctx, fake, st } = await loadPlanned({ ruleConfig: makeBlindRules() });
-    const idxA = st.pads.findIndex(function (p) { return p.net === 'SIG_0_0'; });
-    const idxB = st.pads.findIndex(function (p) { return p.net === 'SIG_0_1'; });
-    await ctx.bgaSetNetViaType({ SIG_0_1: 'blind' });
-    ctx.bgaSetBlindRule('L2-L3');
-    await ctx.bgaSetPadViaType({ [idxA]: 'blind', [idxB]: 'through' }, { [idxA]: 'L1-L2' });
-    await ctx.bgaApply();
-    const byNet = {};
-    fake.calls.vias.forEach(function (v) { byNet[v.net] = v; });
-    assert.strictEqual(byNet.SIG_0_0.viaType, 1, '网络是通孔，这颗焊盘单独设了盲埋孔');
-    assert.strictEqual(byNet.SIG_0_0.blindName, 'L1-L2', '用这颗焊盘自己的规则');
-    assert.strictEqual(byNet.SIG_0_1.viaType, 0, '网络是盲埋孔，这颗焊盘单独设成通孔');
-    assert.strictEqual(byNet.SIG_0_1.blindName, null);
-    assert.strictEqual(byNet.SIG_0_2.viaType, 0, '没单独设过的照旧跟网络');
-  });
-
-  await test('bgaApply：没单独设过的焊盘跟网络走；重做按当时焊盘的设置写回', async function () {
-    const { ctx, fake, st } = await loadPlanned({ ruleConfig: makeBlindRules() });
-    const idx = st.pads.findIndex(function (p) { return p.net === 'SIG_0_1'; });
-    await ctx.bgaSetPadViaType({ [idx]: 'blind' }, { [idx]: 'L1-L2' });
-    await ctx.bgaApply();
-    await ctx.bgaUndoLastApply();
-    await settle();
-    await ctx.bgaSetPadViaType({}, {});   // 之后把焊盘级设置清掉
-    await ctx.bgaRedoLastApply();
-    await settle();
-    const redone = fake.calls.vias.slice(9);
-    const v = redone.filter(function (x) { return x.net === 'SIG_0_1'; })[0];
-    assert.strictEqual(v.viaType, 1, '重做按当时焊盘的设置写回');
-    assert.strictEqual(v.blindName, 'L1-L2');
-  });
-
-  await test('bgaLoadComponent：换器件清空单颗焊盘的过孔类型与规则', async function () {
-    const { ctx, st } = await loadPlanned({ ruleConfig: makeBlindRules() });
-    await ctx.bgaSetPadViaType({ '0': 'blind' }, { '0': 'L1-L2' });
-    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(st.padViaType)), {});
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(st.padBlindRule)), {});
   });
 
   await test('bgaApply：A 网络通孔、B 网络盲埋孔、C 网络通孔 -> viaType 与盲埋孔规则名按网络给', async function () {
