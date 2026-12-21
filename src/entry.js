@@ -100,6 +100,9 @@ function bgaState() {
       // 0.3.2 起它**不再**挡住 skip* 开关 —— 那两个开关是整组批量操作，任何时候都生效。
       netClasses: {},
       allowedNets: null,
+      // 单颗焊盘的勾选（键是焊盘在 st.pads 里的序号）：只记用户显式改过的，
+      // 没有记录的焊盘跟网络清单走。只在同一次会话内有意义（换器件就清空）。
+      allowedPads: {},
       netsDirty: false,
       // 设计规则（过孔）：viaRule 是给弹窗看的快照——raw 是规则里原样的半径（mil），
       // mm 是六项直径（mm）；另有 minDiaMm/minHoleMm 等旧别名。
@@ -851,6 +854,7 @@ function bgaLoadComponent(comp) {
       st.planMode = (array && array.reason === 'ragged-grid') ? 'loose' : 'array';
       st.netClasses = netClasses;
       st.allowedNets = bgaDefaultAllowedNets(netClasses, st.params);
+      st.allowedPads = {};
       st.netsDirty = false;
       // 过孔类型是"这颗器件的某张网络"的属性：换器件就不能带到下一颗上。
       st.netViaType = {};
@@ -1152,6 +1156,8 @@ function bgaComputePlan() {
     skipNC: st.params.skipNC,
     // allowedNets 非空时以清单为准：勾选优先于"跳过电源/地"开关。
     allowedNets: st.allowedNets || undefined,
+    // 单颗焊盘的勾选（序号 -> boolean）：有记录的以它为准。
+    allowedPads: st.allowedPads || undefined,
     viaDiameter: st.params.viaDiameter,
     // 孔径也要传：逐球避让里孔边到孔边按它查。
     viaDrill: st.params.viaDrill,
@@ -1223,6 +1229,8 @@ function bgaSetParams(params) {
   if (skipChanged && st.pads.length) {
     var baseNets = st.allowedNets || bgaDefaultAllowedNets(st.netClasses, p);
     st.allowedNets = bgaApplyGroupOverride(baseNets, st.netClasses, p);
+    // 开关是整组批量操作：这三组里的单颗勾选也一并清掉，否则界面上会留下过期的勾。
+    st.allowedPads = {};
     if (powerChanged) {
       var nPG = bgaCountGroupNets(st.netClasses, { power: true, ground: true });
       if (nPG) { bgaToast('已按开关重置 ' + nPG + ' 个电源/地网络', 'info'); }
@@ -1559,15 +1567,30 @@ function bgaCountBlindNets(st) {
 
 // 弹窗里的网络清单：整份替换（"全选/全不选/单个勾选"都走这里）。
 // 空对象语义是"一个都不扇"，因此不能退化成 null（null 会回到 skip* 分支）。
-function bgaSetNets(map) {
+// map 为 null / 省略 = 不改网络清单（只改单颗勾选时用）；
+// padsMap 为 null / 省略 = 不改单颗勾选；{} = 清空单颗勾选。
+function bgaSetNets(map, padsMap) {
   var st = bgaState();
-  var next = {};
-  if (map && typeof map === 'object') {
-    for (var k in map) {
-      if (Object.prototype.hasOwnProperty.call(map, k)) { next[k] = !!map[k]; }
+  var k;
+  if (map !== null && map !== undefined) {
+    var next = {};
+    if (map && typeof map === 'object') {
+      for (k in map) {
+        if (Object.prototype.hasOwnProperty.call(map, k)) { next[k] = !!map[k]; }
+      }
     }
+    st.allowedNets = next;
   }
-  st.allowedNets = next;
+  if (padsMap !== null && padsMap !== undefined) {
+    var nextPads = {};
+    if (padsMap && typeof padsMap === 'object') {
+      for (k in padsMap) {
+        // 只收焊盘序号（非负整数）其他键不认。
+        if (Object.prototype.hasOwnProperty.call(padsMap, k) && /^(0|[1-9]\d*)$/.test(k)) { nextPads[k] = !!padsMap[k]; }
+      }
+    }
+    st.allowedPads = nextPads;
+  }
   st.netsDirty = true;
   if (st.component) { bgaComputePlan(); }
   bgaBump();

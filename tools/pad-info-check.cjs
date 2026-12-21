@@ -10,7 +10,8 @@
  *   G. 点预览里的焊盘：左边对应的网络行高亮，靠后的行自动滚进可视区；其他焊盘不亮
  *   O. 同名焊盘：只选中被点的那一颗
  *   P. 点焊盘 / 点网络行不重建网络树与冲突列表（只切换行的高亮、属性行与画布）
- *   Q. 电源 / 地 / 无网络的焊盘展开成每领一行（只显示信息）；信号网络不展开
+ *   Q. 电源 / 地 / 无网络的焊盘展开成每领一行；信号网络不展开
+ *   R. 每颗焊盘都能单独勾选；网络行 = 整组全选（全勾 / 半勾 / 不勾）
  *   H. 网络行按焊盘编号排序（打乱焊盘顺序也不变）
  *   I. 「按焊盘编号排序」「按网络名称排序」两个按钮
  *   J. 参数列与网络树各自滚动；树上面的按钮 / 搜索框不随树滚动
@@ -1363,15 +1364,15 @@ var browser = null;
   var wantGnd = ['A4', 'A8'].concat(Array.apply(null, { length: 12 }).map(function (_, i) { return 'G' + (i + 1); }));
   allOk = check('地 / 电源 / 无网络的每颗焊盘各占一行：14 + 2 + 5 = 21 行，信号网络不展开',
     q.padRows.length === 21 && q.signalPadRows === 0, 'rows=' + q.padRows.length + ' signalPadRows=' + q.signalPadRows) && allOk;
-  allOk = check('地网络的焊盘行：编号按自然序（A4, A8, G1 … G12），网络列显示 GND，没有勾选框 / 下拉',
+  allOk = check('地网络的焊盘行：编号按自然序（A4, A8, G1 … G12），网络列显示 GND，只有一个勾选框、没有下拉',
     JSON.stringify(gndCells.map(function (c) { return [c[0], c[1], c[2]]; })) ===
-    JSON.stringify(wantGnd.map(function (n) { return [n, 'GND', 0]; })), JSON.stringify(gndCells)) && allOk;
+    JSON.stringify(wantGnd.map(function (n) { return [n, 'GND', 1]; })), JSON.stringify(gndCells)) && allOk;
   allOk = check('电源网络的焊盘行：P1、P2，网络列显示 +VCCCORE',
-    JSON.stringify(pwrCells.map(function (c) { return [c[0], c[1], c[2]]; })) === JSON.stringify([['P1', '+VCCCORE', 0], ['P2', '+VCCCORE', 0]]),
+    JSON.stringify(pwrCells.map(function (c) { return [c[0], c[1], c[2]]; })) === JSON.stringify([['P1', '+VCCCORE', 1], ['P2', '+VCCCORE', 1]]),
     JSON.stringify(pwrCells)) && allOk;
   allOk = check('无网络的焊盘行：只显示焊盘编号（网络列为空），没有编号的那颗显示「（无编号）」',
     JSON.stringify(noneCells.map(function (c) { return [c[0], c[1], c[2]]; })) ===
-    JSON.stringify([['A3', '', 0], ['U1', '', 0], ['U2', '', 0], ['U3', '', 0], ['（无编号）', '', 0]]),
+    JSON.stringify([['A3', '', 1], ['U1', '', 1], ['U2', '', 1], ['U3', '', 1], ['（无编号）', '', 1]]),
     JSON.stringify(noneCells)) && allOk;
   allOk = check('网络行：展开的组在焊盘编号列显示颗数；信号网络照旧显示编号',
     q.gnd.pn === '14 颗' && q.pwr.pn === '2 颗' && q.none.pn === '5 颗' && q.sig.pn === 'A1',
@@ -1419,6 +1420,131 @@ var browser = null;
   await page.mouse.click((pos(0).x + pos(1).x) / 2, pos(0).y);
   await page.waitForTimeout(300);
   await page.evaluate(function () { window.__markedRow = null; });
+
+  console.log('\n=== R. 每颗焊盘单独勾选 ===');
+  // 沙箱侧的 setNets 按真实入口的约定：map 为 null 表示不改网络清单，padsMap 省略表示不改单颗勾选。
+  await page.evaluate(function () {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    st.allowedPads = {};
+    st.actions.setNets = function (map, pads) {
+      window.__calls.push('setNets:' + JSON.stringify(map === undefined ? null : map) + '|' + JSON.stringify(pads === undefined ? null : pads));
+      if (map !== null && map !== undefined) { st.allowedNets = map; }
+      if (pads !== null && pads !== undefined) { st.allowedPads = pads; }
+      st.revision++;
+      return st.allowedNets;
+    };
+    st.revision++;
+  });
+  await page.waitForTimeout(400);
+  function rState() {
+    return page.evaluate(function () {
+      var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+      function netRow(net) {
+        var r = document.querySelector('#netList .netRow[data-net="' + encodeURIComponent(net) + '"]');
+        var cb = r.querySelector('input[type=checkbox]');
+        return { state: cb.getAttribute('data-state'), checked: cb.checked, indeterminate: cb.indeterminate };
+      }
+      var grp = {};
+      Array.prototype.forEach.call(document.querySelectorAll('#netList .grp'), function (g) {
+        var m = g.textContent.match(/^(\S+) · /);
+        if (m) { grp[m[1]] = (g.textContent.match(/已选 (\d+)/) || [])[1]; }
+      });
+      return {
+        pads: Array.prototype.map.call(document.querySelectorAll('#netList .padRow'), function (r) {
+          var cb = r.querySelector('input[type=checkbox]');
+          return { pad: r.getAttribute('data-pad'), net: decodeURIComponent(r.getAttribute('data-net') || ''),
+            has: !!cb, checked: cb ? cb.checked : null, text: r.querySelector('.pn').textContent };
+        }),
+        gnd: netRow('GND'), none: netRow(''), pwr: netRow('+VCCCORE'), sig: netRow('N2'),
+        grp: grp, allowedPads: st.allowedPads, allowedNets: st.allowedNets
+      };
+    });
+  }
+  function padsOf(rs, net) { return rs.pads.filter(function (p) { return p.net === net; }); }
+  function countChecked(list) { return list.filter(function (p) { return p.checked === true; }).length; }
+  function padRowOf(rs, text) { return rs.pads.filter(function (p) { return p.text === text; })[0]; }
+
+  var r0 = await rState();
+  allOk = check('每行焊盘行都有勾选框（21 行，含无网络、无编号），默认都没勾；三个网络行是"未勾"',
+    r0.pads.length === 21 && r0.pads.every(function (p) { return p.has && p.checked === false; }) &&
+    r0.gnd.state === 'none' && r0.none.state === 'none' && r0.pwr.state === 'none' &&
+    r0.gnd.indeterminate === false && r0.sig.state === null && r0.sig.checked === true,
+    'rows=' + r0.pads.length + ' gnd=' + JSON.stringify(r0.gnd) + ' none=' + JSON.stringify(r0.none) + ' pwr=' + JSON.stringify(r0.pwr) + ' sig=' + JSON.stringify(r0.sig)) && allOk;
+
+  // 勾一颗 GND 焊盘（G5）：只这一颗打勾；网络行半勾；地组"已选 1"
+  var idxG5 = await page.evaluate(function () {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    return st.pads.findIndex(function (p) { return p.number === 'G5'; });
+  });
+  await page.click('#netList .padRow[data-pad="' + idxG5 + '"] input');
+  await page.waitForTimeout(400);
+  var r1 = await rState();
+  allOk = check('勾一颗地网络焊盘：只有这一颗打勾，网络行半勾，地组"已选 1"',
+    countChecked(padsOf(r1, 'GND')) === 1 && padRowOf(r1, 'G5').checked === true &&
+    r1.gnd.state === 'some' && r1.gnd.checked === false && r1.gnd.indeterminate === true &&
+    r1.grp['地'] === '1' && JSON.stringify(r1.allowedPads) === JSON.stringify({ [idxG5]: true }),
+    'checked=' + countChecked(padsOf(r1, 'GND')) + ' gnd=' + JSON.stringify(r1.gnd) + ' grp=' + JSON.stringify(r1.grp) + ' allowedPads=' + JSON.stringify(r1.allowedPads)) && allOk;
+
+  // 无网络、无编号的焊盘也能单独勾
+  var noNum = padRowOf(r1, '（无编号）');
+  await page.click('#netList .padRow[data-pad="' + noNum.pad + '"] input');
+  await page.waitForTimeout(400);
+  var r2 = await rState();
+  allOk = check('勾无编号的那颗焊盘：只有它打勾，无网络组"已选 1"，网络行半勾',
+    countChecked(padsOf(r2, '')) === 1 && padRowOf(r2, '（无编号）').checked === true &&
+    r2.none.state === 'some' && r2.none.indeterminate === true && r2.grp['无网络'] === '1',
+    'checked=' + countChecked(padsOf(r2, '')) + ' none=' + JSON.stringify(r2.none) + ' grp=' + JSON.stringify(r2.grp)) && allOk;
+
+  // 点地网络的网络行：整组勾上，并清掉这一组的单颗勾选
+  await page.click('#netList .netRow[data-net="GND"] input');
+  await page.waitForTimeout(400);
+  var r3 = await rState();
+  allOk = check('点地网络的网络行：14 颗全勾，网络行打勾、不是半勾，单颗勾选里没有地网络的序号',
+    countChecked(padsOf(r3, 'GND')) === 14 && r3.gnd.state === 'all' && r3.gnd.checked === true && r3.gnd.indeterminate === false &&
+    r3.grp['地'] === '14' && !Object.prototype.hasOwnProperty.call(r3.allowedPads, String(idxG5)) &&
+    Object.prototype.hasOwnProperty.call(r3.allowedPads, String(noNum.pad)),
+    'checked=' + countChecked(padsOf(r3, 'GND')) + ' gnd=' + JSON.stringify(r3.gnd) + ' grp=' + JSON.stringify(r3.grp) + ' allowedPads=' + JSON.stringify(r3.allowedPads)) && allOk;
+
+  // 再取消这一颗：整组里只剩它不勾
+  await page.click('#netList .padRow[data-pad="' + idxG5 + '"] input');
+  await page.waitForTimeout(400);
+  var r4 = await rState();
+  allOk = check('整组勾上后取消一颗：13 颗打勾，网络行回到半勾',
+    countChecked(padsOf(r4, 'GND')) === 13 && padRowOf(r4, 'G5').checked === false &&
+    r4.gnd.state === 'some' && r4.gnd.indeterminate === true && r4.grp['地'] === '13',
+    'checked=' + countChecked(padsOf(r4, 'GND')) + ' gnd=' + JSON.stringify(r4.gnd) + ' grp=' + JSON.stringify(r4.grp)) && allOk;
+  if (process.env.PADINFO_SHOT === '1') {
+    // 把地网络的网络行滚到树顶：截图里同时看得到半勾的网络行和下面各颗焊盘的勾选框。
+    await page.evaluate(function () {
+      var list = document.querySelector('#netList');
+      var grp = document.querySelectorAll('#netList .grp')[2];   // 信号、电源、地、无网络
+      list.scrollTop = grp.offsetTop - list.offsetTop - 20;   // 分组标题落在吸顶表头下面，网络行跟着露出来
+    });
+    await page.waitForTimeout(200);
+    var shotR = path.join(os.tmpdir(), 'pad-checkboxes.png');
+    await page.screenshot({ path: shotR });
+    console.log('  screenshot: ' + shotR);
+  }
+
+  // 全不选：网络清单与单颗勾选都清空
+  await page.click('#netNone');
+  await page.waitForTimeout(400);
+  var r5 = await rState();
+  allOk = check('全不选：所有焊盘行与网络行都不勾，单颗勾选清空',
+    r5.pads.every(function (p) { return p.checked === false; }) && r5.sig.checked === false &&
+    r5.gnd.state === 'none' && r5.none.state === 'none' && r5.pwr.state === 'none' &&
+    JSON.stringify(r5.allowedPads) === '{}' && JSON.stringify(r5.allowedNets) === '{}',
+    'gnd=' + JSON.stringify(r5.gnd) + ' sig=' + JSON.stringify(r5.sig) + ' allowedPads=' + JSON.stringify(r5.allowedPads)) && allOk;
+
+  // 全选：全部打勾，单颗勾选清空
+  await page.click('#netAll');
+  await page.waitForTimeout(400);
+  var r6 = await rState();
+  allOk = check('全选：所有焊盘行与网络行都勾上，单颗勾选清空',
+    r6.pads.every(function (p) { return p.checked === true; }) && r6.sig.checked === true &&
+    r6.gnd.state === 'all' && r6.none.state === 'all' && r6.pwr.state === 'all' &&
+    JSON.stringify(r6.allowedPads) === '{}',
+    'gnd=' + JSON.stringify(r6.gnd) + ' none=' + JSON.stringify(r6.none) + ' pwr=' + JSON.stringify(r6.pwr) + ' allowedPads=' + JSON.stringify(r6.allowedPads)) && allOk;
 
   await browser.close();
   console.log('\n' + (allOk ? 'ALL PASS' : 'SOME CHECKS FAILED'));

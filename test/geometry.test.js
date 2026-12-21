@@ -319,6 +319,52 @@ test('allowedNets 里显式 false 表示不扇出', () => {
   assert.strictEqual(r.skipped.deselected, 1);
 });
 
+test('allowedPads：单颗焊盘的勾选优先于网络清单（按焊盘在数组里的序号）', () => {
+  const pads = [pad(0, 0, 'GND', 'A1'), pad(0.8, 0, 'GND', 'A2'), pad(1.6, 0, 'GND', 'A3')];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15,
+    allowedNets: { GND: false }, allowedPads: { 1: true }
+  });
+  assert.strictEqual(r.items.length, 1);
+  assert.strictEqual(r.items[0].number, 'A2');
+  assert.strictEqual(r.skipped.deselected, 2);
+  assert.strictEqual(r.skipped.power, 0);
+});
+
+test('allowedPads：单颗取消优先于网络清单', () => {
+  const pads = [pad(0, 0, 'GND', 'A1'), pad(0.8, 0, 'GND', 'A2')];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15,
+    allowedNets: { GND: true }, allowedPads: { 0: false }
+  });
+  assert.strictEqual(r.items.length, 1);
+  assert.strictEqual(r.items[0].number, 'A2');
+  assert.strictEqual(r.skipped.deselected, 1);
+});
+
+test('allowedPads：没有网络清单时也能用；没给序号的焊盘照旧按开关走', () => {
+  const pads = [pad(0, 0, 'SIG', 'A1'), pad(0.8, 0, 'GND', 'A2'), pad(1.6, 0, '', 'A3')];
+  const r = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15,
+    allowedPads: { 0: false, 2: true }
+  });
+  assert.deepStrictEqual(r.items.map((it) => it.number), ['A3']);
+  assert.strictEqual(r.skipped.deselected, 1);
+  assert.strictEqual(r.skipped.power, 1);
+  assert.strictEqual(r.skipped.none, 0);
+});
+
+test('allowedPads：0.4mm 紧焊盘阵列同样优先', () => {
+  const pads = makeGrid(4, 4, 0.4).map((p, i) => ({ x: p.x, y: p.y, net: 'SIG' + i, number: 'A' + i, r: 0.125 }));
+  const r = g.geoPlan(pads, {
+    pitch: 0.4, direction: 'center', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10,
+    allowedNets: {}, allowedPads: { 5: true }
+  });
+  assert.strictEqual(r.items.length, 1);
+  assert.strictEqual(r.items[0].number, 'A5');
+  assert.strictEqual(r.skipped.deselected, 15);
+});
+
 test('名为 constructor 的网络不会被原型链放行', () => {
   const pads = [pad(0, 0, 'constructor', 'A1')];
   const r = g.geoPlan(pads, {
@@ -1139,6 +1185,13 @@ test('geoPlanLoose：跳过电源/地、无网络球；allowedNets 以清单为�
   });
   assert.strictEqual(b.items.length + b.conflicts.length, 1);
   assert.strictEqual(b.skipped.deselected, 63);
+  // 单颗勾选：序号 0（第 0 行的 GND）单独勾上，序号 9（第 1 行的 VCC_3V3）单独取消
+  const c = g.geoPlanLoose(pads, {
+    step: 0.4, direction: 'ne', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10,
+    allowedNets: { S3_0: true }, allowedPads: { 0: true, 9: false }
+  });
+  assert.strictEqual(c.items.length + c.conflicts.length, 2);
+  assert.strictEqual(c.skipped.deselected, 62);
 });
 
 console.log('\ngeoPlanLoose（只按所选方向；紧焊盘只做盘中孔）');

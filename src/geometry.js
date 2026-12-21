@@ -116,6 +116,26 @@ function geoClassifyNet(netName) {
   return 'signal';
 }
 
+/* 这一颗球要不要扇出：
+ *   1. allowedPads（单颗焊盘的勾选，键是焊盘在 pads 数组里的序号）最优先；
+ *   2. 其次 allowedNets（网络清单）：UI 写的是 netSelection[net] = checkbox.checked，所以 map 里存在值为 false 的键，
+ *      只判 hasOwnProperty 会把"显式取消勾选"当成选中，必须连值一起判；
+ *   3. 都没有才按 skipPower / skipNC 开关。 */
+function geoPadSelected(opts, p, i, cls) {
+  if (opts.allowedPads && Object.prototype.hasOwnProperty.call(opts.allowedPads, i)) { return !!opts.allowedPads[i]; }
+  if (opts.allowedNets) { return Object.prototype.hasOwnProperty.call(opts.allowedNets, p.net) && !!opts.allowedNets[p.net]; }
+  if (cls === 'none') { return opts.skipNC === false; }
+  if (cls === 'power' || cls === 'ground') { return opts.skipPower === false; }
+  return true;
+}
+
+// 没被选中的球记到哪一栏：有单颗勾选或网络清单时都算"取消勾选"，
+// 不该混进电源 / 空网络的自动跳过统计。
+function geoPadSkipKind(opts, i, cls) {
+  if ((opts.allowedPads && Object.prototype.hasOwnProperty.call(opts.allowedPads, i)) || opts.allowedNets) { return 'deselected'; }
+  return cls === 'none' ? 'none' : 'power';
+}
+
 function geoDistancePointSegment(px, py, x1, y1, x2, y2) {
   var vx = x2 - x1;
   var vy = y2 - y1;
@@ -844,20 +864,8 @@ function geoPlanLoose(pads, opts) {
   for (i = 0; i < pads.length; i++) {
     var p = pads[i];
     var cls = geoClassifyNet(p.net);
-    var take;
-    if (opts.allowedNets) {
-      take = Object.prototype.hasOwnProperty.call(opts.allowedNets, p.net) && !!opts.allowedNets[p.net];
-    } else if (cls === 'none') {
-      take = !skipNC;
-    } else if (cls === 'power' || cls === 'ground') {
-      take = !skipPower;
-    } else {
-      take = true;
-    }
-    if (!take) {
-      if (opts.allowedNets) { skipped.deselected++; }
-      else if (cls === 'none') { skipped.none++; }
-      else { skipped.power++; }
+    if (!geoPadSelected(opts, p, i, cls)) {
+      skipped[geoPadSkipKind(opts, i, cls)]++;
       continue;
     }
 
@@ -942,20 +950,8 @@ function geoPlanTightArray(pads, opts, pitch) {
   for (var i = 0; i < pads.length; i++) {
     var p = pads[i];
     var cls = geoClassifyNet(p.net);
-    var take;
-    if (opts.allowedNets) {
-      take = Object.prototype.hasOwnProperty.call(opts.allowedNets, p.net) && !!opts.allowedNets[p.net];
-    } else if (cls === 'none') {
-      take = !skipNC;
-    } else if (cls === 'power' || cls === 'ground') {
-      take = !skipPower;
-    } else {
-      take = true;
-    }
-    if (!take) {
-      if (opts.allowedNets) { skipped.deselected++; }
-      else if (cls === 'none') { skipped.none++; }
-      else { skipped.power++; }
+    if (!geoPadSelected(opts, p, i, cls)) {
+      skipped[geoPadSkipKind(opts, i, cls)]++;
       continue;
     }
     var sel = geoTightVia(pitch, geoLoosePadDia(p), viaDia, viaDrill, opts.rules, clearance);
@@ -1019,27 +1015,8 @@ function geoPlan(pads, opts) {
   for (var i = 0; i < pads.length; i++) {
     var p = pads[i];
     var cls = geoClassifyNet(p.net);
-    var take;
-    if (opts.allowedNets) {
-      // UI 写的是 netSelection[net] = checkbox.checked，所以 map 里存在值为 false 的键。
-      // 只判 hasOwnProperty 会把"显式取消勾选"当成选中；必须连值一起判。
-      take = Object.prototype.hasOwnProperty.call(opts.allowedNets, p.net) && !!opts.allowedNets[p.net];
-    } else if (cls === 'none') {
-      take = !skipNC;
-    } else if (cls === 'power' || cls === 'ground') {
-      take = !skipPower;
-    } else {
-      take = true;
-    }
-    if (!take) {
-      // allowedNets 模式下被过滤掉的球是"取消勾选"，不该混进电源/空网络统计
-      if (opts.allowedNets) {
-        skipped.deselected++;
-      } else if (cls === 'none') {
-        skipped.none++;
-      } else {
-        skipped.power++;
-      }
+    if (!geoPadSelected(opts, p, i, cls)) {
+      skipped[geoPadSkipKind(opts, i, cls)]++;
       continue;
     }
     var via;

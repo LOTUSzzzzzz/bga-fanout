@@ -783,6 +783,9 @@ async function main() {
     });
     ctx.bgaRequestPick();
     await tick();
+    // 读 957 个焊盘要花一两秒，心跳 TTL 只有 2 秒：真弹窗每 250ms 刷一次心跳，
+    // 测试里在重活前也刷一次，不让“机器快慢”决定这条用例的结果。
+    fake.eda.__bgaFanoutAlive = Date.now();
     await fake.firePick();
     await tick();
 
@@ -1496,6 +1499,61 @@ async function main() {
     ctx.bgaSetParams({ skipPower: false });   // 只动电源/地
     assert.strictEqual(st.allowedNets['SIG_3_0'], false, '电源/地开关不该重排信号');
     assert.strictEqual(st.allowedNets[''], true, '电源/地开关不该动无网络球');
+  });
+
+  // ============ 单颗焊盘的勾选（allowedPads，按焊盘在 st.pads 里的序号） ============
+  // st.allowedPads 是 vm 里造的对象（原型属另一个 realm），过一遍 JSON 再比；字段不存在时得 null。
+  function padsMapOf(st) { return JSON.parse(JSON.stringify(st.allowedPads === undefined ? null : st.allowedPads)); }
+
+
+  await test('单颗勾选：bgaSetNets(map, padsMap) 记进 allowedPads，计划只多这一颗', async function () {
+    const { ctx, st } = await loadMixed();
+    assert.strictEqual(st.plan.items.length, 4, '默认只扇 4 个信号球');
+    const gndIdx = st.pads.findIndex(function (p) { return p.net === 'GND'; });
+    ctx.bgaSetNets(st.allowedNets, { [gndIdx]: true });
+    assert.deepStrictEqual(padsMapOf(st), { [gndIdx]: true });
+    assert.strictEqual(st.plan.items.length, 5, '只多这一颗地网络球');
+    assert.ok(st.plan.items.some(function (it) { return it.net === 'GND'; }));
+    assert.strictEqual(st.plan.skipped.deselected, 11);
+  });
+
+  await test('单颗取消：显式 false 优先于网络清单', async function () {
+    const { ctx, st } = await loadMixed();
+    const sigIdx = st.pads.findIndex(function (p) { return p.net === 'SIG_3_0'; });
+    ctx.bgaSetNets(st.allowedNets, { [sigIdx]: false });
+    assert.strictEqual(st.plan.items.length, 3);
+    assert.ok(!st.plan.items.some(function (it) { return it.net === 'SIG_3_0'; }));
+  });
+
+  await test('单颗勾选：map 为 null 时网络清单不变；不带 padsMap 时单颗勾选保留', async function () {
+    const { ctx, st } = await loadMixed();
+    const gndIdx = st.pads.findIndex(function (p) { return p.net === 'GND'; });
+    const noneIdx = st.pads.findIndex(function (p) { return p.net === ''; });
+    ctx.bgaSetNets(null, { [gndIdx]: true, [noneIdx]: true });
+    assert.strictEqual(st.allowedNets['GND'], false, '网络清单不该被改');
+    assert.strictEqual(st.plan.items.length, 6, '4 信号 + 1 地 + 1 无网络');
+    ctx.bgaSetNets({
+      'GND': false, 'VCC_3V3': false, '': false,
+      'SIG_3_0': true, 'SIG_3_1': true, 'SIG_3_2': true, 'SIG_3_3': true
+    });
+    assert.deepStrictEqual(padsMapOf(st), { [gndIdx]: true, [noneIdx]: true });
+    assert.strictEqual(st.plan.items.length, 6);
+  });
+
+  await test('单颗勾选：跳过电源/地的开关整组重置时一并清掉', async function () {
+    const { ctx, st } = await loadMixed();
+    ctx.bgaSetNets(st.allowedNets, { 0: true, 8: true });
+    assert.strictEqual(st.plan.items.length, 6);
+    ctx.bgaSetParams({ skipPower: false });
+    assert.deepStrictEqual(padsMapOf(st), {});
+    assert.strictEqual(st.plan.items.length, 12, '电源/地整组放行，无网络球仍跳过');
+  });
+
+  await test('单颗勾选：换器件后清空', async function () {
+    const { ctx, st } = await loadMixed();
+    ctx.bgaSetNets(st.allowedNets, { 0: true });
+    await ctx.bgaLoadComponent({ primitiveId: 'comp_1' });
+    assert.deepStrictEqual(padsMapOf(st), {});
   });
 
   await test('0.3.2 bgaApplyGroupOverride：纯函数（不改入参、返回新 map），signal 原样保留', function () {

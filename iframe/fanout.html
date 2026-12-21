@@ -108,11 +108,11 @@
   /* scroll-margin：点焊盘后把对应行滚进可视区时，留出吸顶表头与分组标题的位置，行不会藏在它们下面。 */
   #netList .netRow { padding: 2px 0; color: #1f2328; margin: 0; font-size: 12px; cursor: pointer; scroll-margin-top: 46px; scroll-margin-bottom: 4px; }
   #netList .netRow.on { background: #eaf2ff; }
-  #netList .netRow input { width: 16px; height: 16px; margin: 0; }
+  #netList .netRow input, #netList .padRow input { width: 16px; height: 16px; margin: 0; }
   #netList .netRow .pn { color: #57606a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #netList .netRow .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* 电源 / 地 / 无网络：网络行下面每颗焊盘一行，只显示信息（焊盘编号、网络），列宽与网络行对齐。 */
-  #netList .padRow { padding: 1px 0; color: #8c959f; font-size: 12px; }
+  #netList .padRow { padding: 1px 0; color: #8c959f; font-size: 12px; cursor: default; }
   #netList .padRow .pn, #netList .padRow .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #side .netRow select { width: 100%; padding: 1px 2px; font-size: 11px; height: 20px; }
   #netList .emptyList { color: #8c959f; padding: 6px 2px; }
@@ -616,11 +616,36 @@
     return (p.number === undefined || p.number === null) ? '' : String(p.number);
   }
 
+  // 一颗焊盘到底勾不勾：先看单颗勾选（st.allowedPads，键是序号），再看网络清单。
+  function padSelected(allowed, padsMap, idx, net) {
+    if (Object.prototype.hasOwnProperty.call(padsMap, idx)) { return padsMap[idx] === true; }
+    return allowed[net] === true;
+  }
+
+  function currentPadMap(st) {
+    var next = {};
+    var cur = (st && st.allowedPads) || {};
+    Object.keys(cur).forEach(function (k) { next[k] = cur[k] === true; });
+    return next;
+  }
+
+  // 某个网络属于哪一组、带着它的焊盘行（序号列表）；找不到返回 null。
+  function netGroupOf(st, net) {
+    var groups = groupNets(st);
+    for (var c = 0; c < CLASS_ORDER.length; c++) {
+      var list = groups[CLASS_ORDER[c]];
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].net === net) { return { cls: CLASS_ORDER[c], pads: list[i].pads }; }
+      }
+    }
+    return null;
+  }
+
   function groupNets(st) {
     var groups = { signal: [], power: [], ground: [], none: [] };
     var byNet = {};
     var order = 0;
-    (st.pads || []).forEach(function (p) {
+    (st.pads || []).forEach(function (p, i) {
       var net = netOf(p);
       if (!Object.prototype.hasOwnProperty.call(byNet, net)) {
         var cls = (st.netClasses && st.netClasses[net]) ? st.netClasses[net] : 'signal';
@@ -629,15 +654,16 @@
         (groups[cls] || groups.signal).push(g);
       }
       byNet[net].count++;
-      byNet[net].pads.push(p);
       var num = padNumberOf(p);
+      // pads[i] 跟沙箱里的 st.pads 是同一个数组：序号 i 就是单颗勾选的键。
+      byNet[net].pads.push({ pad: p, idx: i, num: num });
       if (num) { byNet[net].numbers.push(num); }
     });
     // 每组内按焊盘编号排（自然序）：行的位置取这个网络最小的编号；同一网络的编号也排好。
     for (var k in byNet) {
       if (!Object.prototype.hasOwnProperty.call(byNet, k)) { continue; }
       byNet[k].numbers.sort(padNumCmp);
-      byNet[k].pads.sort(function (a, b) { return padNumCmp(padNumberOf(a), padNumberOf(b)); });
+      byNet[k].pads.sort(function (a, b) { return padNumCmp(a.num, b.num); });
       byNet[k].sortKey = byNet[k].numbers.length ? byNet[k].numbers[0] : '';
     }
     CLASS_ORDER.forEach(function (cls) {
@@ -703,6 +729,7 @@
     if (hlNet !== null && !netExists(hlNet)) { hlNet = null; }
     if (rowNet !== null && !netExists(rowNet)) { rowNet = null; }
     var allowed = st.allowedNets || {};
+    var padsMap = st.allowedPads || {};
     var types = st.netViaType || {};
     var perNet = st.netBlindRule || {};
     var q = (el.netSearch.value || '').toLowerCase();
@@ -716,7 +743,10 @@
       var picked = 0;
       all.forEach(function (g) {
         balls += g.count;
-        if (allowed[g.net] === true) { picked += g.count; }
+        // "已选 N"按每颗焊盘的有效勾选数（单颗勾选优先）。
+        for (var gi = 0; gi < g.pads.length; gi++) {
+          if (padSelected(allowed, padsMap, g.pads[gi].idx, g.net)) { picked++; }
+        }
       });
       html += '<div class="grp">' + CLASS_LABEL[cls] + ' · ' + all.length + ' 网 / ' + balls + ' 球' +
               '<span class="grp-sel">已选 ' + picked + '</span></div>';
@@ -729,6 +759,18 @@
         // 展开的组：焊盘编号列只写颗数（每颗焊盘在下面各占一行）；信号网络照旧列出编号。
         var pnText = expand ? (g.count + ' 颗') : esc(nums);
         var pnTitle = expand ? '这一组的每颗焊盘都列在下面' : esc(nums);
+        // 展开的组：网络行的勾选框 = 整组全选（全勾 / 半勾 / 不勾）。
+        var selCount = 0;
+        if (expand) {
+          for (var si = 0; si < g.pads.length; si++) {
+            if (padSelected(allowed, padsMap, g.pads[si].idx, g.net)) { selCount++; }
+          }
+        }
+        var grpState = !expand ? '' : (selCount === 0 ? 'none' : (selCount === g.pads.length ? 'all' : 'some'));
+        var netChecked = expand ? (grpState === 'all') : (allowed[g.net] === true);
+        var netBox = expand
+          ? ' data-state="' + grpState + '" title="勾选 / 取消这一组的所有焊盘"'
+          : ' title="勾选 / 取消这个网络"';
         // 盲埋孔层：自己选过的那条优先，否则默认规则；通孔行停在「通孔」。
         // 这一栏在通孔行也能点：选一层就把这个网络改成盲埋孔并用那条规则。
         var cur = isBlind ? (perNet[g.net] || st.blindRuleName || '') : '';
@@ -738,8 +780,8 @@
             esc(ruleOptionText(rules[oi])) + '</option>';
         }
         html += '<div class="netRow' + (g.net === rowNet ? ' on' : '') + '" data-net="' + netAttr + '">' +
-                '<input type="checkbox" data-net="' + netAttr + '" title="勾选 / 取消这个网络"' +
-                (allowed[g.net] === true ? ' checked' : '') + '>' +
+                '<input type="checkbox" data-net="' + netAttr + '"' + netBox +
+                (netChecked ? ' checked' : '') + '>' +
                 '<span class="pn" title="' + pnTitle + '">' + pnText + '</span>' +
                 '<span class="nm" title="' + netText + '">' + netText + '</span>' +
                 '<select class="vt" data-net="' + netAttr + '"' + (canAct ? '' : ' disabled') + '>' +
@@ -750,10 +792,12 @@
         if (expand) {
           // 只显示信息：没有勾选框和下拉；有网络的显示网络名，没网络的只有焊盘编号。
           for (var pi = 0; pi < g.pads.length; pi++) {
-            var pnum = padNumberOf(g.pads[pi]);
-            html += '<div class="padRow" data-net="' + netAttr + '"><span></span>' +
-                    '<span class="pn"' + (pnum ? '' : ' title="这个焊盘没有编号"') + '>' +
-                    esc(pnum || '（无编号）') + '</span>' +
+            var pe = g.pads[pi];
+            html += '<div class="padRow" data-net="' + netAttr + '" data-pad="' + pe.idx + '">' +
+                    '<input type="checkbox" class="pk" data-pad="' + pe.idx + '" data-net="' + netAttr + '" title="勾选 / 取消这颗焊盘"' +
+                    (padSelected(allowed, padsMap, pe.idx, g.net) ? ' checked' : '') + '>' +
+                    '<span class="pn"' + (pe.num ? '' : ' title="这个焊盘没有编号"') + '>' +
+                    esc(pe.num || '（无编号）') + '</span>' +
                     '<span class="nm">' + esc(g.net) + '</span></div>';
           }
         }
@@ -763,6 +807,11 @@
     // 表头高度写进 CSS 变量：分组标题要吸在表头下面（纯 CSS 拿不到另一个元素的高度）。
     var headEl = el.netList.querySelector ? el.netList.querySelector('.netHead') : null;
     if (headEl && headEl.offsetHeight) { el.netList.style.setProperty('--net-head-h', headEl.offsetHeight + 'px'); }
+    // 半勾的网络行：HTML 里写不出 indeterminate，得在渲染后设。
+    if (el.netList.querySelectorAll) {
+      var someBoxes = el.netList.querySelectorAll('input[data-state="some"]');
+      for (var bi = 0; bi < someBoxes.length; bi++) { someBoxes[bi].indeterminate = true; }
+    }
   }
 
   function currentNetMap(st) {
@@ -793,10 +842,19 @@
   el.netList.addEventListener('change', function (ev) {
     var target = ev.target;
     if (!target || !target.getAttribute) { return; }
-    var raw = target.getAttribute('data-net');
-    if (raw === null) { return; }
     var st = state();
     if (!st) { return; }
+    var padRaw = target.getAttribute('data-pad');
+    if (padRaw !== null) {
+      // 单颗焊盘：只改这一颗，网络清单不动。
+      var nextPads = currentPadMap(st);
+      nextPads[padRaw] = !!target.checked;
+      call('setNets', null, nextPads);
+      render();
+      return;
+    }
+    var raw = target.getAttribute('data-net');
+    if (raw === null) { return; }
     var net = decodeURIComponent(raw);
     if (target.className === 'vt') {
       // 过孔类型：整份替换（只存盲埋孔），真值仍在沙箱，和勾选网络同一套规矩。
@@ -828,8 +886,20 @@
       return;
     }
     var next = currentNetMap(st);
-    next[net] = !!target.checked;
-    call('setNets', next);
+    var grp = netGroupOf(st, net);
+    if (grp && grp.cls !== 'signal') {
+      // 展开的组：网络行 = 整组全选 / 全不选，并清掉这一组焊盘的单颗勾选。
+      var allowedNow = st.allowedNets || {};
+      var padsNow = st.allowedPads || {};
+      var allSel = grp.pads.every(function (e) { return padSelected(allowedNow, padsNow, e.idx, net); });
+      next[net] = !allSel;
+      var np = currentPadMap(st);
+      grp.pads.forEach(function (e) { delete np[e.idx]; });
+      call('setNets', next, np);
+    } else {
+      next[net] = !!target.checked;
+      call('setNets', next);
+    }
     render();
   });
 
@@ -1021,13 +1091,13 @@
     if (!st) { return; }
     var next = {};
     (st.pads || []).forEach(function (p) { next[netOf(p)] = true; });
-    call('setNets', next);
+    call('setNets', next, {});   // 全选：单颗勾选也清空（全部跟网络走）
     render();
   });
 
   el.netNone.addEventListener('click', function () {
     if (!state()) { return; }
-    call('setNets', {}); // 空清单 = 一个都不扇，不是"回到默认"
+    call('setNets', {}, {}); // 空清单 = 一个都不扇，不是"回到默认"；单颗勾选同时清空
     render();
   });
 
