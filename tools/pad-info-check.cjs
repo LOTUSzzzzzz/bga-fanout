@@ -392,9 +392,9 @@ var browser = null;
   var gndPads = await page.evaluate(function () {
     return Array.prototype.map.call(document.querySelectorAll('#netList .padRow[data-net="GND"] .pn'), function (s) { return s.textContent; });
   });
-  allOk = check('地网络：网络行的焊盘编号列显示颗数，下面每颗焊盘一行（A4、A8）；信号网络照旧列出编号',
+  allOk = check('地网络：网络行的焊盘编号列显示颗数，下面每颗焊盘一行（A4、A8）；信号网络行也显示颗数',
     !!gnd && gnd.pn === '2 颗' && gndPads.join('|') === 'A4|A8' &&
-    rowOf(rows, 'N2').pn === 'A2' && rowOf(rows, 'NET_LONG_NAME_01').pn === 'A1',
+    rowOf(rows, 'N2').pn === '1 颗' && rowOf(rows, 'NET_LONG_NAME_01').pn === '1 颗',
     JSON.stringify(gnd) + ' padRows=' + gndPads.join('|')) && allOk;
   var longRow = rowOf(rows, 'NET_LONG_NAME_01');
   allOk = check('盲埋孔行：层下拉可选，选项 = 通孔 + 各条规则（带起止层）',
@@ -651,13 +651,15 @@ var browser = null;
   });
   await page.waitForTimeout(500);
   var colAfter = await padCol();
-  // 信号组 13 行按编号；地组一行（2 颗）、无网络组一行（1 颗）；焊盘行按组排，组内按编号
-  var want = 'A1|A2|A5|A6|A7|A9|A10|A11|A12|A13|A14|A15|A16|2 颗|1 颗';
+  // 信号组 13 行按编号（每行 1 颗）；地组一行（2 颗）、无网络组一行（1 颗）；焊盘行按组排，组内按编号
+  var oneBall = '1 颗|1 颗|1 颗|1 颗|1 颗|1 颗|1 颗|1 颗|1 颗|1 颗|1 颗|1 颗|1 颗';
+  var want = oneBall + '|2 颗|1 颗';
   var padBefore = await padRowCol();
   var padAfter = await padRowCol();
   allOk = check('焊盘顺序打乱后，网络行仍按焊盘编号排（地、无网络各自成组排在后面），焊盘行也按编号排',
     colAfter.join('|') === want && colBefore.join('|') === want &&
-    padBefore.join('|') === 'A4|A8|A3' && padAfter.join('|') === 'A4|A8|A3',
+    padBefore.join('|') === 'A1|A2|A5|A6|A7|A9|A10|A11|A12|A13|A14|A15|A16|A4|A8|A3' &&
+    padAfter.join('|') === 'A1|A2|A5|A6|A7|A9|A10|A11|A12|A13|A14|A15|A16|A4|A8|A3',
     colAfter.join('|') + ' padRows=' + padAfter.join('|')) && allOk;
   await page.evaluate(function () {
     var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
@@ -691,9 +693,9 @@ var browser = null;
   var colNet = await padCol();
   var b1 = await sortBtns();
   var padNet = await padRowCol();
-  allOk = check('点「按网络名称排序」：网络行按名称排（N2、NET_1_0…、NET_LONG_NAME_01），焊盘行不变',
-    colNet.join('|') === 'A2|A5|A6|A7|A9|A10|A11|A12|A13|A14|A15|A16|A1|2 颗|1 颗' && b1.netOn && !b1.padOn &&
-    padNet.join('|') === 'A4|A8|A3',
+  allOk = check('点「按网络名称排序」：网络行按名称排（N2、NET_1_0…、NET_LONG_NAME_01），焊盘行跟着换顺序',
+    colNet.join('|') === oneBall + '|2 颗|1 颗' && b1.netOn && !b1.padOn &&
+    padNet.join('|') === 'A2|A5|A6|A7|A9|A10|A11|A12|A13|A14|A15|A16|A1|A4|A8|A3',
     colNet.join('|') + ' padRows=' + padNet.join('|') + ' ' + JSON.stringify(b1)) && allOk;
 
   await page.click('#netSortPad');
@@ -1362,20 +1364,20 @@ var browser = null;
   var pwrCells = q.padRows.filter(function (c) { return c[4] === '+VCCCORE'; });
   var noneCells = q.padRows.filter(function (c) { return c[4] === ''; });
   var wantGnd = ['A4', 'A8'].concat(Array.apply(null, { length: 12 }).map(function (_, i) { return 'G' + (i + 1); }));
-  allOk = check('地 / 电源 / 无网络的每颗焊盘各占一行：14 + 2 + 5 = 21 行，信号网络不展开',
-    q.padRows.length === 21 && q.signalPadRows === 0, 'rows=' + q.padRows.length + ' signalPadRows=' + q.signalPadRows) && allOk;
-  allOk = check('地网络的焊盘行：编号按自然序（A4, A8, G1 … G12），网络列显示 GND，只有一个勾选框、没有下拉',
+  allOk = check('所有网络的每颗焊盘各占一行：信号 13 + 地 14 + 电源 2 + 无网络 5 = 34 行',
+    q.padRows.length === 34 && q.signalPadRows === 3, 'rows=' + q.padRows.length + ' signalPadRows=' + q.signalPadRows) && allOk;
+  allOk = check('地网络的焊盘行：编号按自然序（A4, A8, G1 … G12），网络列显示 GND，有勾选框与两个下拉',
     JSON.stringify(gndCells.map(function (c) { return [c[0], c[1], c[2]]; })) ===
-    JSON.stringify(wantGnd.map(function (n) { return [n, 'GND', 1]; })), JSON.stringify(gndCells)) && allOk;
+    JSON.stringify(wantGnd.map(function (n) { return [n, 'GND', 3]; })), JSON.stringify(gndCells)) && allOk;
   allOk = check('电源网络的焊盘行：P1、P2，网络列显示 +VCCCORE',
-    JSON.stringify(pwrCells.map(function (c) { return [c[0], c[1], c[2]]; })) === JSON.stringify([['P1', '+VCCCORE', 1], ['P2', '+VCCCORE', 1]]),
+    JSON.stringify(pwrCells.map(function (c) { return [c[0], c[1], c[2]]; })) === JSON.stringify([['P1', '+VCCCORE', 3], ['P2', '+VCCCORE', 3]]),
     JSON.stringify(pwrCells)) && allOk;
   allOk = check('无网络的焊盘行：只显示焊盘编号（网络列为空），没有编号的那颗显示「（无编号）」',
     JSON.stringify(noneCells.map(function (c) { return [c[0], c[1], c[2]]; })) ===
-    JSON.stringify([['A3', '', 1], ['U1', '', 1], ['U2', '', 1], ['U3', '', 1], ['（无编号）', '', 1]]),
+    JSON.stringify([['A3', '', 3], ['U1', '', 3], ['U2', '', 3], ['U3', '', 3], ['（无编号）', '', 3]]),
     JSON.stringify(noneCells)) && allOk;
-  allOk = check('网络行：展开的组在焊盘编号列显示颗数；信号网络照旧显示编号',
-    q.gnd.pn === '14 颗' && q.pwr.pn === '2 颗' && q.none.pn === '5 颗' && q.sig.pn === 'A1',
+  allOk = check('网络行：所有网络在焊盘编号列都显示颗数',
+    q.gnd.pn === '14 颗' && q.pwr.pn === '2 颗' && q.none.pn === '5 颗' && q.sig.pn === '1 颗',
     JSON.stringify({ gnd: q.gnd, pwr: q.pwr, none: q.none, sig: q.sig })) && allOk;
   // 点一颗 GND 焊盘：网络行高亮，焊盘行不高亮，列表不重建；点焊盘行什么都不做
   var fq = fitNow();
@@ -1393,8 +1395,8 @@ var browser = null;
       padRows: document.querySelectorAll('#netList .padRow').length
     };
   });
-  allOk = check('点 GND 的焊盘：GND 网络行高亮，焊盘行不高亮，列表不重建',
-    q2.gndOn === true && q2.anyPadRowOn === 0 && q2.same === true && q2.padRows === 21, JSON.stringify(q2)) && allOk;
+  allOk = check('点 GND 的焊盘：GND 网络行与这颗焊盘行高亮，列表不重建',
+    q2.gndOn === true && q2.anyPadRowOn === 1 && q2.same === true && q2.padRows === 34, JSON.stringify(q2)) && allOk;
   var padRowBox = await page.evaluate(function () {
     var r = document.querySelector('#netList .padRow[data-net="GND"]');
     if (!r) { return null; }
@@ -1408,15 +1410,19 @@ var browser = null;
     await page.waitForTimeout(300);
   }
   var q3 = await page.evaluate(function () {
+    var b = document.querySelector('#padInfo .pi b');
     return {
       gndOn: document.querySelector('#netList .netRow[data-net="GND"]').className.indexOf('on') >= 0,
       anyOn: document.querySelectorAll('#netList .netRow.on').length,
       same: document.contains(window.__markedRow),
-      info: getComputedStyle(document.querySelector('#padInfo')).display
+      info: getComputedStyle(document.querySelector('#padInfo')).display,
+      padText: b ? b.textContent : null,
+      padRowOn: document.querySelectorAll('#netList .padRow.on').length
     };
   });
-  allOk = check('点焊盘行：什么都不发生（不高亮、不选中、不重建）',
-    !!padRowBox && q3.gndOn === true && q3.anyOn === 1 && q3.same === true && q3.info !== 'none', JSON.stringify(q3)) && allOk;
+  allOk = check('点焊盘行：选中这颗焊盘（属性行显示 A4、网络行与这一行高亮），列表不重建',
+    !!padRowBox && q3.gndOn === true && q3.anyOn === 1 && q3.same === true && q3.info !== 'none' &&
+    q3.padText === 'A4' && q3.padRowOn === 1, JSON.stringify(q3)) && allOk;
   await page.mouse.click((pos(0).x + pos(1).x) / 2, pos(0).y);
   await page.waitForTimeout(300);
   await page.evaluate(function () { window.__markedRow = null; });
@@ -1465,10 +1471,13 @@ var browser = null;
   function padRowOf(rs, text) { return rs.pads.filter(function (p) { return p.text === text; })[0]; }
 
   var r0 = await rState();
-  allOk = check('每行焊盘行都有勾选框（21 行，含无网络、无编号），默认都没勾；三个网络行是"未勾"',
-    r0.pads.length === 21 && r0.pads.every(function (p) { return p.has && p.checked === false; }) &&
+  allOk = check('每行焊盘行都有勾选框（34 行，含信号、无网络、无编号）；默认信号勾上、其余不勾；信号网络行"全勾"，其余"未勾"',
+    r0.pads.length === 34 && r0.pads.every(function (p) {
+      var want = p.net !== 'GND' && p.net !== '+VCCCORE' && p.net !== '';
+      return p.has && p.checked === want;
+    }) &&
     r0.gnd.state === 'none' && r0.none.state === 'none' && r0.pwr.state === 'none' &&
-    r0.gnd.indeterminate === false && r0.sig.state === null && r0.sig.checked === true,
+    r0.gnd.indeterminate === false && r0.sig.state === 'all' && r0.sig.checked === true,
     'rows=' + r0.pads.length + ' gnd=' + JSON.stringify(r0.gnd) + ' none=' + JSON.stringify(r0.none) + ' pwr=' + JSON.stringify(r0.pwr) + ' sig=' + JSON.stringify(r0.sig)) && allOk;
 
   // 勾一颗 GND 焊盘（G5）：只这一颗打勾；网络行半勾；地组"已选 1"
@@ -1545,6 +1554,106 @@ var browser = null;
     r6.gnd.state === 'all' && r6.none.state === 'all' && r6.pwr.state === 'all' &&
     JSON.stringify(r6.allowedPads) === '{}',
     'gnd=' + JSON.stringify(r6.gnd) + ' none=' + JSON.stringify(r6.none) + ' pwr=' + JSON.stringify(r6.pwr) + ' allowedPads=' + JSON.stringify(r6.allowedPads)) && allOk;
+
+  console.log('\n=== S. 点焊盘行选中焊盘 + 每颗焊盘自定义过孔类型 / 盲埋孔层 ===');
+  // 沙箱侧：setPadViaType 按真实入口的约定（map 整份替换 padViaType；rules 省略 = 不改规则）。
+  await page.evaluate(function () {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    st.padViaType = {};
+    st.padBlindRule = {};
+    st.netViaType = {};
+    st.netBlindRule = {};
+    st.actions.setPadViaType = function (map, rules) {
+      window.__calls.push('setPadViaType:' + JSON.stringify(map === undefined ? null : map) + '|' + JSON.stringify(rules === undefined ? null : rules));
+      if (map !== null && map !== undefined) { st.padViaType = map; }
+      if (rules !== null && rules !== undefined) { st.padBlindRule = rules; }
+      st.revision++;
+      return st.padViaType;
+    };
+    st.revision++;
+  });
+  await page.waitForTimeout(400);
+  // 先点画布空白清掉选中
+  await page.mouse.click((pos(0).x + pos(1).x) / 2, pos(0).y);
+  await page.waitForTimeout(300);
+  // 点 G5 的焊盘行（点焊盘编号那一格）
+  await page.evaluate(function (idx) {
+    var r = document.querySelector('#netList .padRow[data-pad="' + idx + '"]');
+    if (r) { r.scrollIntoView({ block: 'center' }); }
+  }, idxG5);
+  await page.waitForTimeout(200);
+  var g5pt = await page.evaluate(function (idx) {
+    var r = document.querySelector('#netList .padRow[data-pad="' + idx + '"]');
+    var b = r.querySelector('.pn').getBoundingClientRect();
+    return { x: b.left + b.width / 2, y: b.top + b.height / 2 };
+  }, idxG5);
+  await page.mouse.click(g5pt.x, g5pt.y);
+  await page.waitForTimeout(300);
+  var s1 = await page.evaluate(function (idx) {
+    var b = document.querySelector('#padInfo .pi b');
+    var r = document.querySelector('#netList .padRow[data-pad="' + idx + '"]');
+    return {
+      info: getComputedStyle(document.querySelector('#padInfo')).display,
+      padText: b ? b.textContent : null,
+      rowOn: r.className.indexOf('on') >= 0,
+      netOn: document.querySelector('#netList .netRow[data-net="GND"]').className.indexOf('on') >= 0,
+      padRowsOn: document.querySelectorAll('#netList .padRow.on').length
+    };
+  }, idxG5);
+  allOk = check('点焊盘行：选中这颗焊盘（属性行显示 G5、这一行与 GND 网络行高亮）',
+    s1.info !== 'none' && s1.padText === 'G5' && s1.rowOn === true && s1.netOn === true && s1.padRowsOn === 1, JSON.stringify(s1)) && allOk;
+  // 选中描边是焊盘外形向外扩 3px（padPath(6)）、线宽 2px：在焊盘上沿外 3px 处取样。
+  // 视图在 M 段之后变过（外框、多出来的焊盘）：用当前的 fitNow()，不能用起步时的 pos()。
+  var fS = fitNow();
+  var pS = st.pads[idxG5];
+  var cS = at(fS, pS.x, pS.y);
+  var g5edge = await canvasPx({ x: cS.x, y: cS.y - (pS.height / 2) * fS.s - 3 });
+  allOk = check('预览里这颗焊盘有蓝色选中描边', isBlue(g5edge), g5edge.join(',') + ' at ' + JSON.stringify(cS)) && allOk;
+  // 焊盘行的过孔下拉默认跟网络（现在网络都是通孔）
+  var s0 = await page.evaluate(function (idx) {
+    var st = window._EXTAPI_SCRIPT_SPACES_['7f3a9c1e4b5d4a2e8c6f0b1d3e5a7c9b'].eda.__bgaFanout;
+    var r = document.querySelector('#netList .padRow[data-pad="' + idx + '"]');
+    var pvt = r.querySelector('select.pvt'), pvr = r.querySelector('select.pvr');
+    return { pvt: pvt ? pvt.value : null, pvr: pvr ? pvr.value : null, pvrOptions: pvr ? pvr.options.length : 0,
+      pvtDisabled: pvt ? pvt.disabled : null, rules: (st.blindRules || []).length,
+      ruleName: (st.blindRules && st.blindRules.length) ? st.blindRules[0].name : '' };
+  }, idxG5);
+  allOk = check('焊盘行有 过孔 / 盲埋孔层 下拉：默认跟网络（通孔），层下拉可选（通孔 + 各规则）',
+    s0.pvt === 'through' && s0.pvr === '' && s0.pvrOptions === s0.rules + 1 && s0.rules > 0 && s0.pvtDisabled === false, JSON.stringify(s0)) && allOk;
+  // 焊盘行的过孔下拉：只改这一颗（整份替换，不带规则）
+  await page.selectOption('#netList .padRow[data-pad="' + idxG5 + '"] select.pvt', 'blind');
+  await page.waitForTimeout(400);
+  calls = await callsNoRefresh();
+  allOk = check('改焊盘行的过孔下拉：setPadViaType 只带这一颗，规则不动',
+    calls[calls.length - 1] === 'setPadViaType:{"' + idxG5 + '":"blind"}|null', calls.slice(-1).join('|')) && allOk;
+  // 焊盘行的盲埋孔层下拉：一次同时改类型与规则
+  await page.selectOption('#netList .padRow[data-pad="' + idxG5 + '"] select.pvr', s0.ruleName);
+  await page.waitForTimeout(400);
+  calls = await callsNoRefresh();
+  allOk = check('改焊盘行的盲埋孔层：一次同时改类型与规则',
+    calls[calls.length - 1] === 'setPadViaType:{"' + idxG5 + '":"blind"}|{"' + idxG5 + '":"' + s0.ruleName + '"}', calls.slice(-1).join('|')) && allOk;
+  // 沙箱落定后：这一颗的焊盘行显示盲埋孔 + 选的层；同网络的另一颗仍跟网络（通孔）
+  var s2 = await page.evaluate(function (idx) {
+    function st0(i) {
+      var r = document.querySelector('#netList .padRow[data-pad="' + i + '"]');
+      return { pvt: r.querySelector('select.pvt').value, pvr: r.querySelector('select.pvr').value };
+    }
+    var other = -1;
+    Array.prototype.forEach.call(document.querySelectorAll('#netList .padRow[data-net="GND"]'), function (r) {
+      if (other < 0 && r.getAttribute('data-pad') !== String(idx)) { other = Number(r.getAttribute('data-pad')); }
+    });
+    return { g5: st0(idx), other: other >= 0 ? st0(other) : null, otherIdx: other,
+      netRow: document.querySelector('#netList .netRow[data-net="GND"] select.vt').value };
+  }, idxG5);
+  allOk = check('沙箱落定后：这一颗显示盲埋孔 + 选的层，同网络的另一颗仍跟网络（通孔），网络行不变',
+    s2.g5.pvt === 'blind' && s2.g5.pvr === s0.ruleName && s2.other && s2.other.pvt === 'through' && s2.other.pvr === '' && s2.netRow === 'through',
+    JSON.stringify(s2)) && allOk;
+  // 层下拉选「通孔」：改回通孔并清掉这颗的规则
+  await page.selectOption('#netList .padRow[data-pad="' + idxG5 + '"] select.pvr', '');
+  await page.waitForTimeout(400);
+  calls = await callsNoRefresh();
+  allOk = check('焊盘行层下拉选「通孔」：改成通孔并清掉这颗的规则',
+    calls[calls.length - 1] === 'setPadViaType:{"' + idxG5 + '":"through"}|{}', calls.slice(-1).join('|')) && allOk;
 
   await browser.close();
   console.log('\n' + (allOk ? 'ALL PASS' : 'SOME CHECKS FAILED'));

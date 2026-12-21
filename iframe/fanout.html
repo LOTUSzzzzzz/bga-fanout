@@ -112,9 +112,10 @@
   #netList .netRow .pn { color: #57606a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #netList .netRow .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* 电源 / 地 / 无网络：网络行下面每颗焊盘一行，只显示信息（焊盘编号、网络），列宽与网络行对齐。 */
-  #netList .padRow { padding: 1px 0; color: #8c959f; font-size: 12px; cursor: default; }
+  #netList .padRow { padding: 1px 0; color: #8c959f; font-size: 12px; cursor: pointer; }
+  #netList .padRow.on { background: #eaf2ff; }
   #netList .padRow .pn, #netList .padRow .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #side .netRow select { width: 100%; padding: 1px 2px; font-size: 11px; height: 20px; }
+  #side .netRow select, #side .padRow select { width: 100%; padding: 1px 2px; font-size: 11px; height: 20px; }
   #netList .emptyList { color: #8c959f; padding: 6px 2px; }
   /* 按网络选过孔类型：盲埋孔规则下拉、批量按钮、每行的类型下拉。 */
   #viaRuleBox { margin: 0 0 6px; }
@@ -732,6 +733,9 @@
     var padsMap = st.allowedPads || {};
     var types = st.netViaType || {};
     var perNet = st.netBlindRule || {};
+    var padTypes = st.padViaType || {};
+    var padRules = st.padBlindRule || {};
+    var canPadAct = !!(st.actions && typeof st.actions.setPadViaType === 'function');
     var q = (el.netSearch.value || '').toLowerCase();
     var html = '<div class="netHead"><span></span><span>焊盘编号</span><span>网络</span><span>过孔</span><span>盲埋孔层</span></div>';
     CLASS_ORDER.forEach(function (cls) {
@@ -750,27 +754,22 @@
       });
       html += '<div class="grp">' + CLASS_LABEL[cls] + ' · ' + all.length + ' 网 / ' + balls + ' 球' +
               '<span class="grp-sel">已选 ' + picked + '</span></div>';
-      var expand = cls !== 'signal';   // 电源 / 地 / 无网络：网络行下面每颗焊盘一行
+      // 所有网络（信号 / 电源 / 地 / 无网络）都展开：网络行下面每颗焊盘一行。
       list.forEach(function (g) {
         var isBlind = types[g.net] === 'blind';
-        var nums = g.numbers.join(', ');
         var netAttr = encodeURIComponent(g.net);
         var netText = esc(g.net || '(未连接)');
-        // 展开的组：焊盘编号列只写颗数（每颗焊盘在下面各占一行）；信号网络照旧列出编号。
-        var pnText = expand ? (g.count + ' 颗') : esc(nums);
-        var pnTitle = expand ? '这一组的每颗焊盘都列在下面' : esc(nums);
-        // 展开的组：网络行的勾选框 = 整组全选（全勾 / 半勾 / 不勾）。
+        // 焊盘编号列只写颗数（每颗焊盘在下面各占一行）。
+        var pnText = g.count + ' 颗';
+        var pnTitle = '这个网络的每颗焊盘都列在下面';
+        // 网络行的勾选框 = 整组全选（全勾 / 半勾 / 不勾）。
         var selCount = 0;
-        if (expand) {
-          for (var si = 0; si < g.pads.length; si++) {
-            if (padSelected(allowed, padsMap, g.pads[si].idx, g.net)) { selCount++; }
-          }
+        for (var si = 0; si < g.pads.length; si++) {
+          if (padSelected(allowed, padsMap, g.pads[si].idx, g.net)) { selCount++; }
         }
-        var grpState = !expand ? '' : (selCount === 0 ? 'none' : (selCount === g.pads.length ? 'all' : 'some'));
-        var netChecked = expand ? (grpState === 'all') : (allowed[g.net] === true);
-        var netBox = expand
-          ? ' data-state="' + grpState + '" title="勾选 / 取消这一组的所有焊盘"'
-          : ' title="勾选 / 取消这个网络"';
+        var grpState = (selCount === 0 ? 'none' : (selCount === g.pads.length ? 'all' : 'some'));
+        var netChecked = grpState === 'all';
+        var netBox = ' data-state="' + grpState + '" title="勾选 / 取消这一组的所有焊盘"';
         // 盲埋孔层：自己选过的那条优先，否则默认规则；通孔行停在「通孔」。
         // 这一栏在通孔行也能点：选一层就把这个网络改成盲埋孔并用那条规则。
         var cur = isBlind ? (perNet[g.net] || st.blindRuleName || '') : '';
@@ -789,17 +788,29 @@
                 '<option value="blind"' + (isBlind ? ' selected' : '') + '>盲埋孔</option></select>' +
                 '<select class="vr" data-net="' + netAttr + '"' +
                 ((rules.length && canSetRule) ? '' : ' disabled') + '>' + optHtml + '</select></div>';
-        if (expand) {
-          // 只显示信息：没有勾选框和下拉；有网络的显示网络名，没网络的只有焊盘编号。
-          for (var pi = 0; pi < g.pads.length; pi++) {
-            var pe = g.pads[pi];
-            html += '<div class="padRow" data-net="' + netAttr + '" data-pad="' + pe.idx + '">' +
-                    '<input type="checkbox" class="pk" data-pad="' + pe.idx + '" data-net="' + netAttr + '" title="勾选 / 取消这颗焊盘"' +
-                    (padSelected(allowed, padsMap, pe.idx, g.net) ? ' checked' : '') + '>' +
-                    '<span class="pn"' + (pe.num ? '' : ' title="这个焊盘没有编号"') + '>' +
-                    esc(pe.num || '（无编号）') + '</span>' +
-                    '<span class="nm">' + esc(g.net) + '</span></div>';
+        // 每颗焊盘一行：勾选框 + 焊盘编号 + 网络名 + 过孔下拉 + 盲埋孔层下拉。
+        // 过孔类型 / 盲埋孔层：焊盘自己设过的优先，没设过跟网络走。
+        for (var pi = 0; pi < g.pads.length; pi++) {
+          var pe = g.pads[pi];
+          var padHasType = Object.prototype.hasOwnProperty.call(padTypes, pe.idx);
+          var padBlind = padHasType ? (padTypes[pe.idx] === 'blind') : isBlind;
+          var padCur = padBlind ? (padRules[pe.idx] || perNet[g.net] || st.blindRuleName || '') : '';
+          var padOpt = '<option value=""' + (padBlind ? '' : ' selected') + '>通孔</option>';
+          for (var pj = 0; pj < rules.length; pj++) {
+            padOpt += '<option value="' + esc(rules[pj].name) + '"' + (rules[pj].name === padCur ? ' selected' : '') + '>' +
+              esc(ruleOptionText(rules[pj])) + '</option>';
           }
+          html += '<div class="padRow' + (pe.pad === selectedPad ? ' on' : '') + '" data-net="' + netAttr + '" data-pad="' + pe.idx + '">' +
+                  '<input type="checkbox" class="pk" data-pad="' + pe.idx + '" data-net="' + netAttr + '" title="勾选 / 取消这颗焊盘"' +
+                  (padSelected(allowed, padsMap, pe.idx, g.net) ? ' checked' : '') + '>' +
+                  '<span class="pn"' + (pe.num ? '' : ' title="这个焊盘没有编号"') + '>' +
+                  esc(pe.num || '（无编号）') + '</span>' +
+                  '<span class="nm">' + esc(g.net) + '</span>' +
+                  '<select class="pvt" data-pad="' + pe.idx + '" data-net="' + netAttr + '"' + (canPadAct ? '' : ' disabled') + '>' +
+                  '<option value="through"' + (padBlind ? '' : ' selected') + '>通孔</option>' +
+                  '<option value="blind"' + (padBlind ? ' selected' : '') + '>盲埋孔</option></select>' +
+                  '<select class="pvr" data-pad="' + pe.idx + '" data-net="' + netAttr + '"' +
+                  ((rules.length && canSetRule) ? '' : ' disabled') + '>' + padOpt + '</select></div>';
         }
       });
     });
@@ -827,6 +838,22 @@
     if (!t || typeof t.closest !== 'function') { return; }
     var tag = t.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'OPTION') { return; }
+    // 点焊盘行 = 选中这颗焊盘（和点预览画布上的焊盘一样）：属性行、蓝色描边、网络行与这一行高亮。
+    var padRow = t.closest('.padRow');
+    if (padRow && typeof padRow.getAttribute === 'function') {
+      var stp = state();
+      var pIdx = Number(padRow.getAttribute('data-pad'));
+      var pad = (stp && stp.pads && pIdx >= 0 && pIdx < stp.pads.length) ? stp.pads[pIdx] : null;
+      if (!pad) { return; }
+      selectedPad = pad;
+      hlNet = null;
+      rowNet = netOf(pad);
+      renderPadInfo(stp);
+      applyRowHighlight();
+      draw(stp);
+      revealNetRow(rowNet);
+      return;
+    }
     var row = t.closest('.netRow');
     if (!row || typeof row.getAttribute !== 'function') { return; }
     var raw = row.getAttribute('data-net');
@@ -846,7 +873,35 @@
     if (!st) { return; }
     var padRaw = target.getAttribute('data-pad');
     if (padRaw !== null) {
-      // 单颗焊盘：只改这一颗，网络清单不动。
+      if (target.className === 'pvt') {
+        // 焊盘行的过孔类型：整份替换焊盘级覆盖，网络清单不动。
+        var pt = {};
+        var curPt = st.padViaType || {};
+        for (var pk in curPt) {
+          if (Object.prototype.hasOwnProperty.call(curPt, pk)) { pt[pk] = curPt[pk]; }
+        }
+        pt[padRaw] = target.value === 'blind' ? 'blind' : 'through';
+        callAsync('setPadViaType', pt);
+        return;
+      }
+      if (target.className === 'pvr') {
+        // 焊盘行的盲埋孔层：选一层 -> 这颗改成盲埋孔并用这条规则；选「通孔」 -> 改回通孔。
+        var pt2 = {};
+        var curPt2 = st.padViaType || {};
+        for (var pk2 in curPt2) {
+          if (Object.prototype.hasOwnProperty.call(curPt2, pk2)) { pt2[pk2] = curPt2[pk2]; }
+        }
+        var pr2 = {};
+        var curPr2 = st.padBlindRule || {};
+        for (var rk2 in curPr2) {
+          if (Object.prototype.hasOwnProperty.call(curPr2, rk2) && curPr2[rk2]) { pr2[rk2] = curPr2[rk2]; }
+        }
+        if (target.value) { pt2[padRaw] = 'blind'; pr2[padRaw] = target.value; }
+        else { pt2[padRaw] = 'through'; delete pr2[padRaw]; }
+        callAsync('setPadViaType', pt2, null, pr2);
+        return;
+      }
+      // 单颗焊盘的勾选框：只改这一颗，网络清单不动。
       var nextPads = currentPadMap(st);
       nextPads[padRaw] = !!target.checked;
       call('setNets', null, nextPads);
@@ -887,8 +942,8 @@
     }
     var next = currentNetMap(st);
     var grp = netGroupOf(st, net);
-    if (grp && grp.cls !== 'signal') {
-      // 展开的组：网络行 = 整组全选 / 全不选，并清掉这一组焊盘的单颗勾选。
+    if (grp) {
+      // 所有网络都展开了：网络行 = 整组全选 / 全不选，并清掉这一组焊盘的单颗勾选。
       var allowedNow = st.allowedNets || {};
       var padsNow = st.allowedPads || {};
       var allSel = grp.pads.every(function (e) { return padSelected(allowedNow, padsNow, e.idx, net); });
@@ -917,6 +972,7 @@
   el.viaAllThrough.addEventListener('click', function () {
     if (!state()) { return; }
     callAsync('setNetViaType', {}, null, {});
+    callAsync('setPadViaType', {}, null, {});   // 单颗焊盘的覆盖一并清掉
   });
   el.viaAllBlind.addEventListener('click', function () {
     var st = state();
@@ -924,6 +980,7 @@
     var map = {};
     (st.pads || []).forEach(function (p) { map[netOf(p)] = 'blind'; });
     callAsync('setNetViaType', map, null, {});   // 全部用默认规则
+    callAsync('setPadViaType', {}, null, {});   // 单颗焊盘的覆盖一并清掉
   });
   el.blindRule.addEventListener('change', function () {
     call('setBlindRule', el.blindRule.value);
@@ -2001,6 +2058,16 @@
       var r = rows[i];
       if (!r || typeof r.getAttribute !== 'function' || !r.classList) { continue; }
       if (r.getAttribute('data-net') === want) { r.classList.add('on'); } else { r.classList.remove('on'); }
+    }
+    // 选中的焊盘那一行也高亮（按焊盘序号认）。
+    var st = state();
+    var selIdx = -1;
+    if (selectedPad && st && st.pads) { selIdx = st.pads.indexOf(selectedPad); }
+    var padRows = el.netList.querySelectorAll('.padRow');
+    for (var j = 0; j < padRows.length; j++) {
+      var pr = padRows[j];
+      if (!pr || typeof pr.getAttribute !== 'function' || !pr.classList) { continue; }
+      if (selIdx >= 0 && pr.getAttribute('data-pad') === String(selIdx)) { pr.classList.add('on'); } else { pr.classList.remove('on'); }
     }
   }
 

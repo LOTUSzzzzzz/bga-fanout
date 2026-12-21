@@ -365,6 +365,39 @@ test('allowedPads：0.4mm 紧焊盘阵列同样优先', () => {
   assert.strictEqual(r.skipped.deselected, 15);
 });
 
+test('计划项带焊盘序号 padIndex（三套规划器都带，按 pads 数组里的位置）', () => {
+  const pads = makeGrid(3, 3, 0.8).map((p, i) => pad(p.x, p.y, 'SIG' + i, 'A' + i));
+  const r = g.geoPlan(pads, { pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15 });
+  assert.deepStrictEqual(r.items.map((it) => it.padIndex), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+  // 跳过别的球之后，序号仍是它在原数组里的位置
+  const r2 = g.geoPlan(pads, {
+    pitch: 0.8, viaDiameter: 0.4, trackWidth: 0.15, clearance: 0.15, allowedNets: {}, allowedPads: { 4: true }
+  });
+  assert.strictEqual(r2.items.length, 1);
+  assert.strictEqual(r2.items[0].padIndex, 4);
+  // 逐球避让
+  const loose = makeShiftedLattice(8, 8, 0.8, 0.106, 0.025);
+  const r3 = g.geoPlanLoose(loose, {
+    step: 0.4, direction: 'ne', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10
+  });
+  assert.ok(r3.items.length > 0);
+  r3.items.forEach((it) => {
+    const p = loose[it.padIndex];
+    assert.ok(p, 'padIndex 越界: ' + it.padIndex);
+    assert.strictEqual(p.number, it.number);
+    assert.strictEqual(p.net, it.net);
+    assert.ok(Math.abs(p.x - it.pad.x) < 1e-9 && Math.abs(p.y - it.pad.y) < 1e-9);
+  });
+  // 0.4mm 紧焊盘阵列
+  const tight = makeGrid(4, 4, 0.4).map((p, i) => ({ x: p.x, y: p.y, net: 'SIG' + i, number: 'A' + i, r: 0.125 }));
+  const r4 = g.geoPlan(tight, {
+    pitch: 0.4, direction: 'center', viaDiameter: 0.25, trackWidth: 0.15, clearance: 0.10,
+    allowedNets: {}, allowedPads: { 7: true }
+  });
+  assert.strictEqual(r4.items.length, 1);
+  assert.strictEqual(r4.items[0].padIndex, 7);
+});
+
 test('名为 constructor 的网络不会被原型链放行', () => {
   const pads = [pad(0, 0, 'constructor', 'A1')];
   const r = g.geoPlan(pads, {

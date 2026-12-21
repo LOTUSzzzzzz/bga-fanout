@@ -86,6 +86,10 @@ function bgaState() {
       netViaType: {},
       // 按网络选的盲埋孔规则（哪两层）：没单独选的网络用默认规则 st.blindRuleName。
       netBlindRule: {},
+      // 单颗焊盘的过孔类型 / 盲埋孔层（键是焊盘在 st.pads 里的序号）：
+      // 只记用户在焊盘行上显式改过的，没记录的跟网络走。换器件清空。
+      padViaType: {},
+      padBlindRule: {},
       // 板子的盲埋孔规则（真机：config.Physics['Blind/Buried Via'].blindVia.table）与当前选中的那条规则名。
       blindRules: [],
       blindRuleName: '',
@@ -859,6 +863,8 @@ function bgaLoadComponent(comp) {
       // 过孔类型是"这颗器件的某张网络"的属性：换器件就不能带到下一颗上。
       st.netViaType = {};
       st.netBlindRule = {};
+      st.padViaType = {};
+      st.padBlindRule = {};
       // 收敛说明属于"上一颗器件的那次调整"，不能跟着新器件走（新的焊盘尺寸可能更大，
       // 旧的收敛结论就不再成立）。参数本身保留：只降不升，绝不因为换器件而放大。
       st.vipNotes = [];
@@ -1358,6 +1364,57 @@ function bgaSetNetViaType(map, ruleMap) {
     bgaUpdatePlanWarning(st);
     bgaBump();
     return st.netViaType;
+  });
+}
+
+/* 按焊盘选过孔类型（单颗焊盘）：整份替换。键是焊盘在 st.pads 里的序号（数字字符串）。
+ *   - 只收 'blind' / 'through'；序号越界 / 非数字的键丢掉；
+ *   - 第二个参数（可选）是各焊盘的盲埋孔规则，一并整份替换（只记板子里已有的规则名）；
+ *   - 先重读板子再判定：有焊盘要盲埋孔而板子不能做（层数 < 4 或没有盲埋孔规则）时一条都不改、toast 说明。
+ * 返回 promise。 */
+function bgaSetPadViaType(map, ruleMap) {
+  var st = bgaState();
+  var pads = st.pads || [];
+  var idxOk = function (k) {
+    return /^(0|[1-9]\d*)$/.test(k) && Number(k) < pads.length;
+  };
+  var wants = false;
+  var next = {};
+  if (map && typeof map === 'object') {
+    for (var k in map) {
+      if (!Object.prototype.hasOwnProperty.call(map, k)) { continue; }
+      if (!idxOk(k)) { continue; }
+      if (map[k] === 'blind') { wants = true; next[k] = 'blind'; }
+      else if (map[k] === 'through') { next[k] = 'through'; }
+    }
+  }
+  var hasRules = !!(ruleMap && typeof ruleMap === 'object');
+  return bgaRefreshBoard().then(function () {
+    if (wants) {
+      var why = bgaBlindBlockReason(st);
+      if (why) {
+        bgaToast(why, 'warn');
+        bgaLogLine('[bga-fanout] 焊盘过孔类型未改：' + why);
+        bgaBump();
+        return st.padViaType;
+      }
+    }
+    if (hasRules) {
+      var rules = st.blindRules || [];
+      var nextRules = {};
+      for (var rk in ruleMap) {
+        if (!Object.prototype.hasOwnProperty.call(ruleMap, rk)) { continue; }
+        if (!idxOk(rk)) { continue; }
+        for (var ri = 0; ri < rules.length; ri++) {
+          if (rules[ri].name === ruleMap[rk]) { nextRules[rk] = ruleMap[rk]; break; }
+        }
+      }
+      st.padBlindRule = nextRules;
+    }
+    st.padViaType = next;
+    bgaUpdatePlanWarning(st);
+    bgaBump();
+    return st.padViaType;
   });
 }
 
@@ -2501,13 +2558,22 @@ function bgaWriteItem(params, it, toMil, acc) {
     acc.tightSkipped = (acc.tightSkipped || 0) + 1;
     return Promise.resolve();
   }
-  // 过孔类型按网络给：盲埋孔（1）必须带板子里已有的盲埋孔规则名，通孔（0）不带。
-  var blind = tight ? params.tightMode === 'blind' : !!(params.netViaType && params.netViaType[it.net] === 'blind');
+  // 过孔类型：紧焊盘按 tightMode；其余先看这颗焊盘自己设的（padViaType，按 padIndex），再看网络；
+  // 盲埋孔（1）必须带板子里已有的盲埋孔规则名，通孔（0）不带。
+  var padKey = (typeof it.padIndex === 'number') ? String(it.padIndex) : null;
+  var padType = (padKey !== null && params.padViaType &&
+    Object.prototype.hasOwnProperty.call(params.padViaType, padKey)) ? params.padViaType[padKey] : '';
+  var blind;
+  if (tight) { blind = params.tightMode === 'blind'; }
+  else if (padType === 'blind') { blind = true; }
+  else if (padType === 'through') { blind = false; }
+  else { blind = !!(params.netViaType && params.netViaType[it.net] === 'blind'); }
   var drill = tight && it.tightVia ? it.tightVia.drill : params.viaDrill;
   var dia = tight && it.tightVia ? it.tightVia.diameter : params.viaDiameter;
-  // 写入时按快照里的选择给：这个网络自己选的规则优先，否则用当时的默认规则。
+  // 规则：焊盘自己选的 > 网络自己选的 > 当时的默认规则。
   var own = (params.netBlindRule && params.netBlindRule[it.net]) || '';
-  var ruleName = blind ? (own || params.blindRuleName || '') : '';
+  var ownPad = (padKey !== null && params.padBlindRule && params.padBlindRule[padKey]) || '';
+  var ruleName = blind ? (ownPad || own || params.blindRuleName || '') : '';
   if (blind && !ruleName) {
     // 选了盲埋孔却没有任何规则：宁可不写，也不能写成一个没有层定义的"盲埋孔"。
     acc.viaFail++;
@@ -2639,9 +2705,22 @@ function bgaApply(opts) {
   for (var rk in srcRules) {
     if (Object.prototype.hasOwnProperty.call(srcRules, rk) && srcRules[rk]) { ruleMap[rk] = srcRules[rk]; }
   }
+  // 单颗焊盘的过孔类型 / 规则也快照进去：重做按当时的设置写回。
+  var padTypeMap = {};
+  var srcPadTypes = st.padViaType || {};
+  for (var pk in srcPadTypes) {
+    if (Object.prototype.hasOwnProperty.call(srcPadTypes, pk) &&
+        (srcPadTypes[pk] === 'blind' || srcPadTypes[pk] === 'through')) { padTypeMap[pk] = srcPadTypes[pk]; }
+  }
+  var padRuleMap = {};
+  var srcPadRules = st.padBlindRule || {};
+  for (var pk2 in srcPadRules) {
+    if (Object.prototype.hasOwnProperty.call(srcPadRules, pk2) && srcPadRules[pk2]) { padRuleMap[pk2] = srcPadRules[pk2]; }
+  }
   var params = {
     viaDrill: st.params.viaDrill, viaDiameter: st.params.viaDiameter, trackWidth: st.params.trackWidth,
     netViaType: typeMap, blindRuleName: st.blindRuleName || '', netBlindRule: ruleMap,
+    padViaType: padTypeMap, padBlindRule: padRuleMap,
     tightMode: tightMode
   };
   return bgaWriteBatch(params, list, toMil, acc).then(function () {
@@ -2833,7 +2912,7 @@ function bgaRedoLastApply() {
   }
   var params = redo.params || {
     viaDrill: st.params.viaDrill, viaDiameter: st.params.viaDiameter, trackWidth: st.params.trackWidth,
-    netViaType: {}, blindRuleName: '', netBlindRule: {}
+    netViaType: {}, blindRuleName: '', netBlindRule: {}, padViaType: {}, padBlindRule: {}
   };
   var toMil = function (v) { return eda.sys_Unit.mmToMil(v); };
   var acc = { viaOk: 0, lineOk: 0, viaFail: 0, lineFail: 0, viaIds: [], lineIds: [], items: [] };
@@ -2876,6 +2955,7 @@ function bgaInstallActions() {
     undoLast: bgaUndoLastApply,
     redoLast: bgaRedoLastApply,
     setNetViaType: bgaSetNetViaType,
+    setPadViaType: bgaSetPadViaType,
     setBlindRule: bgaSetBlindRule,
     setNetBlindRule: bgaSetNetBlindRule,
     refreshBoard: bgaRefreshBoard,
